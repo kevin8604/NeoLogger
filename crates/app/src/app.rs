@@ -462,6 +462,9 @@ impl NeoLogApp {
         let mut rewritten = Vec::new();
         let mut failure = None;
         for doc_id in 0..self.session.docs().len() {
+            if self.session.docs()[doc_id].ephemeral {
+                continue;
+            }
             let (path, name, old_lines) = {
                 let doc = &self.session.docs()[doc_id];
                 (doc.path.clone(), doc.short_name(), doc.len())
@@ -549,6 +552,9 @@ impl NeoLogApp {
         let mut rewritten_docs = Vec::new();
         let mut failures = Vec::new();
         for doc_id in 0..self.session.docs().len() {
+            if self.session.docs()[doc_id].ephemeral {
+                continue;
+            }
             let (path, name) = {
                 let doc = &self.session.docs()[doc_id];
                 (doc.path.clone(), doc.short_name())
@@ -633,7 +639,7 @@ impl NeoLogApp {
             .session
             .docs()
             .iter()
-            .any(|doc| !doc.missing && !doc.path.is_file());
+            .any(|doc| !doc.missing && !doc.ephemeral && !doc.path.is_file());
         let persistable = self
             .session
             .docs()
@@ -2018,7 +2024,7 @@ impl NeoLogApp {
             .session
             .docs()
             .iter()
-            .filter(|doc| !doc.missing)
+            .filter(|doc| !doc.missing && !doc.ephemeral)
             .map(|doc| doc.id)
             .collect();
         if docs.is_empty() {
@@ -3463,6 +3469,47 @@ impl NeoLogApp {
         }
     }
 
+    fn open_time_window(&mut self, line: LineRef) {
+        let (stamp, node) = {
+            let Some(doc) = self.session.doc(line.doc) else {
+                return;
+            };
+            let stamp = doc.time_at(line.line as usize);
+            let node = if let Some(bag) = doc.bag() {
+                let name = bag.node(line.line as usize);
+                if name.is_empty() {
+                    None
+                } else {
+                    Some(name.to_string())
+                }
+            } else {
+                self.session
+                    .plugin_for(line.doc)
+                    .field(doc.line_text(line.line as usize), "node")
+            };
+            (stamp, node)
+        };
+        let Some(stamp) = stamp else {
+            self.status = "这一行没有时间戳".to_string();
+            return;
+        };
+        const WINDOW_NS: i64 = 50_000_000;
+        match self.session.open_time_window(
+            line.doc,
+            stamp - WINDOW_NS,
+            stamp + WINDOW_NS,
+            node.as_deref(),
+        ) {
+            Ok(view) => {
+                let path = self.session.view_path(view);
+                let rows = self.session.visible_len(view);
+                self.set_active_path(path);
+                self.status = format!("已打开 ±50ms · {rows} 行");
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
     fn open_mcap_history(&mut self, doc: DocId, kind: HistoryKind) {
         let root = if let Some(root) = doc_root(&self.session, doc) {
             root
@@ -3567,6 +3614,9 @@ impl NeoLogApp {
         let seen = format!("{doc}:mcap-seen");
         if self.mcap_expanded.insert(seen) {
             for branch in &roots {
+                if branch_is_high_rate(branch) {
+                    continue;
+                }
                 self.mcap_expanded
                     .insert(format!("{doc}:topic:{}", branch.path));
             }
@@ -3610,9 +3660,14 @@ impl NeoLogApp {
             }
             if let Some(topic) = &branch.topic {
                 ui.label(
-                    RichText::new(format!("{} · {}", topic.count, rate_label(topic.hz())))
-                        .size(10.0)
-                        .color(theme::p().faint),
+                    RichText::new(format!(
+                        "{} · {} · 间隙 {}",
+                        topic.count,
+                        rate_label(topic.hz()),
+                        gap_label(topic.max_gap_ns)
+                    ))
+                    .size(10.0)
+                    .color(theme::p().faint),
                 );
                 if ui.small_button("历史").clicked() {
                     *action = Some((doc, HistoryKind::Topic(topic.name.clone())));
@@ -3737,6 +3792,7 @@ impl NeoLogApp {
             .session
             .docs()
             .iter()
+            .filter(|doc| !doc.ephemeral)
             .map(|doc| {
                 (
                     doc.id,
@@ -3756,7 +3812,7 @@ impl NeoLogApp {
             .all()
             .map(|plugin| (plugin.id().to_string(), plugin.name().to_string()))
             .collect();
-        let docs_len = docs.len();
+        let docs_len = self.session.docs().len();
         self.merge_selected.resize(docs_len, false);
 
         let mut plugin_change = None;
@@ -3790,7 +3846,7 @@ impl NeoLogApp {
                 docs.iter().enumerate()
             {
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.merge_selected[idx], "合并");
+                    ui.checkbox(&mut self.merge_selected[*doc_id as usize], "合并");
                     let (dot, _) =
                         ui.allocate_exact_size(egui::Vec2::splat(8.0), egui::Sense::hover());
                     ui.painter()
@@ -4475,6 +4531,7 @@ impl NeoLogApp {
             ),
             RowAction::FilterModule(module) => self.fork_from(origin, module_query(&module), side),
             RowAction::Correlate { key, value } => self.open_correlation(&key, &value),
+            RowAction::TimeWindow(line) => self.open_time_window(line),
             RowAction::GlobalSearch(word) => {
                 self.find_input = word;
                 self.open_global_search();
@@ -5106,6 +5163,34 @@ fn insert_topic(level: &mut Vec<TopicBranch>, segments: &[&str], path: &str, top
         insert_topic(&mut branch.children, rest, &next_path, topic);
     }
     level.push(branch);
+}
+
+fn gap_label(gap_ns: i64) -> String {
+    if gap_ns <= 0 {
+        return "—".to_string();
+    }
+    let ms = gap_ns as f64 / 1_000_000.0;
+    if ms >= 1000.0 {
+        format!("{:.1}s", ms / 1000.0)
+    } else if ms >= 10.0 {
+        format!("{ms:.0}ms")
+    } else {
+        format!("{ms:.1}ms")
+    }
+}
+
+fn topic_is_high_rate(topic: &McapTopic) -> bool {
+    let name = topic.name.to_ascii_lowercase();
+    topic.hz() >= 20.0 || name.contains("/tf") || name.contains("imu")
+}
+
+fn branch_is_high_rate(branch: &TopicBranch) -> bool {
+    let own = branch.topic.as_ref().is_some_and(topic_is_high_rate);
+    if branch.children.is_empty() {
+        return own;
+    }
+    own && branch.children.iter().all(branch_is_high_rate)
+        || branch.topic.is_none() && branch.children.iter().all(branch_is_high_rate)
 }
 
 fn rate_label(hz: f64) -> String {

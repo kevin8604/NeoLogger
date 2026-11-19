@@ -4,9 +4,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::bits::Bitmap;
-use crate::filter::{parse_query, MatchCtx, Query};
+use crate::filter::{parse_query, IndexedLine, MatchCtx, Query};
 use crate::mcap::{self, HistoryKind};
 use crate::merge::merge_docs;
+use crate::plugin::Severity;
 use crate::plugin::{LogPlugin, PluginRegistry};
 use crate::source::{DocId, LineRef, LogDoc, TextEncoding};
 use crate::style::{HighlightRule, RowStyle};
@@ -268,6 +269,11 @@ impl Session {
         let day_base = old.day_base;
         let encoding = old.encoding;
         let unmapped = old.unmapped;
+        if matches!(mode, ReloadMode::Append) {
+            if let Some(report) = self.append_mcap_file(doc_id)? {
+                return Ok(report);
+            }
+        }
         let mut doc = if unmapped {
             LogDoc::open_owned(doc_id, &path, Some(encoding))?
         } else {
@@ -516,12 +522,12 @@ impl Session {
         {
             return Err("当前文档不是 MCAP".to_string());
         }
+        let id = self.fork_view(root, &query)?;
         let truncated = if let Some(key) = kind.series_key() {
             self.materialize_series(doc, &key)?
         } else {
             false
         };
-        let id = self.fork_view(root, &query)?;
         let note = if truncated {
             "原始采样已保留前 10000 行"
         } else {
@@ -604,52 +610,165 @@ impl Session {
     }
 
     fn rewrite_series(&mut self, doc: DocId, keys: &[String]) -> bool {
-        if let Some(document) = self.docs.get_mut(doc as usize) {
-            document.retain_message_prefix();
-            if let Some(catalog) = document.mcap.as_mut() {
-                catalog.series = keys.to_vec();
-            }
-        }
-        let message_lines = self
-            .docs
-            .get(doc as usize)
-            .and_then(|document| document.mcap())
-            .map(|catalog| catalog.message_lines)
-            .unwrap_or(0);
-        let lines: Vec<String> = (0..message_lines)
-            .filter_map(|idx| {
-                self.docs
-                    .get(doc as usize)
-                    .map(|document| document.line_text(idx).to_string())
-            })
-            .collect();
-        let borrowed: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let mut extra = String::new();
         let mut truncated = false;
         for series in keys {
             let Some((topic, field, raw)) = split_series(series) else {
                 continue;
             };
-            let (text, cut) = mcap::project_history(&borrowed, &topic, &field, raw);
+            let (text, cut) = {
+                let Some(bag) = self
+                    .docs
+                    .get(doc as usize)
+                    .and_then(|document| document.bag())
+                else {
+                    continue;
+                };
+                bag.project(&topic, &field, raw)
+            };
             truncated |= cut;
-            extra.push_str(&text);
+            let history = self.upsert_history(doc, series, &text);
+            self.retarget_series(doc, series, history);
         }
-        if let Some(document) = self.docs.get_mut(doc as usize) {
-            document.append_owned(&extra);
-        }
-        if let Some(set) = self.bookmarks.get_mut(&doc) {
-            set.retain(|line| (*line as usize) < message_lines);
-            if set.is_empty() {
-                self.bookmarks.remove(&doc);
-            }
-        }
-        let plugin = self.plugin_for_id(doc);
-        if let Some(document) = self.docs.get_mut(doc as usize) {
-            apply_plugin(document, plugin.as_ref());
-        }
-        self.rebuild_all();
         self.touch();
         truncated
+    }
+
+    fn upsert_history(&mut self, owner: DocId, key: &str, text: &str) -> DocId {
+        let marker = format!("{}#history#{key}", self.docs[owner as usize].path.display());
+        if let Some(index) = self
+            .docs
+            .iter()
+            .position(|doc| doc.ephemeral && doc.path.to_string_lossy() == marker)
+        {
+            let id = index as DocId;
+            self.docs[index] = history_doc(id, marker, text);
+            let plugin = self.plugins.by_id("mcap");
+            apply_plugin(&mut self.docs[index], plugin.as_ref());
+            return id;
+        }
+        let id = self.docs.len() as DocId;
+        let mut doc = history_doc(id, marker, text);
+        let plugin = self.plugins.by_id("mcap");
+        apply_plugin(&mut doc, plugin.as_ref());
+        self.docs.push(doc);
+        id
+    }
+
+    fn retarget_series(&mut self, owner: DocId, key: &str, history: DocId) {
+        let query = format!("field:series={key}");
+        let views: Vec<ViewId> = self
+            .views
+            .iter()
+            .flatten()
+            .filter(|view| view.query == query)
+            .map(|view| view.id)
+            .collect();
+        for id in views {
+            let Some(root) = self.view_path(id).first().copied() else {
+                continue;
+            };
+            if self.root_doc(root) != Some(owner) {
+                continue;
+            }
+            if let Some(node) = self.views[id as usize].as_mut() {
+                node.base = Base::Doc(history);
+            }
+            self.recompute_subtree(id);
+        }
+    }
+
+    /// A sub-tab of the merged view, or of the bag itself, covering ±50ms
+    /// around a line and the other topics published by the same node.
+    pub fn open_time_window(
+        &mut self,
+        doc: DocId,
+        start: i64,
+        end: i64,
+        node: Option<&str>,
+    ) -> Result<ViewId, String> {
+        let root = self
+            .host_root(doc)
+            .ok_or_else(|| "没有可以挂时间窗的视图".to_string())?;
+        let mut query = format!(
+            "\"time:{}..{}\"",
+            crate::time::format_ts(start),
+            crate::time::format_ts(end)
+        );
+        let node = node.filter(|node| !node.is_empty() && *node != "-");
+        if let Some(node) = node {
+            query.push(' ');
+            query.push_str(&mcap::field_term("node", node));
+        }
+        if let Some(existing) = self.find_query(root, &query) {
+            return Ok(existing);
+        }
+        let id = self.fork_view(root, &query)?;
+        let title = match node {
+            Some(node) => format!("±50ms {node}"),
+            None => "±50ms".to_string(),
+        };
+        self.set_view_meta(id, &title, "同一时刻的其他 topic");
+        Ok(id)
+    }
+
+    fn host_root(&self, doc: DocId) -> Option<ViewId> {
+        let mut single = None;
+        for &root in &self.roots {
+            match self.view(root).map(|view| &view.base) {
+                Some(Base::Merged(docs)) if docs.contains(&doc) => return Some(root),
+                Some(Base::Doc(id)) if *id == doc => single = Some(root),
+                _ => {}
+            }
+        }
+        single
+    }
+
+    fn append_mcap_file(&mut self, doc_id: DocId) -> io::Result<Option<ReloadReport>> {
+        let Some(doc) = self.docs.get(doc_id as usize) else {
+            return Ok(None);
+        };
+        let Some(stored) = doc.bag().map(|bag| bag.stored_len()) else {
+            return Ok(None);
+        };
+        let path = doc.path.clone();
+        let lines_now = doc.len();
+        let mut file = std::fs::File::open(&path)?;
+        let len = file.metadata()?.len();
+        if len < stored {
+            return Ok(None);
+        }
+        if len == stored {
+            return Ok(Some(ReloadReport {
+                lines: lines_now,
+                dropped_bookmarks: 0,
+            }));
+        }
+        use std::io::{Read, Seek, SeekFrom};
+        file.seek(SeekFrom::Start(stored))?;
+        let mut extra = vec![0u8; (len - stored) as usize];
+        file.read_exact(&mut extra)?;
+        drop(file);
+        self.docs[doc_id as usize].append_mcap(&extra);
+        let plugin = self.plugin_for_id(doc_id);
+        if let Some(document) = self.docs.get_mut(doc_id as usize) {
+            apply_plugin(document, plugin.as_ref());
+        }
+        let lines = self.docs[doc_id as usize].len();
+        let dropped_bookmarks = match self.bookmarks.get_mut(&doc_id) {
+            Some(set) => {
+                let before = set.len();
+                set.retain(|line| (*line as usize) < lines);
+                before - set.len()
+            }
+            None => 0,
+        };
+        self.rebuild_all();
+        self.rebuild_mcap_series();
+        self.touch();
+        Ok(Some(ReloadReport {
+            lines,
+            dropped_bookmarks,
+        }))
     }
 
     fn plugin_for_id(&self, doc: DocId) -> Arc<dyn LogPlugin> {
@@ -1139,6 +1258,14 @@ impl Session {
             if line >= doc.len() {
                 continue;
             }
+            if !query.scans_text() {
+                if doc.bag().is_some() {
+                    if query.matches_index(&BagRow { doc, line }) {
+                        hits.push(idx);
+                    }
+                    continue;
+                }
+            }
             let ctx = MatchCtx {
                 text: doc.line_text(line),
                 plugin: plugins[lr.doc as usize].as_ref(),
@@ -1183,8 +1310,62 @@ impl Session {
     }
 }
 
+struct BagRow<'a> {
+    doc: &'a LogDoc,
+    line: usize,
+}
+
+impl IndexedLine for BagRow<'_> {
+    fn severity(&self) -> Option<Severity> {
+        self.doc.bag().map(|bag| bag.severity(self.line))
+    }
+
+    fn topic(&self) -> &str {
+        self.doc.bag().map(|bag| bag.topic(self.line)).unwrap_or("")
+    }
+
+    fn node(&self) -> &str {
+        self.doc.bag().map(|bag| bag.node(self.line)).unwrap_or("")
+    }
+
+    fn schema(&self) -> &str {
+        self.doc
+            .bag()
+            .map(|bag| bag.schema_name(self.line))
+            .unwrap_or("")
+    }
+
+    fn log_like(&self) -> bool {
+        self.doc.bag().is_some_and(|bag| bag.log_like(self.line))
+    }
+
+    fn time(&self) -> i64 {
+        self.doc.time_at(self.line).unwrap_or(0)
+    }
+
+    fn number(&self, key: &str) -> Option<f64> {
+        self.doc.bag().and_then(|bag| bag.number(self.line, key))
+    }
+}
+
+fn history_doc(id: DocId, marker: String, text: &str) -> LogDoc {
+    let mut doc = LogDoc::from_string(id, marker, text.to_string());
+    doc.ephemeral = true;
+    doc.unmapped = true;
+    doc
+}
+
 fn apply_plugin(doc: &mut LogDoc, plugin: &dyn LogPlugin) {
     doc.plugin_id = plugin.id().to_string();
+    if doc.bag().is_some() {
+        let timeline = time::build_timeline(doc.len(), |index| {
+            let stamp = doc.mcap_log_ns(index);
+            (stamp > 0).then_some(stamp)
+        });
+        doc.set_times(timeline.times);
+        doc.set_owned(timeline.owned);
+        return;
+    }
     let day_base = doc.day_base;
     let timeline =
         time::build_timeline(doc.len(), |i| plugin.timestamp(doc.line_text(i), day_base));

@@ -84,9 +84,11 @@ pub struct LogDoc {
     /// When set, reloads read into memory and drop the file so another process
     /// can truncate or replace it. A live mapping blocks copytruncate on Windows.
     pub unmapped: bool,
-    /// Present when the file was an MCAP bag. Payloads are not retained; the
-    /// text is one short line per message plus any history projection.
-    pub mcap: Option<McapCatalog>,
+    /// Chunk index for an MCAP bag. Lines are formatted on demand.
+    bag: Option<mcap::McapBag>,
+    /// History projections and other synthetic documents. They are not files
+    /// and are left out of the saved session.
+    pub ephemeral: bool,
 }
 
 impl LogDoc {
@@ -178,17 +180,34 @@ impl LogDoc {
             encoding,
             missing,
             unmapped: false,
-            mcap: None,
+            bag: None,
+            ephemeral: false,
         }
     }
 
     pub fn mcap(&self) -> Option<&McapCatalog> {
-        self.mcap.as_ref()
+        self.bag.as_ref().map(|bag| bag.catalog())
+    }
+
+    pub fn bag(&self) -> Option<&mcap::McapBag> {
+        self.bag.as_ref()
+    }
+
+    pub fn mcap_log_ns(&self, line: usize) -> i64 {
+        self.bag.as_ref().map(|bag| bag.clock(line)).unwrap_or(0)
+    }
+
+    /// Reads only the bytes past the indexed prefix and appends new records.
+    pub fn append_mcap(&mut self, extra: &[u8]) -> usize {
+        let Some(bag) = self.bag.as_mut() else {
+            return 0;
+        };
+        bag.append(extra)
     }
 
     /// Drops generated history lines so message lines stay at their old indexes.
     pub fn retain_message_prefix(&mut self) {
-        let Some(count) = self.mcap.as_ref().map(|catalog| catalog.message_lines) else {
+        let Some(count) = self.mcap().map(|catalog| catalog.message_lines) else {
             return;
         };
         if count >= self.len() {
@@ -251,14 +270,21 @@ impl LogDoc {
     }
 
     pub fn len(&self) -> usize {
-        self.starts.len()
+        if let Some(bag) = &self.bag {
+            bag.len()
+        } else {
+            self.starts.len()
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.starts.is_empty()
+        self.len() == 0
     }
 
     pub fn line_text(&self, line: usize) -> &str {
+        if let Some(bag) = &self.bag {
+            return bag.line(line);
+        }
         let bytes = self.text.bytes();
         let start = self.starts[line];
         let mut end = self
@@ -342,15 +368,14 @@ impl LogDoc {
 }
 
 fn doc_from_mcap(id: DocId, path: PathBuf, bytes: &[u8]) -> LogDoc {
-    let decoded = mcap::decode(bytes);
     let mut doc = LogDoc::from_text(
         id,
         path,
-        Text::Owned(decoded.text.into_boxed_str()),
+        Text::Owned(Box::from("")),
         TextEncoding::Utf8,
         false,
     );
-    doc.mcap = Some(decoded.catalog);
+    doc.bag = Some(mcap::McapBag::open(bytes.to_vec()));
     doc.unmapped = true;
     doc
 }

@@ -35,7 +35,41 @@ pub enum Filter {
     Bookmarked,
     /// Same trace / request / correlation id, matched across files.
     Id(Needle),
+    /// Numeric comparison, `field:temp>40` and the other three operators.
+    FieldNum {
+        key: String,
+        op: NumOp,
+        value: f64,
+    },
     Not(Box<Filter>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumOp {
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+impl NumOp {
+    pub fn compare(self, left: f64, right: f64) -> bool {
+        match self {
+            NumOp::Gt => left > right,
+            NumOp::Ge => left >= right,
+            NumOp::Lt => left < right,
+            NumOp::Le => left <= right,
+        }
+    }
+
+    fn token(self) -> &'static str {
+        match self {
+            NumOp::Gt => ">",
+            NumOp::Ge => ">=",
+            NumOp::Lt => "<",
+            NumOp::Le => "<=",
+        }
+    }
 }
 
 impl Filter {
@@ -88,6 +122,11 @@ impl Filter {
             }
             Filter::Bookmarked => cx.bookmarked,
             Filter::Id(needle) => crate::correlate::line_has_id(cx.plugin, cx.text, needle.raw()),
+            Filter::FieldNum { key, op, value } => cx
+                .plugin
+                .field(cx.text, key)
+                .and_then(|text| text.parse::<f64>().ok())
+                .is_some_and(|got| op.compare(got, *value)),
             Filter::Not(inner) => !inner.matches(cx),
         }
     }
@@ -130,6 +169,7 @@ impl Filter {
             }
             Filter::Bookmarked => "bm:".to_string(),
             Filter::Id(needle) => format!("id:{}", needle.raw()),
+            Filter::FieldNum { key, op, value } => format!("field:{key}{}{value}", op.token()),
             Filter::Not(f) => format!("!{}", f.describe()),
         }
     }
@@ -191,6 +231,16 @@ impl Query {
 
     pub fn uses_bookmarks(&self) -> bool {
         self.expr.uses_bookmarks()
+    }
+
+    /// True when a correct answer needs the formatted line. Topic, level,
+    /// time and numeric field comparisons can be answered from an index.
+    pub fn scans_text(&self) -> bool {
+        expr_scans(&self.expr)
+    }
+
+    pub fn matches_index(&self, row: &dyn IndexedLine) -> bool {
+        expr_index(&self.expr, row)
     }
 
     pub fn only_atom(&self) -> Option<&Filter> {
@@ -369,6 +419,12 @@ fn parse_positive(term: &str) -> Result<Filter, String> {
         return Ok(Filter::Module(Needle::new(rest, false)));
     }
     if let Some(rest) = term.strip_prefix("field:") {
+        if let Some(filter) = parse_field_cmp(rest) {
+            return Ok(filter);
+        }
+        if rest.contains('>') || rest.contains('<') {
+            return Err("数值比较格式: field:key>40，也支持 >=、<=、<".to_string());
+        }
         let (key, value) = rest
             .split_once('=')
             .ok_or_else(|| "字段过滤格式: field:key=value 或 field:key~=value".to_string())?;
@@ -412,6 +468,124 @@ fn parse_positive(term: &str) -> Result<Filter, String> {
         }
     }
     Ok(Filter::Contains(Needle::new(term, false)))
+}
+
+/// Facts already known from a bag index, before a line is formatted.
+pub trait IndexedLine {
+    fn severity(&self) -> Option<Severity>;
+    fn topic(&self) -> &str;
+    fn node(&self) -> &str;
+    fn schema(&self) -> &str;
+    fn log_like(&self) -> bool;
+    fn time(&self) -> i64;
+    fn number(&self, key: &str) -> Option<f64>;
+}
+
+fn expr_scans(expr: &Expr) -> bool {
+    match expr {
+        Expr::True => false,
+        Expr::And(items) | Expr::Or(items) => items.iter().any(expr_scans),
+        Expr::Not(inner) => expr_scans(inner),
+        Expr::Atom(filter) => filter_scans(filter),
+    }
+}
+
+fn filter_scans(filter: &Filter) -> bool {
+    match filter {
+        Filter::Contains(_) | Filter::Regex { .. } | Filter::Id(_) | Filter::Bookmarked => true,
+        Filter::Field { key, exact, .. } => {
+            !*exact
+                || !matches!(
+                    key.as_str(),
+                    "topic" | "node" | "schema" | "log" | "series" | "level"
+                )
+        }
+        Filter::Not(inner) => filter_scans(inner),
+        _ => false,
+    }
+}
+
+fn expr_index(expr: &Expr, row: &dyn IndexedLine) -> bool {
+    match expr {
+        Expr::True => true,
+        Expr::And(items) => items.iter().all(|item| expr_index(item, row)),
+        Expr::Or(items) => items.iter().any(|item| expr_index(item, row)),
+        Expr::Not(inner) => !expr_index(inner, row),
+        Expr::Atom(filter) => filter_index(filter, row),
+    }
+}
+
+fn filter_index(filter: &Filter, row: &dyn IndexedLine) -> bool {
+    match filter {
+        Filter::LevelAtLeast(sev) => row.severity().is_some_and(|level| level >= *sev),
+        Filter::Level(sev) => row.severity() == Some(*sev),
+        Filter::Module(needle) => needle.contains(row.topic()),
+        Filter::Field {
+            key,
+            needle,
+            exact: true,
+        } => match key.as_str() {
+            "topic" => needle.raw() == row.topic(),
+            "node" => !row.node().is_empty() && needle.raw() == row.node(),
+            "schema" => needle.raw() == row.schema(),
+            "log" => needle.raw() == if row.log_like() { "1" } else { "0" },
+            "series" => needle.raw() == "-",
+            "level" => row
+                .severity()
+                .is_some_and(|level| level.label().eq_ignore_ascii_case(needle.raw())),
+            _ => false,
+        },
+        Filter::FieldNum { key, op, value } => {
+            row.number(key).is_some_and(|got| op.compare(got, *value))
+        }
+        Filter::TimeRange {
+            start,
+            end,
+            absolute,
+            wrap,
+        } => {
+            let time = row.time();
+            time > 0
+                && if *absolute {
+                    *start <= time && time < *end
+                } else {
+                    let tod = time.rem_euclid(crate::time::NS_PER_DAY);
+                    if *wrap {
+                        tod >= *start || tod < *end
+                    } else {
+                        *start <= tod && tod < *end
+                    }
+                }
+        }
+        Filter::Not(inner) => !filter_index(inner, row),
+        _ => false,
+    }
+}
+
+fn parse_field_cmp(rest: &str) -> Option<Filter> {
+    for (token, op) in [
+        (">=", NumOp::Ge),
+        ("<=", NumOp::Le),
+        (">", NumOp::Gt),
+        ("<", NumOp::Lt),
+    ] {
+        let Some((key, value)) = rest.split_once(token) else {
+            continue;
+        };
+        if key.is_empty() || key.contains('~') || key.contains('=') {
+            return None;
+        }
+        let value = value.parse::<f64>().ok()?;
+        if !value.is_finite() {
+            return None;
+        }
+        return Some(Filter::FieldNum {
+            key: key.to_string(),
+            op,
+            value,
+        });
+    }
+    None
 }
 
 fn parse_time_filter(rest: &str) -> Result<Filter, String> {
@@ -666,6 +840,20 @@ mod tests {
         let contains = parse_query("field:module~=lid").unwrap();
         assert!(contains.matches(&ctx("level=INFO module=lidar msg=ready", &plugin, false)));
         assert!(parse_query("field:broken").is_err());
+    }
+
+    #[test]
+    fn numeric_field_comparison_parses_and_matches() {
+        let plugin = PlainPlugin;
+        let query = parse_query("field:temp>40").unwrap();
+        assert!(!query.scans_text());
+        assert!(query.matches(&ctx("INFO temp=41 hot", &plugin, false)));
+        assert!(!query.matches(&ctx("INFO temp=40 warm", &plugin, false)));
+        let ge = parse_query("field:temp>=40").unwrap();
+        assert!(ge.matches(&ctx("INFO temp=40 warm", &plugin, false)));
+        assert!(parse_query("field:temp<10")
+            .unwrap()
+            .matches(&ctx("temp=9", &plugin, false)));
     }
 
     #[test]

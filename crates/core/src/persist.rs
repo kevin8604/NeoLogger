@@ -107,19 +107,25 @@ impl SessionSnapshot {
 
 impl Session {
     pub fn snapshot(&self) -> SessionSnapshot {
+        let mut doc_map = vec![None; self.docs().len()];
+        let mut docs = Vec::new();
+        for (index, doc) in self.docs().iter().enumerate() {
+            if doc.ephemeral {
+                continue;
+            }
+            doc_map[index] = Some(docs.len() as u32);
+            docs.push(DocSnapshot {
+                path: doc.path.clone(),
+                plugin_id: doc.plugin_id.clone(),
+                day_base: doc.day_base,
+                encoding: doc.encoding.id().to_string(),
+                missing: doc.missing,
+            });
+        }
+        let map_doc = |id: crate::DocId| doc_map.get(id as usize).copied().flatten().unwrap_or(id);
         SessionSnapshot {
             version: VERSION,
-            docs: self
-                .docs()
-                .iter()
-                .map(|doc| DocSnapshot {
-                    path: doc.path.clone(),
-                    plugin_id: doc.plugin_id.clone(),
-                    day_base: doc.day_base,
-                    encoding: doc.encoding.id().to_string(),
-                    missing: doc.missing,
-                })
-                .collect(),
+            docs,
             views: self
                 .views()
                 .map(|view| ViewSnapshot {
@@ -128,8 +134,13 @@ impl Session {
                     note: view.note.clone(),
                     query: view.query.clone(),
                     base: match &view.base {
-                        Base::Doc(doc) => BaseSnapshot::Doc(*doc),
-                        Base::Merged(docs) => BaseSnapshot::Merged(docs.clone()),
+                        Base::Doc(doc) if self.doc(*doc).is_some_and(|doc| doc.ephemeral) => {
+                            BaseSnapshot::View(view.parent.unwrap_or(view.id))
+                        }
+                        Base::Doc(doc) => BaseSnapshot::Doc(map_doc(*doc)),
+                        Base::Merged(ids) => {
+                            BaseSnapshot::Merged(ids.iter().copied().map(map_doc).collect())
+                        }
                         Base::View(parent) => BaseSnapshot::View(*parent),
                     },
                     parent: view.parent,
@@ -138,11 +149,15 @@ impl Session {
             roots: self.roots().to_vec(),
             bookmarks: self
                 .doc_ids()
-                .map(|doc| DocBookmarks {
-                    doc,
-                    lines: self.bookmark_list(doc),
+                .filter_map(|doc| {
+                    let mapped = doc_map.get(doc as usize).copied().flatten()?;
+                    let lines = self.bookmark_list(doc);
+                    if lines.is_empty() {
+                        None
+                    } else {
+                        Some(DocBookmarks { doc: mapped, lines })
+                    }
                 })
-                .filter(|entry| !entry.lines.is_empty())
                 .collect(),
             rules: self
                 .rules()

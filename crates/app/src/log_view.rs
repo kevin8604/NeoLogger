@@ -214,6 +214,8 @@ pub enum RowAction {
         key: String,
         value: String,
     },
+    /// Other topics from the same node, ±50ms around this line.
+    TimeWindow(LineRef),
     GlobalSearch(String),
     ToggleFold(usize),
 }
@@ -899,6 +901,24 @@ fn row_context_menu(
                 true,
             ) {
                 out.action = Some(RowAction::FilterModule(module.clone()));
+                ui.close_menu();
+            }
+        }
+        let stamp = session
+            .doc(lr.doc)
+            .and_then(|doc| doc.time_at(lr.line as usize));
+        if stamp.is_some() {
+            let same_node = plugin.field(text, "node").is_some_and(|node| {
+                let node = node.trim();
+                !node.is_empty() && node != "-"
+            });
+            let label = if same_node {
+                "同节点 ±50ms"
+            } else {
+                "前后 ±50ms"
+            };
+            if menu_button(ui, theme::ICON_COMPARE, label, true) {
+                out.action = Some(RowAction::TimeWindow(lr));
                 ui.close_menu();
             }
         }
