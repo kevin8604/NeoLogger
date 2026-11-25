@@ -70,6 +70,15 @@ impl Severity {
             Self::Fatal => Rgb::new(255, 80, 140),
         }
     }
+
+    /// Color used when painting a level token in a log line. Warning, error
+    /// and fatal use the same blue as info.
+    pub fn line_color(self) -> Rgb {
+        match self {
+            Self::Warn | Self::Error | Self::Fatal => Self::Info.color(),
+            other => other.color(),
+        }
+    }
 }
 
 /// Walks every word token and reports severity keywords. A token match is
@@ -141,8 +150,8 @@ pub fn detect_severity(line: &str) -> Option<Severity> {
 pub fn decorate_severity(line: &str, out: &mut Vec<StyledSpan>) {
     scan_severities(line, |start, end, sev| {
         let style = TextStyle {
-            fg: Some(sev.color()),
-            bold: matches!(sev, Severity::Error | Severity::Fatal),
+            fg: Some(sev.line_color()),
+            bold: false,
             ..Default::default()
         };
         if let Some(span) = StyledSpan::new(start, end, style) {
@@ -154,21 +163,6 @@ pub fn decorate_severity(line: &str, out: &mut Vec<StyledSpan>) {
 
 pub fn row_style_for(sev: Option<Severity>) -> RowStyle {
     match sev {
-        Some(Severity::Fatal) => RowStyle {
-            bg: Some(Rgb::new(94, 18, 32)),
-            fg: Some(Rgb::new(255, 214, 224)),
-            bold: true,
-        },
-        Some(Severity::Error) => RowStyle {
-            bg: Some(Rgb::new(66, 22, 26)),
-            fg: None,
-            bold: true,
-        },
-        Some(Severity::Warn) => RowStyle {
-            bg: Some(Rgb::new(56, 48, 16)),
-            fg: None,
-            bold: false,
-        },
         Some(Severity::Debug) => RowStyle {
             bg: None,
             fg: Some(Rgb::new(160, 160, 160)),
@@ -515,10 +509,17 @@ mod tests {
     }
 
     #[test]
-    fn error_gets_row_background() {
-        let style = row_style_for(Some(Severity::Error));
-        assert!(style.bg.is_some());
-        assert!(style.bold);
+    fn warn_error_and_fatal_match_info() {
+        let info = row_style_for(Some(Severity::Info));
+        assert_eq!(row_style_for(Some(Severity::Warn)), info);
+        assert_eq!(row_style_for(Some(Severity::Error)), info);
+        assert_eq!(row_style_for(Some(Severity::Fatal)), info);
+        let mut spans = Vec::new();
+        decorate_severity("WARN ERROR FATAL", &mut spans);
+        assert!(spans
+            .iter()
+            .all(|span| span.style.fg == Some(Severity::Info.color())));
+        assert!(spans.iter().all(|span| !span.style.bold));
     }
 
     #[test]

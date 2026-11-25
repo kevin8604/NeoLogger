@@ -201,6 +201,7 @@ pub struct Response {
 pub enum RowAction {
     CopyLine(LineRef),
     CopyText(String),
+    InspectPayload(LineRef),
     ToggleBookmark(LineRef),
     Highlight {
         line: LineRef,
@@ -210,6 +211,9 @@ pub enum RowAction {
     FilterWord(String),
     FilterLevel(Severity),
     FilterModule(String),
+    ExcludeWord(String),
+    ExcludeLevel(Severity),
+    ExcludeModule(String),
     Correlate {
         key: String,
         value: String,
@@ -540,9 +544,11 @@ impl RowCache {
 fn build_row_paint(session: &Session, lr: LineRef, find: Option<&SearchMatcher>) -> RowPaint {
     let text = session.line_text(lr);
     let plugin = session.plugin_for(lr.doc);
+    let severity = plugin.severity(text);
     let mut style = plugin.row_style(text);
     let mut spans = Vec::new();
     plugin.decorate(text, &mut spans);
+    theme::apply_level_colors(severity, &mut style, &mut spans);
     for rule in session.rules_for(lr) {
         if rule.is_match(text) {
             rule.collect_spans(text, &mut spans);
@@ -849,6 +855,19 @@ fn row_context_menu(
             }
         }
 
+        if session
+            .doc(lr.doc)
+            .and_then(|doc| doc.bag())
+            .and_then(|bag| bag.payload_kind(lr.line as usize))
+            .is_some()
+        {
+            ui.separator();
+            if menu_button(ui, theme::ICON_INFO, "检视原始载荷…", true) {
+                out.action = Some(RowAction::InspectPayload(lr));
+                ui.close_menu();
+            }
+        }
+
         ui.separator();
         let bookmark = if marked {
             "移除书签"
@@ -881,6 +900,15 @@ fn row_context_menu(
                 out.action = Some(RowAction::FilterWord(word.clone()));
                 ui.close_menu();
             }
+            if menu_button(
+                ui,
+                theme::ICON_CLEAR,
+                &format!("排除 \"{}\"", short_label(word, 18)),
+                true,
+            ) {
+                out.action = Some(RowAction::ExcludeWord(word.clone()));
+                ui.close_menu();
+            }
         }
         if let Some(severity) = severity {
             if menu_button(
@@ -892,6 +920,15 @@ fn row_context_menu(
                 out.action = Some(RowAction::FilterLevel(severity));
                 ui.close_menu();
             }
+            if menu_button(
+                ui,
+                theme::ICON_CLEAR,
+                &format!("排除 {} 级", severity.label()),
+                true,
+            ) {
+                out.action = Some(RowAction::ExcludeLevel(severity));
+                ui.close_menu();
+            }
         }
         if let Some(module) = &module {
             if menu_button(
@@ -901,6 +938,15 @@ fn row_context_menu(
                 true,
             ) {
                 out.action = Some(RowAction::FilterModule(module.clone()));
+                ui.close_menu();
+            }
+            if menu_button(
+                ui,
+                theme::ICON_CLEAR,
+                &format!("排除模块 {}", short_label(module, 16)),
+                true,
+            ) {
+                out.action = Some(RowAction::ExcludeModule(module.clone()));
                 ui.close_menu();
             }
         }

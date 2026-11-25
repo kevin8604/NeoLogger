@@ -3,6 +3,7 @@ pub mod correlate;
 pub mod filter;
 pub mod matcher;
 pub mod mcap;
+pub mod mcap_analysis;
 pub mod merge;
 pub mod persist;
 pub mod plugin;
@@ -14,8 +15,16 @@ pub mod time;
 
 pub use bits::Bitmap;
 pub use correlate::{correlation_ids, line_has_id, CorrelationId};
-pub use filter::{parse_query, Filter, MatchCtx, Query};
-pub use mcap::{HistoryKind, McapCatalog, McapNode, McapProp, McapTopic};
+pub use filter::{invert_query, parse_query, Filter, MatchCtx, Query};
+pub use mcap::{
+    sorted_topics, topics_query, HistoryKind, McapCatalog, McapHealth, McapNode, McapPayload,
+    McapPayloadKind, McapProp, McapTopic, McapTopicSort,
+};
+pub use mcap_analysis::{
+    clock_bias, clock_points, detect_anomalies, events, series, time_range_query, topic_timing,
+    McapAnomaly, McapAnomalyKind, McapAnomalyRules, McapBiasSummary, McapClock, McapClockPoint,
+    McapEvent, McapPoint, McapSeries, McapTiming, McapTimingPoint,
+};
 pub use persist::{MatcherSnapshot, SessionSnapshot};
 pub use plugin::{PluginRegistry, Severity};
 pub use session::{

@@ -8,14 +8,14 @@ use eframe::egui::{self, Align, Align2, Key, Layout, Modifiers, RichText, TextEd
 use neolog_core::matcher::{SearchMatcher, SearchOptions};
 use neolog_core::DocId;
 use neolog_core::{
-    format_ts, Base, HighlightRule, HistoryKind, LineRef, McapNode, McapTopic, PluginRegistry,
-    ReloadMode, Rgb, RuleScope, Session, SessionSnapshot, Severity, TextEncoding, TextStyle,
-    ViewId,
+    format_ts, sorted_topics, topics_query, Base, HighlightRule, HistoryKind, LineRef, McapNode,
+    McapPayload, McapPayloadKind, McapTopic, McapTopicSort, PluginRegistry, ReloadMode, Rgb,
+    RuleScope, Session, SessionSnapshot, Severity, TextEncoding, TextStyle, ViewId,
 };
 use neolog_plugins::builtin_plugins;
 use notify::Watcher;
 
-use crate::{config, demo, log_view, stats, theme};
+use crate::{config, demo, export, log_view, mcap_analysis, payload, stats, theme};
 
 pub struct NeoLogApp {
     session: Session,
@@ -26,6 +26,7 @@ pub struct NeoLogApp {
     filter_focus: bool,
     filter_error: Option<String>,
     filter_help: bool,
+    level_color_open: bool,
     highlight_pop: Option<PendingHighlight>,
     synced_view: Option<ViewId>,
     filter_input: String,
@@ -99,6 +100,25 @@ pub struct NeoLogApp {
     sidebar_open: bool,
     sidebar_guard: bool,
     mcap_expanded: HashSet<String>,
+    mcap_health_doc: Option<DocId>,
+    mcap_topic_query: String,
+    mcap_topic_sort: McapTopicSort,
+    mcap_topic_selected: HashMap<DocId, HashSet<String>>,
+    mcap_topic_presets: Vec<config::TopicPreset>,
+    mcap_topic_preset_open: bool,
+    mcap_topic_preset_doc: Option<DocId>,
+    mcap_topic_preset_name: String,
+    mcap_analysis: mcap_analysis::AnalysisState,
+    payload_view: Option<PayloadView>,
+    export_open: bool,
+    export_format: export::ExportFormat,
+}
+
+struct PayloadView {
+    line: LineRef,
+    payload: Result<McapPayload, String>,
+    hex: bool,
+    preview: Option<payload::TextPreview>,
 }
 
 #[derive(Default)]
@@ -275,6 +295,7 @@ impl NeoLogApp {
             .and_then(theme::Theme::from_id)
             .unwrap_or_default();
         theme::set_theme(theme_choice);
+        theme::set_level_colors(level_colors_from_prefs(&ui_prefs));
         theme::apply_style(&cc.egui_ctx);
 
         let report = neolog_plugins::load_dir(&config::plugins_dir());
@@ -349,6 +370,7 @@ impl NeoLogApp {
             filter_focus: false,
             filter_error: None,
             filter_help: false,
+            level_color_open: false,
             highlight_pop: None,
             synced_view,
             filter_input,
@@ -375,6 +397,7 @@ impl NeoLogApp {
             sync_main: 0.0,
             sync_side: 0.0,
             presets: user.presets,
+            mcap_topic_presets: user.topic_presets,
             preset_open: false,
             preset_name: String::new(),
             dir_pop: None,
@@ -422,6 +445,17 @@ impl NeoLogApp {
             sidebar_open: ui_prefs.sidebar_open.unwrap_or(false),
             sidebar_guard: false,
             mcap_expanded: HashSet::new(),
+            mcap_health_doc: None,
+            mcap_topic_query: String::new(),
+            mcap_topic_sort: McapTopicSort::Name,
+            mcap_topic_selected: HashMap::new(),
+            mcap_topic_preset_open: false,
+            mcap_topic_preset_doc: None,
+            mcap_topic_preset_name: String::new(),
+            mcap_analysis: mcap_analysis::AnalysisState::default(),
+            payload_view: None,
+            export_open: false,
+            export_format: export::ExportFormat::Text,
         };
         app.arm_watch();
         app
@@ -496,6 +530,9 @@ impl NeoLogApp {
                     self.watch[doc_id].stamp = Some(current);
                     self.watch[doc_id].missing = false;
                     changed = true;
+                    if kind == ChangeKind::Rewrite {
+                        self.mcap_analysis.invalidate_doc_anchors(doc_id as DocId);
+                    }
                     match kind {
                         ChangeKind::Append => notes.push(format!(
                             "{name} 追加 {} 行",
@@ -582,6 +619,7 @@ impl NeoLogApp {
                         watch.missing = false;
                     }
                     if mode == ReloadMode::Rewrite {
+                        self.mcap_analysis.invalidate_doc_anchors(doc_id as DocId);
                         rewritten += 1;
                         dropped += report.dropped_bookmarks;
                         rewritten_docs.push(doc_id as DocId);
@@ -1010,6 +1048,7 @@ impl NeoLogApp {
         let state = config::UserState {
             find_history: self.find_history.clone(),
             presets: self.presets.clone(),
+            topic_presets: self.mcap_topic_presets.clone(),
         };
         if let Err(error) = config::save_user(&state) {
             self.status = error;
@@ -2054,18 +2093,41 @@ impl NeoLogApp {
         self.status = format!("已按 {key} 串起 {rows} 行");
     }
 
-    fn export_active(&mut self) {
+    fn export_active(&mut self, format: export::ExportFormat) {
         let Some(view) = self.active.last().copied() else {
             self.status = "没有可导出的视图".to_string();
             return;
         };
+        let extensions: &[&str] = if format == export::ExportFormat::Text {
+            &["txt", "log"]
+        } else {
+            &[format.extension()]
+        };
         let Some(path) = rfd::FileDialog::new()
-            .set_file_name("NeoLogger.txt")
-            .add_filter("文本", &["txt", "log"])
+            .set_file_name(format.file_name())
+            .add_filter(format.label(), extensions)
             .save_file()
         else {
             return;
         };
+        let rows = self.session.visible_len(view);
+        let out = if format == export::ExportFormat::Text {
+            self.export_text(view, rows)
+        } else {
+            let exported = self.export_rows(view);
+            match format {
+                export::ExportFormat::Csv => export::render_csv(&exported),
+                export::ExportFormat::JsonLines => export::render_json_lines(&exported),
+                export::ExportFormat::Text => unreachable!(),
+            }
+        };
+        match std::fs::write(&path, out) {
+            Ok(()) => self.status = format!("已导出 {rows} 行到 {}", path.display()),
+            Err(error) => self.status = format!("导出失败: {error}"),
+        }
+    }
+
+    fn export_text(&self, view: ViewId, rows: usize) -> String {
         let mut out = String::new();
         if let Some(node) = self.session.view(view) {
             out.push_str(&format!("# view: {}\n", node.title));
@@ -2073,7 +2135,6 @@ impl NeoLogApp {
                 out.push_str(&format!("# query: {}\n", node.query));
             }
         }
-        let rows = self.session.visible_len(view);
         for row in 0..rows {
             let Some(lr) = self.session.line_ref(view, row) else {
                 continue;
@@ -2117,10 +2178,39 @@ impl NeoLogApp {
             };
             out.push_str(&format!("# {} · {} · {}\n", rule.label, scope, matcher));
         }
-        match std::fs::write(&path, out) {
-            Ok(()) => self.status = format!("已导出 {rows} 行到 {}", path.display()),
-            Err(error) => self.status = format!("导出失败: {error}"),
+        out
+    }
+
+    fn export_rows(&self, view: ViewId) -> Vec<export::ExportRow> {
+        let mut rows = Vec::with_capacity(self.session.visible_len(view));
+        for row in 0..self.session.visible_len(view) {
+            let Some(lr) = self.session.line_ref(view, row) else {
+                continue;
+            };
+            let text = self.session.line_text(lr);
+            let plugin = self.session.plugin_for(lr.doc);
+            rows.push(export::ExportRow {
+                file: self
+                    .session
+                    .doc(lr.doc)
+                    .map(|doc| doc.short_name())
+                    .unwrap_or_default(),
+                line: lr.line as usize + 1,
+                timestamp_ns: self.session.line_time(lr),
+                level: plugin
+                    .severity(text)
+                    .map(|severity| severity.label().to_string())
+                    .unwrap_or_default(),
+                module: plugin
+                    .module(text)
+                    .map(str::trim)
+                    .filter(|module| !module.is_empty())
+                    .unwrap_or_default()
+                    .to_string(),
+                message: text.to_string(),
+            });
         }
+        rows
     }
 
     fn save_preset(&mut self) {
@@ -2469,6 +2559,45 @@ impl NeoLogApp {
         )
     }
 
+    fn invert_active(&mut self) {
+        let Some(current) = self.active.last().copied() else {
+            self.status = "没有活动标签页，先打开日志".to_string();
+            return;
+        };
+        let typed = self.filter_input.trim().to_string();
+        let current_query = self
+            .session
+            .view(current)
+            .map(|view| view.query.clone())
+            .unwrap_or_default();
+        let source = if typed.is_empty() {
+            current_query
+        } else {
+            typed
+        };
+        match self.session.fork_inverted(current, &source) {
+            Ok(child) => {
+                let title = format!("排除 {}", truncate_chars(source.trim(), 18));
+                self.session.set_view_meta(child, &title, "反过滤");
+                let shown = self
+                    .session
+                    .view(child)
+                    .map(|view| view.query.clone())
+                    .unwrap_or_default();
+                self.filter_input = shown;
+                self.filter_error = None;
+                self.selection = None;
+                self.set_active_path(self.session.view_path(child));
+                let rows = self.session.visible_len(child);
+                self.status = format!("已反过滤 · {rows} 行");
+            }
+            Err(error) => {
+                self.filter_error = Some(error.clone());
+                self.status = format!("反过滤失败: {error}");
+            }
+        }
+    }
+
     fn fork_active(&mut self) {
         let Some(parent) = self.active.last().copied() else {
             self.status = "没有活动标签页，先打开日志".to_string();
@@ -2594,11 +2723,54 @@ impl NeoLogApp {
             }
         }
         ui.separator();
+        if ui.button("级别配色…").clicked() {
+            self.level_color_open = true;
+            ui.close_menu();
+        }
         ui.label(
-            RichText::new("主题随界面配置保存，重启后沿用")
+            RichText::new("主题和级别配色随界面配置保存，重启后沿用")
                 .size(10.5)
                 .color(theme::p().faint),
         );
+    }
+
+    fn level_color_window(&mut self, ctx: &egui::Context) {
+        if !self.level_color_open {
+            return;
+        }
+        let mut open = true;
+        let mut colors = theme::level_colors();
+        let mut changed = false;
+        egui::Window::new("级别配色")
+            .anchor(Align2::CENTER_TOP, [0.0, 72.0])
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(280.0);
+                ui.label(RichText::new("行背景").size(11.0).color(theme::p().faint));
+                changed |= color_row(ui, "警告", &mut colors.warn_bg);
+                changed |= color_row(ui, "错误", &mut colors.error_bg);
+                changed |= color_row(ui, "致命", &mut colors.fatal_bg);
+                ui.add_space(6.0);
+                ui.label(RichText::new("级别文字").size(11.0).color(theme::p().faint));
+                changed |= color_row(ui, "警告", &mut colors.warn_fg);
+                changed |= color_row(ui, "错误", &mut colors.error_fg);
+                changed |= color_row(ui, "致命", &mut colors.fatal_fg);
+                ui.separator();
+                if ui.button("恢复默认").clicked() {
+                    colors = theme::LevelColors::DEFAULT;
+                    changed = true;
+                }
+            });
+        if changed {
+            theme::set_level_colors(colors);
+            self.row_cache = log_view::RowCache::default();
+            self.side_rows = log_view::RowCache::default();
+            self.save_ui_prefs();
+            self.status = "级别配色已更新".to_string();
+        }
+        self.level_color_open = open;
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context, choice: theme::Theme) {
@@ -2611,11 +2783,18 @@ impl NeoLogApp {
     }
 
     fn ui_prefs(&self) -> config::UiPrefs {
+        let colors = theme::level_colors();
         config::UiPrefs {
             theme: Some(theme::current().id().to_string()),
             sidebar_open: Some(self.sidebar_open),
             stats_open: Some(self.stats_open),
             filter_bar_open: Some(self.filter_bar_open),
+            warn_bg: stored_rgb(colors.warn_bg, theme::LevelColors::DEFAULT.warn_bg),
+            error_bg: stored_rgb(colors.error_bg, theme::LevelColors::DEFAULT.error_bg),
+            fatal_bg: stored_rgb(colors.fatal_bg, theme::LevelColors::DEFAULT.fatal_bg),
+            warn_fg: stored_rgb(colors.warn_fg, theme::LevelColors::DEFAULT.warn_fg),
+            error_fg: stored_rgb(colors.error_fg, theme::LevelColors::DEFAULT.error_fg),
+            fatal_fg: stored_rgb(colors.fatal_fg, theme::LevelColors::DEFAULT.fatal_fg),
         }
     }
 
@@ -2675,7 +2854,7 @@ impl NeoLogApp {
             None,
             self.active.last().is_some(),
         ) {
-            self.export_active();
+            self.export_open = true;
             ui.close_menu();
         }
         ui.separator();
@@ -3418,7 +3597,7 @@ impl NeoLogApp {
                     .size(11.0)
                     .color(theme::p().faint),
             );
-            let width = (ui.available_width() - 300.0).clamp(140.0, 640.0);
+            let width = (ui.available_width() - 380.0).clamp(140.0, 640.0);
             let resp = ui.add(
                 TextEdit::singleline(&mut self.filter_input)
                     .desired_width(width)
@@ -3436,6 +3615,13 @@ impl NeoLogApp {
                 || enter
             {
                 self.fork_active();
+            }
+            if ui
+                .button(theme::marked(theme::ICON_CLEAR, "反过滤"))
+                .on_hover_text("新开一个子标签，显示被当前条件排除的行。再点一次回到原条件")
+                .clicked()
+            {
+                self.invert_active();
             }
             if ui
                 .button(theme::marked(theme::ICON_REPLACE, "替换当前"))
@@ -3530,6 +3716,117 @@ impl NeoLogApp {
         }
     }
 
+    fn inspect_payload(&mut self, line: LineRef) {
+        let payload = self
+            .session
+            .doc(line.doc)
+            .and_then(|doc| doc.bag())
+            .ok_or_else(|| "这个文件不是 MCAP".to_string())
+            .and_then(|bag| bag.raw_payload(line.line as usize));
+        self.payload_view = Some(PayloadView {
+            line,
+            payload,
+            hex: false,
+            preview: None,
+        });
+    }
+
+    fn handle_analysis_actions(&mut self, actions: Vec<mcap_analysis::AnalysisAction>) {
+        for action in actions {
+            match action {
+                mcap_analysis::AnalysisAction::Jump(line) => {
+                    self.activate_doc_line(line.doc, line.line);
+                }
+                mcap_analysis::AnalysisAction::OpenRange {
+                    doc,
+                    start,
+                    end,
+                    topics,
+                    clock,
+                } => match self
+                    .session
+                    .open_time_range(doc, start, end, &topics, clock)
+                {
+                    Ok(view) => {
+                        let path = self.session.view_path(view);
+                        let rows = self.session.visible_len(view);
+                        self.set_active_path(path);
+                        self.status = format!("已打开关联时段 · {rows} 行");
+                    }
+                    Err(error) => self.status = error,
+                },
+            }
+        }
+    }
+
+    fn open_mcap_topics(&mut self, doc: DocId, topics: &[String]) {
+        if topics.is_empty() {
+            self.status = "先选择至少一个 Topic".to_string();
+            return;
+        }
+        let root = if let Some(root) = doc_root(&self.session, doc) {
+            root
+        } else if let Some(root) = self.session.create_doc_view(doc) {
+            root
+        } else {
+            self.status = "无法为这个文件建立视图".to_string();
+            return;
+        };
+        let query = topics_query(topics);
+        match self.session.fork_view(root, &query) {
+            Ok(view) => {
+                let title = if topics.len() == 1 {
+                    format!("Topic · {}", topics[0])
+                } else {
+                    format!("Topic · {} 项", topics.len())
+                };
+                self.session.set_view_meta(
+                    view,
+                    &title,
+                    &format!("MCAP Topic 组合: {}", topics.join(", ")),
+                );
+                let path = self.session.view_path(view);
+                let rows = self.session.visible_len(view);
+                self.set_active_path(path);
+                self.status = format!("已打开 Topic 组合 · {rows} 行");
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn save_mcap_topic_preset(&mut self) {
+        let Some(doc) = self.mcap_topic_preset_doc else {
+            return;
+        };
+        let mut topics: Vec<String> = self
+            .mcap_topic_selected
+            .get(&doc)
+            .map(|selected| selected.iter().cloned().collect())
+            .unwrap_or_default();
+        topics.sort();
+        if topics.is_empty() {
+            self.status = "先在 Topic 树中勾选要显示的项目".to_string();
+            return;
+        }
+        let name = if self.mcap_topic_preset_name.trim().is_empty() {
+            truncate_chars(&topics.join(" + "), 28)
+        } else {
+            self.mcap_topic_preset_name.trim().to_string()
+        };
+        self.mcap_topic_presets.retain(|preset| preset.name != name);
+        self.mcap_topic_presets.insert(
+            0,
+            config::TopicPreset {
+                name,
+                topics: topics.clone(),
+            },
+        );
+        self.mcap_topic_presets.truncate(40);
+        self.mcap_topic_preset_name.clear();
+        self.save_user_state();
+        self.status = format!("已保存 Topic 预设 · {} 项", topics.len());
+    }
+
     fn mcap_panel(&mut self, ui: &mut Ui) {
         let docs: Vec<(DocId, String)> = self
             .session
@@ -3541,12 +3838,52 @@ impl NeoLogApp {
         if docs.is_empty() {
             return;
         }
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.mcap_topic_query)
+                    .hint_text("检索 Topic")
+                    .desired_width(164.0),
+            );
+            if ui.small_button("清空").clicked() {
+                self.mcap_topic_query.clear();
+            }
+        });
+        ui.add_space(2.0);
+        egui::ComboBox::from_id_salt("mcap-topic-sort")
+            .selected_text(match self.mcap_topic_sort {
+                McapTopicSort::Name => "按名称",
+                McapTopicSort::Frequency => "按频率",
+                McapTopicSort::Count => "按消息数",
+                McapTopicSort::Gap => "按最大间隙",
+            })
+            .width(150.0)
+            .show_ui(ui, |ui| {
+                for (sort, label) in [
+                    (McapTopicSort::Name, "按名称"),
+                    (McapTopicSort::Frequency, "按频率（高到低）"),
+                    (McapTopicSort::Count, "按消息数（高到低）"),
+                    (McapTopicSort::Gap, "按最大间隙（大到小）"),
+                ] {
+                    if ui
+                        .selectable_label(self.mcap_topic_sort == sort, label)
+                        .clicked()
+                    {
+                        self.mcap_topic_sort = sort;
+                    }
+                }
+            });
+        ui.add_space(4.0);
         let mut action = None;
         for (doc, name) in docs {
             let Some(catalog) = self.session.doc(doc).and_then(|doc| doc.mcap()) else {
                 continue;
             };
-            let topics = catalog.topics.clone();
+            let total_topics = catalog.topics.len();
+            let topics = sorted_topics(
+                &catalog.topics,
+                &self.mcap_topic_query,
+                self.mcap_topic_sort,
+            );
             let nodes = catalog.nodes.clone();
             let error = catalog.error.clone();
             let messages = catalog.message_lines;
@@ -3558,8 +3895,7 @@ impl NeoLogApp {
                 );
                 ui.label(
                     RichText::new(format!(
-                        "{messages} 条消息 · {} 个 topic · {} 个节点",
-                        topics.len(),
+                        "{messages} 条消息 · {total_topics} 个 topic · {} 个节点",
                         nodes.len()
                     ))
                     .size(10.5)
@@ -3572,9 +3908,55 @@ impl NeoLogApp {
                             .color(theme::ink(Severity::Error.color())),
                     );
                 }
+                ui.horizontal(|ui| {
+                    if ui.small_button("健康摘要").clicked() {
+                        self.mcap_health_doc = Some(doc);
+                    }
+                    if ui.small_button("分析工作台").clicked() {
+                        self.mcap_analysis.open_for(doc);
+                    }
+                    if ui.small_button("Topic 预设…").clicked() {
+                        self.mcap_topic_preset_doc = Some(doc);
+                        self.mcap_topic_preset_name.clear();
+                        self.mcap_topic_preset_open = true;
+                    }
+                });
+                let selected_count = self.mcap_topic_selected.get(&doc).map_or(0, HashSet::len);
+                if selected_count > 0 {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("已选 {selected_count} 项"))
+                                .size(10.5)
+                                .color(theme::p().accent_strong),
+                        );
+                        if ui.small_button("保存").clicked() {
+                            self.mcap_topic_preset_doc = Some(doc);
+                            self.mcap_topic_preset_name.clear();
+                            self.mcap_topic_preset_open = true;
+                        }
+                        if ui.small_button("打开").clicked() {
+                            let topics = self
+                                .mcap_topic_selected
+                                .get(&doc)
+                                .map(|selected| selected.iter().cloned().collect::<Vec<_>>())
+                                .unwrap_or_default();
+                            self.open_mcap_topics(doc, &topics);
+                        }
+                        if ui.small_button("清空").clicked() {
+                            self.mcap_topic_selected.remove(&doc);
+                        }
+                    });
+                }
                 ui.add_space(2.0);
                 ui.label(RichText::new("Topic").size(11.0).color(theme::p().dim));
                 self.topic_forest(ui, doc, &topics, &mut action);
+                if topics.is_empty() && !self.mcap_topic_query.trim().is_empty() {
+                    ui.label(
+                        RichText::new("没有匹配的 Topic")
+                            .size(10.5)
+                            .color(theme::p().faint),
+                    );
+                }
                 ui.add_space(4.0);
                 ui.label(RichText::new("节点").size(11.0).color(theme::p().dim));
                 if nodes.is_empty() {
@@ -3669,6 +4051,22 @@ impl NeoLogApp {
                     .size(10.0)
                     .color(theme::p().faint),
                 );
+                let mut selected = self
+                    .mcap_topic_selected
+                    .get(&doc)
+                    .is_some_and(|topics| topics.contains(&topic.name));
+                if ui
+                    .checkbox(&mut selected, "")
+                    .on_hover_text("加入 Topic 显示预设")
+                    .changed()
+                {
+                    let selected_topics = self.mcap_topic_selected.entry(doc).or_default();
+                    if selected {
+                        selected_topics.insert(topic.name.clone());
+                    } else {
+                        selected_topics.remove(&topic.name);
+                    }
+                }
                 if ui.small_button("历史").clicked() {
                     *action = Some((doc, HistoryKind::Topic(topic.name.clone())));
                 }
@@ -3937,7 +4335,10 @@ impl NeoLogApp {
         }
         if let Some((doc, encoding)) = encoding_change {
             match self.session.set_doc_encoding(doc, encoding) {
-                Ok(()) => self.status = format!("已按 {} 重新读取", encoding.label()),
+                Ok(()) => {
+                    self.mcap_analysis.invalidate_doc_anchors(doc);
+                    self.status = format!("已按 {} 重新读取", encoding.label());
+                }
                 Err(error) => self.status = format!("按 {} 重读失败: {error}", encoding.label()),
             }
         }
@@ -4505,6 +4906,7 @@ impl NeoLogApp {
                 ctx.copy_text(text);
                 self.status = "已复制所选内容".to_string();
             }
+            RowAction::InspectPayload(line) => self.inspect_payload(line),
             RowAction::ToggleBookmark(line) => {
                 let lines = self.session.event_len(line);
                 let marked = self.session.toggle_bookmark(line);
@@ -4530,6 +4932,17 @@ impl NeoLogApp {
                 side,
             ),
             RowAction::FilterModule(module) => self.fork_from(origin, module_query(&module), side),
+            RowAction::ExcludeWord(word) => {
+                self.fork_from(origin, format!("!({})", literal_query(&word)), side)
+            }
+            RowAction::ExcludeLevel(severity) => self.fork_from(
+                origin,
+                format!("!(level={})", severity.label().to_ascii_lowercase()),
+                side,
+            ),
+            RowAction::ExcludeModule(module) => {
+                self.fork_from(origin, format!("!({})", module_query(&module)), side)
+            }
             RowAction::Correlate { key, value } => self.open_correlation(&key, &value),
             RowAction::TimeWindow(line) => self.open_time_window(line),
             RowAction::GlobalSearch(word) => {
@@ -4648,7 +5061,11 @@ impl NeoLogApp {
                     ("(error OR timeout) camera", "先或，再与"),
                     ("around:2 error", "命中行前后各 2 行，并带上整条事件"),
                     ("\"connection reset\"", "带空格的短语"),
-                    ("!debug", "排除"),
+                    ("!debug", "排除包含 debug 的行"),
+                    (
+                        "!(error OR timeout)",
+                        "整段取反；过滤栏「反过滤」会自动加上括号",
+                    ),
                     ("re:failed.*", "正则，不区分大小写"),
                     ("re-s:Failed", "正则，区分大小写"),
                     ("level>=warn", "级别比较"),
@@ -4747,6 +5164,383 @@ impl NeoLogApp {
         if let Some(idx) = remove {
             self.presets.remove(idx);
             self.save_user_state();
+        }
+    }
+
+    fn mcap_health_window(&mut self, ctx: &egui::Context) {
+        let Some(doc) = self.mcap_health_doc else {
+            return;
+        };
+        let Some(log_doc) = self.session.doc(doc) else {
+            self.mcap_health_doc = None;
+            return;
+        };
+        let Some(health) = log_doc.bag().map(|bag| bag.health()) else {
+            self.mcap_health_doc = None;
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("MCAP 健康摘要")
+            .anchor(Align2::CENTER_TOP, [0.0, 88.0])
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.label(
+                    RichText::new(log_doc.path.display().to_string())
+                        .monospace()
+                        .size(11.0),
+                );
+                ui.separator();
+                egui::Grid::new("mcap-health-grid")
+                    .num_columns(2)
+                    .spacing([18.0, 5.0])
+                    .show(ui, |ui| {
+                        health_row(ui, "文件大小", format_bytes(health.file_bytes));
+                        health_row(
+                            ui,
+                            "已索引",
+                            format!(
+                                "{} ({:.1}%)",
+                                format_bytes(health.indexed_bytes),
+                                if health.file_bytes == 0 {
+                                    0.0
+                                } else {
+                                    health.indexed_bytes as f64 / health.file_bytes as f64 * 100.0
+                                }
+                            ),
+                        );
+                        health_row(ui, "消息", health.messages.to_string());
+                        health_row(
+                            ui,
+                            "附件 / 元数据",
+                            format!("{} / {}", health.attachments, health.metadata),
+                        );
+                        health_row(
+                            ui,
+                            "Topic / 节点",
+                            format!("{} / {}", health.topics, health.nodes),
+                        );
+                        health_row(
+                            ui,
+                            "时间跨度",
+                            if health.messages == 0 {
+                                "—".to_string()
+                            } else {
+                                format!(
+                                    "{} → {} · {}",
+                                    format_ts(health.first_ns),
+                                    format_ts(health.last_ns),
+                                    format_duration(health.last_ns - health.first_ns)
+                                )
+                            },
+                        );
+                        let compression = if health.compression.is_empty() {
+                            "—".to_string()
+                        } else {
+                            health
+                                .compression
+                                .iter()
+                                .map(|(name, count)| {
+                                    let label = if name.is_empty() { "无压缩" } else { name };
+                                    format!("{label} × {count}")
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" · ")
+                        };
+                        health_row(ui, "Chunk 压缩", compression);
+                        health_row(
+                            ui,
+                            "完整性",
+                            if health.complete && health.error.is_none() {
+                                "完整".to_string()
+                            } else {
+                                "不完整".to_string()
+                            },
+                        );
+                    });
+                if let Some(error) = &health.error {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("解析错误: {error}"))
+                            .size(11.0)
+                            .color(theme::ink(Severity::Error.color())),
+                    );
+                }
+            });
+        if !open {
+            self.mcap_health_doc = None;
+        }
+    }
+
+    fn mcap_topic_preset_window(&mut self, ctx: &egui::Context) {
+        if !self.mcap_topic_preset_open {
+            return;
+        }
+        let Some(doc) = self.mcap_topic_preset_doc else {
+            self.mcap_topic_preset_open = false;
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut apply = None;
+        let mut remove = None;
+        let selected_count = self.mcap_topic_selected.get(&doc).map_or(0, HashSet::len);
+        egui::Window::new("MCAP Topic 显示预设")
+            .anchor(Align2::CENTER_TOP, [0.0, 96.0])
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(540.0);
+                ui.label(
+                    RichText::new(
+                        "把侧栏中勾选的多个 Topic 存下来；套用后会派生一个新的过滤视图。",
+                    )
+                    .size(11.0)
+                    .color(theme::p().dim),
+                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.mcap_topic_preset_name)
+                            .hint_text("预设名称")
+                            .desired_width(300.0),
+                    );
+                    if ui
+                        .add_enabled(selected_count > 0, egui::Button::new("保存当前选择"))
+                        .clicked()
+                    {
+                        save = true;
+                    }
+                });
+                if selected_count == 0 {
+                    ui.label(
+                        RichText::new("当前没有勾选 Topic")
+                            .size(10.5)
+                            .color(theme::p().faint),
+                    );
+                }
+                ui.separator();
+                let presets = self.mcap_topic_presets.clone();
+                if presets.is_empty() {
+                    ui.label(
+                        RichText::new("还没有 Topic 预设")
+                            .size(11.0)
+                            .color(theme::p().faint),
+                    );
+                }
+                for (idx, preset) in presets.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&preset.name).size(12.0));
+                        ui.label(
+                            RichText::new(format!("{} 项", preset.topics.len()))
+                                .size(10.5)
+                                .color(theme::p().faint),
+                        );
+                        if ui.button("套用").clicked() {
+                            apply = Some(preset.topics.clone());
+                        }
+                        if ui.small_button("删除").clicked() {
+                            remove = Some(idx);
+                        }
+                    });
+                    ui.label(
+                        RichText::new(preset.topics.join(" · "))
+                            .monospace()
+                            .size(10.0)
+                            .color(theme::p().dim),
+                    );
+                }
+            });
+        self.mcap_topic_preset_open = open;
+        if save {
+            self.save_mcap_topic_preset();
+        }
+        if let Some(topics) = apply {
+            self.open_mcap_topics(doc, &topics);
+            self.mcap_topic_preset_open = false;
+        }
+        if let Some(idx) = remove {
+            self.mcap_topic_presets.remove(idx);
+            self.save_user_state();
+        }
+        if !open {
+            self.mcap_topic_preset_doc = None;
+        }
+    }
+
+    fn payload_window(&mut self, ctx: &egui::Context) {
+        let Some(view) = self.payload_view.as_mut() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        egui::Window::new("MCAP 原始载荷")
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_size([760.0, 520.0])
+            .collapsible(false)
+            .resizable(true)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                match &view.payload {
+                    Ok(payload) => {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(payload_kind_label(payload.kind))
+                                    .strong()
+                                    .color(theme::p().accent_strong),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {} · {}",
+                                    payload.name,
+                                    payload.media_type,
+                                    format_bytes(payload.data.len() as u64)
+                                ))
+                                .monospace()
+                                .size(11.0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(!view.hex, "文本").clicked() && view.hex {
+                                view.hex = false;
+                                view.preview = None;
+                            }
+                            if ui.selectable_label(view.hex, "Hex").clicked() && !view.hex {
+                                view.hex = true;
+                                view.preview = None;
+                            }
+                            if ui.button("复制预览").clicked() {
+                                if let Some(preview) = &view.preview {
+                                    ctx.copy_text(preview.text.clone());
+                                }
+                            }
+                            if ui.button("另存为…").clicked() {
+                                save = true;
+                            }
+                        });
+                        if view.preview.is_none() {
+                            let metadata_text =
+                                if !view.hex && payload.kind == McapPayloadKind::Metadata {
+                                    Some(self.session.line_text(view.line).to_string())
+                                } else {
+                                    None
+                                };
+                            view.preview = Some(payload_preview(view, metadata_text.as_deref()));
+                        }
+                        ui.separator();
+                        if let Some(preview) = &mut view.preview {
+                            let truncated = preview.truncated;
+                            ui.add(
+                                TextEdit::multiline(&mut preview.text)
+                                    .code_editor()
+                                    .interactive(false)
+                                    .desired_rows(22)
+                                    .font(egui::TextStyle::Monospace),
+                            );
+                            if truncated {
+                                ui.label(
+                                    RichText::new("预览已截断；另存为始终写入完整载荷。")
+                                        .size(10.5)
+                                        .color(theme::p().faint),
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        ui.label(
+                            RichText::new(error)
+                                .size(12.0)
+                                .color(theme::ink(Severity::Error.color())),
+                        );
+                    }
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{}:{}",
+                        self.session
+                            .doc(view.line.doc)
+                            .map(|doc| doc.short_name())
+                            .unwrap_or_default(),
+                        view.line.line as usize + 1
+                    ))
+                    .monospace()
+                    .size(10.0)
+                    .color(theme::p().faint),
+                );
+            });
+        if save {
+            self.save_payload();
+        }
+        if !open {
+            self.payload_view = None;
+        }
+    }
+
+    fn save_payload(&mut self) {
+        let Some(view) = self.payload_view.as_ref() else {
+            return;
+        };
+        let Ok(payload) = &view.payload else {
+            return;
+        };
+        let name = payload_file_name(payload);
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&name)
+            .add_filter("原始载荷", &["bin", "json", "txt", "mcapmeta"])
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, &payload.data) {
+            Ok(()) => self.status = format!("已保存载荷到 {}", path.display()),
+            Err(error) => self.status = format!("保存载荷失败: {error}"),
+        }
+    }
+
+    fn export_window(&mut self, ctx: &egui::Context) {
+        if !self.export_open {
+            return;
+        }
+        let mut open = true;
+        let mut confirm = false;
+        egui::Window::new("导出当前过滤结果")
+            .anchor(Align2::CENTER_TOP, [0.0, 96.0])
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(430.0);
+                let rows = self
+                    .active
+                    .last()
+                    .map_or(0, |view| self.session.visible_len(*view));
+                ui.label(
+                    RichText::new(format!("只导出当前视图可见的 {rows} 行，不是整个文件。"))
+                        .size(11.0)
+                        .color(theme::p().dim),
+                );
+                ui.separator();
+                for format in export::ExportFormat::ALL {
+                    ui.radio_value(&mut self.export_format, format, format.label());
+                }
+                ui.label(
+                    RichText::new("CSV 和 JSON Lines 包含文件、行号、时间、级别、模块与正文。")
+                        .size(10.5)
+                        .color(theme::p().faint),
+                );
+                if ui
+                    .add_enabled(rows > 0, egui::Button::new("选择保存位置…"))
+                    .clicked()
+                {
+                    confirm = true;
+                }
+            });
+        self.export_open = open;
+        if confirm {
+            self.export_open = false;
+            self.export_active(self.export_format);
         }
     }
 
@@ -4970,7 +5764,14 @@ impl eframe::App for NeoLogApp {
         self.find_overlay(ctx, body);
         self.stats_window(ctx);
         self.filter_help_window(ctx);
+        self.level_color_window(ctx);
         self.preset_window(ctx);
+        self.mcap_health_window(ctx);
+        self.mcap_topic_preset_window(ctx);
+        let analysis_actions = self.mcap_analysis.show(ctx, &self.session, self.selected);
+        self.handle_analysis_actions(analysis_actions);
+        self.payload_window(ctx);
+        self.export_window(ctx);
         self.dir_window(ctx);
         self.highlight_window(ctx);
 
@@ -4985,6 +5786,85 @@ impl eframe::App for NeoLogApp {
             self.pick_files();
         }
     }
+}
+
+fn payload_kind_label(kind: McapPayloadKind) -> &'static str {
+    match kind {
+        McapPayloadKind::Message => "消息",
+        McapPayloadKind::Attachment => "附件",
+        McapPayloadKind::Metadata => "元数据",
+    }
+}
+
+fn payload_preview(view: &PayloadView, metadata_text: Option<&str>) -> payload::TextPreview {
+    let Ok(payload) = &view.payload else {
+        return payload::TextPreview {
+            text: String::new(),
+            truncated: false,
+        };
+    };
+    if view.hex {
+        return payload::TextPreview {
+            text: payload::hex_preview(&payload.data, 64 * 1024),
+            truncated: payload.data.len() > 64 * 1024,
+        };
+    }
+    if let Some(text) = metadata_text {
+        return payload::TextPreview {
+            truncated: text.chars().count() > 200_000,
+            text: text.chars().take(200_000).collect(),
+        };
+    }
+    payload::text_preview(&payload.data, 200_000)
+}
+
+fn payload_file_name(payload: &McapPayload) -> String {
+    let fallback = match payload.kind {
+        McapPayloadKind::Message => "message.bin",
+        McapPayloadKind::Attachment => "attachment.bin",
+        McapPayloadKind::Metadata => "metadata.mcapmeta",
+    };
+    let mut name = export::safe_payload_name(&payload.name, fallback);
+    if Path::new(&name).extension().is_none() {
+        match payload.kind {
+            McapPayloadKind::Message if payload.media_type.contains("json") => {
+                name.push_str(".json");
+            }
+            McapPayloadKind::Message => name.push_str(".bin"),
+            McapPayloadKind::Metadata => name.push_str(".mcapmeta"),
+            McapPayloadKind::Attachment => {}
+        }
+    }
+    name
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn format_duration(ns: i64) -> String {
+    let seconds = ns.max(0) as f64 / 1_000_000_000.0;
+    if seconds >= 60.0 {
+        format!("{:.1} min", seconds / 60.0)
+    } else if seconds >= 1.0 {
+        format!("{seconds:.2} s")
+    } else {
+        format!("{:.1} ms", ns.max(0) as f64 / 1_000_000.0)
+    }
+}
+
+fn health_row(ui: &mut Ui, label: &str, value: String) {
+    ui.label(RichText::new(label).size(11.0).color(theme::p().dim));
+    ui.label(RichText::new(value).size(11.0).color(theme::p().text));
+    ui.end_row();
 }
 
 fn id_query(value: &str) -> String {
@@ -5305,7 +6185,7 @@ fn doc_root(session: &Session, doc: DocId) -> Option<ViewId> {
     })
 }
 
-/// Compact form of the derived levels shown on the active tab.
+#[cfg(test)]
 fn stack_label(session: &Session, path: &[ViewId]) -> String {
     if path.len() < 2 {
         return String::new();
@@ -5321,6 +6201,41 @@ fn stack_label(session: &Session, path: &[ViewId]) -> String {
 /// Turns a literal token into a single filter term. Regex metacharacters are
 /// escaped so a word such as `level=warn` or `a.b` is matched as text instead of
 /// being reparsed as a level filter or a regex.
+fn level_colors_from_prefs(prefs: &config::UiPrefs) -> theme::LevelColors {
+    let mut colors = theme::LevelColors::DEFAULT;
+    if let Some(Rgb(r, g, b)) = prefs.warn_bg {
+        colors.warn_bg = [r, g, b];
+    }
+    if let Some(Rgb(r, g, b)) = prefs.error_bg {
+        colors.error_bg = [r, g, b];
+    }
+    if let Some(Rgb(r, g, b)) = prefs.fatal_bg {
+        colors.fatal_bg = [r, g, b];
+    }
+    if let Some(Rgb(r, g, b)) = prefs.warn_fg {
+        colors.warn_fg = [r, g, b];
+    }
+    if let Some(Rgb(r, g, b)) = prefs.error_fg {
+        colors.error_fg = [r, g, b];
+    }
+    if let Some(Rgb(r, g, b)) = prefs.fatal_fg {
+        colors.fatal_fg = [r, g, b];
+    }
+    colors
+}
+
+fn stored_rgb(current: [u8; 3], default: [u8; 3]) -> Option<Rgb> {
+    (current != default).then_some(Rgb(current[0], current[1], current[2]))
+}
+
+fn color_row(ui: &mut Ui, label: &str, color: &mut [u8; 3]) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0));
+        ui.color_edit_button_srgb(color).changed()
+    })
+    .inner
+}
+
 fn literal_query(term: &str) -> String {
     let mut out = String::with_capacity(term.len() + 3);
     out.push_str("re:");

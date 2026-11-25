@@ -140,7 +140,7 @@ impl LogPlugin for Ros2Plugin {
     fn decorate(&self, line: &str, out: &mut Vec<StyledSpan>) {
         if let Some(prefix) = parse_ros(line) {
             let style = TextStyle {
-                fg: Some(prefix.severity.color()),
+                fg: Some(prefix.severity.line_color()),
                 bold: true,
                 ..Default::default()
             };
@@ -175,12 +175,7 @@ impl LogPlugin for Ros2Plugin {
     }
 
     fn row_style(&self, line: &str) -> RowStyle {
-        let severity = self.severity(line);
-        let mut style = row_style_for(severity);
-        if matches!(severity, Some(Severity::Error)) {
-            style.bg = Some(Rgb::new(80, 20, 24));
-        }
-        style
+        row_style_for(self.severity(line))
     }
 }
 

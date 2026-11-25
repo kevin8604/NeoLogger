@@ -2,8 +2,10 @@ use eframe::egui::{
     self, pos2, vec2, Color32, FontData, FontDefinitions, FontFamily, FontId, Margin, RichText,
     Rounding, Sense, Stroke, TextStyle, Ui, Vec2,
 };
-use neolog_core::Rgb;
+use neolog_core::style::{RowStyle, StyledSpan};
+use neolog_core::{Rgb, Severity};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::RwLock;
 
 /// Runtime palette. Every color the app paints by hand comes from here, so a
 /// theme switch only has to swap one table and rebuild the egui style.
@@ -511,6 +513,104 @@ pub fn apply_style(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+/// Default level colors. Warning, error and fatal use the same blue as info,
+/// and no extra row background until a value here is changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LevelColors {
+    pub warn_bg: [u8; 3],
+    pub error_bg: [u8; 3],
+    pub fatal_bg: [u8; 3],
+    pub warn_fg: [u8; 3],
+    pub error_fg: [u8; 3],
+    pub fatal_fg: [u8; 3],
+}
+
+impl LevelColors {
+    pub const DEFAULT: Self = Self {
+        warn_bg: [120, 190, 255],
+        error_bg: [120, 190, 255],
+        fatal_bg: [120, 190, 255],
+        warn_fg: [120, 190, 255],
+        error_fg: [120, 190, 255],
+        fatal_fg: [120, 190, 255],
+    };
+}
+
+impl Default for LevelColors {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+static LEVEL_COLORS: RwLock<LevelColors> = RwLock::new(LevelColors::DEFAULT);
+
+pub fn level_colors() -> LevelColors {
+    LEVEL_COLORS
+        .read()
+        .map(|colors| *colors)
+        .unwrap_or(LevelColors::DEFAULT)
+}
+
+pub fn set_level_colors(colors: LevelColors) {
+    if let Ok(mut slot) = LEVEL_COLORS.write() {
+        *slot = colors;
+    }
+}
+
+/// Custom row background for a level, when the user has moved it off the default.
+pub fn level_bg_override(severity: Severity) -> Option<Rgb> {
+    let colors = level_colors();
+    let (current, default) = match severity {
+        Severity::Warn => (colors.warn_bg, LevelColors::DEFAULT.warn_bg),
+        Severity::Error => (colors.error_bg, LevelColors::DEFAULT.error_bg),
+        Severity::Fatal => (colors.fatal_bg, LevelColors::DEFAULT.fatal_bg),
+        _ => return None,
+    };
+    (current != default).then(|| rgb(current))
+}
+
+fn level_fg_override(severity: Severity) -> Option<Rgb> {
+    let colors = level_colors();
+    let (current, default) = match severity {
+        Severity::Warn => (colors.warn_fg, LevelColors::DEFAULT.warn_fg),
+        Severity::Error => (colors.error_fg, LevelColors::DEFAULT.error_fg),
+        Severity::Fatal => (colors.fatal_fg, LevelColors::DEFAULT.fatal_fg),
+        _ => return None,
+    };
+    (current != default).then(|| rgb(current))
+}
+
+pub fn apply_level_colors(
+    severity: Option<Severity>,
+    style: &mut RowStyle,
+    spans: &mut [StyledSpan],
+) {
+    if let Some(bg) = severity.and_then(level_bg_override) {
+        style.bg = Some(bg);
+    }
+    let Some(severity) = severity else {
+        return;
+    };
+    let Some(fg) = level_fg_override(severity) else {
+        return;
+    };
+    let builtin = rgb(match severity {
+        Severity::Warn => LevelColors::DEFAULT.warn_fg,
+        Severity::Error => LevelColors::DEFAULT.error_fg,
+        Severity::Fatal => LevelColors::DEFAULT.fatal_fg,
+        _ => return,
+    });
+    for span in spans {
+        if span.style.fg == Some(builtin) {
+            span.style.fg = Some(fg);
+        }
+    }
+}
+
+fn rgb(channels: [u8; 3]) -> Rgb {
+    Rgb::new(channels[0], channels[1], channels[2])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,6 +622,21 @@ mod tests {
         }
         assert_eq!(Theme::from_id("nope"), None);
         assert_eq!(Theme::default().id(), "dark");
+    }
+
+    #[test]
+    fn level_colors_stay_out_of_the_way_until_changed() {
+        set_level_colors(LevelColors::DEFAULT);
+        assert_eq!(level_bg_override(Severity::Error), None);
+        let mut colors = LevelColors::DEFAULT;
+        colors.error_bg = [120, 30, 30];
+        set_level_colors(colors);
+        assert_eq!(
+            level_bg_override(Severity::Error),
+            Some(Rgb::new(120, 30, 30))
+        );
+        assert_eq!(level_bg_override(Severity::Warn), None);
+        set_level_colors(LevelColors::DEFAULT);
     }
 
     #[test]

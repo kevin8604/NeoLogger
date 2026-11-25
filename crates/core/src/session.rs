@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::bits::Bitmap;
-use crate::filter::{parse_query, IndexedLine, MatchCtx, Query};
+use crate::filter::{invert_query, parse_query, IndexedLine, MatchCtx, Query};
 use crate::mcap::{self, HistoryKind};
 use crate::merge::merge_docs;
 use crate::plugin::Severity;
@@ -677,6 +677,38 @@ impl Session {
         }
     }
 
+    pub fn open_time_range(
+        &mut self,
+        doc: DocId,
+        start: i64,
+        end: i64,
+        topics: &[String],
+        clock: crate::mcap_analysis::McapClock,
+    ) -> Result<ViewId, String> {
+        if start >= end {
+            return Err("时间范围的起点必须早于终点".to_string());
+        }
+        let root = match self.doc_root(doc) {
+            Some(root) => root,
+            None => self
+                .create_doc_view(doc)
+                .ok_or_else(|| "文档不存在，无法派生时间范围".to_string())?,
+        };
+        let query = crate::mcap_analysis::time_range_query(start, end, topics, clock);
+        if let Some(existing) = self.find_query(root, &query) {
+            return Ok(existing);
+        }
+        let id = self.fork_view(root, &query)?;
+        let duration = (end.saturating_sub(start) as f64 / 1e9).max(0.001);
+        let title = if topics.is_empty() {
+            format!("时段 · {duration:.3}s")
+        } else {
+            format!("时段 · {} Topic · {duration:.3}s", topics.len())
+        };
+        self.set_view_meta(id, &title, "绝对时间范围内的消息");
+        Ok(id)
+    }
+
     /// A sub-tab of the merged view, or of the bag itself, covering ±50ms
     /// around a line and the other topics published by the same node.
     pub fn open_time_window(
@@ -711,16 +743,18 @@ impl Session {
         Ok(id)
     }
 
+    fn doc_root(&self, doc: DocId) -> Option<ViewId> {
+        self.roots.iter().copied().find(|root| {
+            matches!(self.view(*root).map(|view| &view.base), Some(Base::Doc(id)) if *id == doc)
+        })
+    }
+
     fn host_root(&self, doc: DocId) -> Option<ViewId> {
-        let mut single = None;
-        for &root in &self.roots {
-            match self.view(root).map(|view| &view.base) {
-                Some(Base::Merged(docs)) if docs.contains(&doc) => return Some(root),
-                Some(Base::Doc(id)) if *id == doc => single = Some(root),
-                _ => {}
-            }
-        }
-        single
+        self.doc_root(doc).or_else(|| {
+            self.roots.iter().copied().find(|root| {
+                matches!(self.view(*root).map(|view| &view.base), Some(Base::Merged(docs)) if docs.contains(&doc))
+            })
+        })
     }
 
     fn append_mcap_file(&mut self, doc_id: DocId) -> io::Result<Option<ReloadReport>> {
@@ -849,6 +883,62 @@ impl Session {
         };
         self.push_view(node);
         if let Some(parent_node) = self.views[parent as usize].as_mut() {
+            parent_node.children.push(id);
+        }
+        self.touch();
+        Ok(id)
+    }
+
+    /// Opens the complement of `query`.
+    ///
+    /// When `query` is the view's own filter, the new tab is a sibling under
+    /// the parent, so it can show the rows this view excluded. A filtered root
+    /// keeps the same document base, because a child of that root would only
+    /// see rows the root already kept.
+    pub fn fork_inverted(&mut self, current: ViewId, query: &str) -> Result<ViewId, String> {
+        let inverted = invert_query(query)?;
+        let node = self.view(current).ok_or_else(|| "视图不存在".to_string())?;
+        let same = node.query.trim() == query.trim();
+        if !same {
+            return self.fork_view(current, &inverted);
+        }
+        if let Some(parent) = node.parent {
+            return self.fork_view(parent, &inverted);
+        }
+        self.fork_on_same_base(current, &inverted)
+    }
+
+    fn fork_on_same_base(&mut self, current: ViewId, query: &str) -> Result<ViewId, String> {
+        let base = self
+            .view(current)
+            .ok_or_else(|| "视图不存在".to_string())?
+            .base
+            .clone();
+        if let Base::View(parent) = base {
+            return self.fork_view(parent, query);
+        }
+        let filters = parse_query(query)?;
+        let rows = self.compute_rows(&base, &filters);
+        let trimmed = query.trim();
+        let title = if trimmed.is_empty() {
+            "全部".to_string()
+        } else {
+            truncate(trimmed, 22)
+        };
+        let id = self.next_view;
+        let node = ViewNode {
+            id,
+            title,
+            note: String::new(),
+            query: trimmed.to_string(),
+            base,
+            filters,
+            rows,
+            parent: Some(current),
+            children: Vec::new(),
+        };
+        self.push_view(node);
+        if let Some(parent_node) = self.views[current as usize].as_mut() {
             parent_node.children.push(id);
         }
         self.touch();
@@ -1258,13 +1348,11 @@ impl Session {
             if line >= doc.len() {
                 continue;
             }
-            if !query.scans_text() {
-                if doc.bag().is_some() {
-                    if query.matches_index(&BagRow { doc, line }) {
-                        hits.push(idx);
-                    }
-                    continue;
+            if doc.bag().is_some() && !query.scans_text() {
+                if query.matches_index(&BagRow { doc, line }) {
+                    hits.push(idx);
                 }
+                continue;
             }
             let ctx = MatchCtx {
                 text: doc.line_text(line),
@@ -1272,7 +1360,12 @@ impl Session {
                 time: doc.time_at(line).unwrap_or(0),
                 bookmarked: needs_bookmarks && self.is_bookmarked(lr),
             };
-            if query.matches(&ctx) {
+            let matched = if doc.bag().is_some() {
+                query.matches_bag(&BagRow { doc, line }, &ctx)
+            } else {
+                query.matches(&ctx)
+            };
+            if matched {
                 hits.push(idx);
             }
         }
@@ -1341,6 +1434,11 @@ impl IndexedLine for BagRow<'_> {
 
     fn time(&self) -> i64 {
         self.doc.time_at(self.line).unwrap_or(0)
+    }
+
+    fn mcap_time(&self, clock: crate::McapClock) -> Option<i64> {
+        let (log, publish, stamp) = self.doc.bag()?.timestamps(self.line);
+        Some(crate::mcap_analysis::clock_time(clock, log, publish, stamp))
     }
 
     fn number(&self, key: &str) -> Option<f64> {
@@ -1428,6 +1526,48 @@ mod tests {
     }
 
     #[test]
+    fn open_time_range_derives_reusable_absolute_window() {
+        let mut s = session();
+        let a = s.open_text("a.log", LOG_A);
+        let root = s.create_doc_view(a).unwrap();
+        let start = crate::time::parse_instant("2026-10-31 10:00:01").unwrap();
+        let end = crate::time::parse_instant("2026-10-31 10:00:04").unwrap();
+        let clock = crate::mcap_analysis::McapClock::LogTime;
+        let child = s.open_time_range(a, start, end, &[], clock).unwrap();
+        assert_eq!(s.visible_len(child), 1);
+        assert_eq!(s.view(child).unwrap().parent, Some(root));
+        assert_eq!(s.open_time_range(a, start, end, &[], clock).unwrap(), child);
+        assert!(s.open_time_range(a, end, start, &[], clock).is_err());
+    }
+
+    #[test]
+    fn analysis_range_ignores_merged_root_and_creates_single_doc_root() {
+        let mut s = session();
+        let a = s.open_text("a.log", LOG_A);
+        let b = s.open_text("b.log", LOG_B);
+        let merged = s.create_merged_view(&[a, b], "merged").unwrap();
+        let start = crate::time::parse_instant("2026-10-31 10:00:01").unwrap();
+        let end = crate::time::parse_instant("2026-10-31 10:00:04").unwrap();
+        let child = s
+            .open_time_range(a, start, end, &[], crate::mcap_analysis::McapClock::LogTime)
+            .unwrap();
+        assert_eq!(s.view_docs(child), vec![a]);
+        assert_eq!(s.visible_len(child), 1);
+        let root = s.view(child).unwrap().parent.unwrap();
+        assert_ne!(root, merged);
+        assert!(s.roots().contains(&root));
+        let b_child = s
+            .open_time_range(b, start, end, &[], crate::mcap_analysis::McapClock::LogTime)
+            .unwrap();
+        assert_eq!(s.view_docs(b_child), vec![b]);
+        assert_eq!(
+            s.open_time_range(b, start, end, &[], crate::mcap_analysis::McapClock::LogTime)
+                .unwrap(),
+            b_child
+        );
+    }
+
+    #[test]
     fn fork_filters_parent_rows() {
         let mut s = session();
         let a = s.open_text("a.log", LOG_A);
@@ -1442,6 +1582,22 @@ mod tests {
         let empty = s.fork_view(grandchild, "lidar").unwrap();
         assert_eq!(s.visible_len(empty), 0);
         assert_eq!(s.view_path(empty), vec![root, child, grandchild, empty]);
+    }
+
+    #[test]
+    fn inverted_filter_shows_the_rows_the_child_excluded() {
+        let mut s = session();
+        let a = s.open_text("a.log", LOG_A);
+        let root = s.create_doc_view(a).unwrap();
+        let child = s.fork_view(root, "level>=error").unwrap();
+        let inverse = s.fork_inverted(child, "level>=error").unwrap();
+        assert_eq!(s.view(inverse).unwrap().parent, Some(root));
+        assert_eq!(s.visible_len(inverse), 2);
+        assert!(s
+            .line_text(s.line_ref(inverse, 0).unwrap())
+            .contains("boot"));
+        let from_root = s.fork_inverted(root, "level>=error").unwrap();
+        assert_eq!(s.visible_len(from_root), 2);
     }
 
     #[test]

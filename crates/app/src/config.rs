@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use neolog_core::SessionSnapshot;
+use neolog_core::{Rgb, SessionSnapshot};
 use serde::{Deserialize, Serialize};
 
 pub fn config_dir() -> PathBuf {
@@ -41,11 +41,19 @@ pub struct Preset {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicPreset {
+    pub name: String,
+    pub topics: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserState {
     #[serde(default)]
     pub find_history: Vec<String>,
     #[serde(default)]
     pub presets: Vec<Preset>,
+    #[serde(default)]
+    pub topic_presets: Vec<TopicPreset>,
 }
 
 pub fn load_user() -> UserState {
@@ -72,6 +80,12 @@ pub struct UiPrefs {
     pub sidebar_open: Option<bool>,
     pub stats_open: Option<bool>,
     pub filter_bar_open: Option<bool>,
+    pub warn_bg: Option<Rgb>,
+    pub error_bg: Option<Rgb>,
+    pub fatal_bg: Option<Rgb>,
+    pub warn_fg: Option<Rgb>,
+    pub error_fg: Option<Rgb>,
+    pub fatal_fg: Option<Rgb>,
 }
 
 pub fn load_ui() -> UiPrefs {
@@ -92,10 +106,33 @@ fn parse_ui(text: &str) -> UiPrefs {
             "sidebar" => prefs.sidebar_open = parse_bool(value),
             "stats" => prefs.stats_open = parse_bool(value),
             "filter_bar" => prefs.filter_bar_open = parse_bool(value),
+            "warn_bg" => prefs.warn_bg = parse_rgb(value),
+            "error_bg" => prefs.error_bg = parse_rgb(value),
+            "fatal_bg" => prefs.fatal_bg = parse_rgb(value),
+            "warn_fg" => prefs.warn_fg = parse_rgb(value),
+            "error_fg" => prefs.error_fg = parse_rgb(value),
+            "fatal_fg" => prefs.fatal_fg = parse_rgb(value),
             _ => {}
         }
     }
     prefs
+}
+
+fn parse_rgb(value: &str) -> Option<Rgb> {
+    let mut parts = value.split(',');
+    let r = parts.next()?.trim().parse().ok()?;
+    let g = parts.next()?.trim().parse().ok()?;
+    let b = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Rgb::new(r, g, b))
+}
+
+fn write_rgb(text: &mut String, key: &str, color: Option<Rgb>) {
+    if let Some(Rgb(r, g, b)) = color {
+        text.push_str(&format!("{key}={r},{g},{b}\n"));
+    }
 }
 
 fn parse_bool(value: &str) -> Option<bool> {
@@ -124,12 +161,37 @@ pub fn save_ui(prefs: &UiPrefs) -> Result<(), String> {
     if let Some(open) = prefs.filter_bar_open {
         text.push_str(&format!("filter_bar={}\n", open as u8));
     }
+    write_rgb(&mut text, "warn_bg", prefs.warn_bg);
+    write_rgb(&mut text, "error_bg", prefs.error_bg);
+    write_rgb(&mut text, "fatal_bg", prefs.fatal_bg);
+    write_rgb(&mut text, "warn_fg", prefs.warn_fg);
+    write_rgb(&mut text, "error_fg", prefs.error_fg);
+    write_rgb(&mut text, "fatal_fg", prefs.fatal_fg);
     fs::write(&path, text).map_err(|error| format!("写入界面配置失败: {error}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_state_reads_legacy_files_and_roundtrips_topic_presets() {
+        let legacy: UserState =
+            serde_json::from_str("{\"find_history\":[\"boom\"],\"presets\":[]}").unwrap();
+        assert_eq!(legacy.find_history, ["boom"]);
+        assert!(legacy.topic_presets.is_empty());
+
+        let state = UserState {
+            topic_presets: vec![TopicPreset {
+                name: "驾驶".into(),
+                topics: vec!["/imu".into(), "/camera/image".into()],
+            }],
+            ..UserState::default()
+        };
+        let restored: UserState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(restored, state);
+    }
 
     #[test]
     fn ui_prefs_parse_known_keys_and_ignore_junk() {
@@ -139,6 +201,15 @@ mod tests {
         assert_eq!(prefs.sidebar_open, Some(true));
         assert_eq!(prefs.stats_open, Some(false));
         assert_eq!(prefs.filter_bar_open, Some(true));
+        assert_eq!(prefs.error_bg, None);
+    }
+
+    #[test]
+    fn ui_prefs_parse_level_colors() {
+        let prefs = parse_ui("error_bg=120,30,30\nwarn_fg=255, 200, 80\nbad=1,2\n");
+        assert_eq!(prefs.error_bg, Some(Rgb::new(120, 30, 30)));
+        assert_eq!(prefs.warn_fg, Some(Rgb::new(255, 200, 80)));
+        assert_eq!(prefs.warn_bg, None);
     }
 
     #[test]

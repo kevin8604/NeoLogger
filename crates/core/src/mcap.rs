@@ -6,11 +6,13 @@
 //! decoded before it.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC: &[u8] = b"\x89MCAP0\r\n";
 const BODY_LIMIT: usize = 4096;
 const RAW_LIMIT: usize = 10_000;
+static NEXT_BAG_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
 pub struct McapProp {
@@ -21,6 +23,37 @@ pub struct McapProp {
     pub max: Option<f64>,
     pub changes: u64,
     pub count: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct McapHealth {
+    pub file_bytes: u64,
+    pub indexed_bytes: u64,
+    pub messages: u64,
+    pub attachments: u64,
+    pub metadata: u64,
+    pub topics: usize,
+    pub nodes: usize,
+    pub first_ns: i64,
+    pub last_ns: i64,
+    pub compression: BTreeMap<String, u64>,
+    pub complete: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McapPayloadKind {
+    Message,
+    Attachment,
+    Metadata,
+}
+
+#[derive(Clone, Debug)]
+pub struct McapPayload {
+    pub kind: McapPayloadKind,
+    pub name: String,
+    pub media_type: String,
+    pub data: Vec<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +76,34 @@ impl McapTopic {
         }
         self.count as f64 / ((self.last_ns - self.first_ns) as f64 / 1_000_000_000.0)
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum McapTopicSort {
+    #[default]
+    Name,
+    Frequency,
+    Count,
+    Gap,
+}
+
+pub fn sorted_topics(topics: &[McapTopic], query: &str, sort: McapTopicSort) -> Vec<McapTopic> {
+    let query = query.trim().to_lowercase();
+    let mut visible: Vec<McapTopic> = topics
+        .iter()
+        .filter(|topic| query.is_empty() || topic.name.to_lowercase().contains(&query))
+        .cloned()
+        .collect();
+    visible.sort_by(|left, right| {
+        let order = match sort {
+            McapTopicSort::Name => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
+            McapTopicSort::Frequency => right.hz().total_cmp(&left.hz()),
+            McapTopicSort::Count => right.count.cmp(&left.count),
+            McapTopicSort::Gap => right.max_gap_ns.cmp(&left.max_gap_ns),
+        };
+        order.then_with(|| left.name.cmp(&right.name))
+    });
+    visible
 }
 
 #[derive(Clone, Debug)]
@@ -187,6 +248,7 @@ struct Chan {
 struct ChunkMeta {
     at: u64,
     len: u32,
+    compression: String,
 }
 
 struct Cache {
@@ -199,6 +261,7 @@ struct Cache {
 /// only when something asks for it. Follow appends new records at the end
 /// and does not renumber existing slots.
 pub struct McapBag {
+    generation: u64,
     bytes: Vec<u8>,
     consumed: u64,
     slots: Vec<Slot>,
@@ -271,6 +334,7 @@ impl McapBag {
         if extra.is_empty() {
             return 0;
         }
+        self.generation = self.generation.wrapping_add(1);
         let before = self.slots.len();
         self.bytes.extend_from_slice(extra);
         self.parse_from(self.consumed as usize);
@@ -283,12 +347,123 @@ impl McapBag {
         added
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn len(&self) -> usize {
         self.slots.len()
     }
 
     pub fn catalog(&self) -> &McapCatalog {
         &self.catalog
+    }
+
+    pub fn health(&self) -> McapHealth {
+        let mut health = McapHealth {
+            file_bytes: self.bytes.len() as u64,
+            indexed_bytes: self.consumed,
+            complete: self.consumed == self.bytes.len() as u64,
+            error: self.catalog.error.clone(),
+            ..McapHealth::default()
+        };
+        let mut topics = BTreeSet::new();
+        let mut nodes = BTreeSet::new();
+        for slot in &self.slots {
+            match slot.loc {
+                Loc::MessageFile { .. } | Loc::MessageChunk { .. } => {
+                    health.messages += 1;
+                    let stamp = slot.order();
+                    if health.messages == 1 {
+                        health.first_ns = stamp;
+                        health.last_ns = stamp;
+                    } else {
+                        health.first_ns = health.first_ns.min(stamp);
+                        health.last_ns = health.last_ns.max(stamp);
+                    }
+                }
+                Loc::Attachment { .. } => health.attachments += 1,
+                Loc::Metadata { .. } => health.metadata += 1,
+                Loc::Note(_) => {}
+            }
+        }
+        for (index, slot) in self.slots.iter().enumerate() {
+            if !matches!(slot.loc, Loc::MessageFile { .. } | Loc::MessageChunk { .. }) {
+                continue;
+            }
+            topics.insert(self.topic(index).to_string());
+            let node = self.node(index);
+            if !node.is_empty() {
+                nodes.insert(node.to_string());
+            }
+        }
+        health.topics = topics.len();
+        health.nodes = nodes.len();
+        for chunk in &self.chunks {
+            *health
+                .compression
+                .entry(chunk.compression.clone())
+                .or_default() += 1;
+        }
+        health
+    }
+
+    pub fn payload_kind(&self, index: usize) -> Option<McapPayloadKind> {
+        match self.slots.get(index)?.loc {
+            Loc::MessageFile { .. } | Loc::MessageChunk { .. } => Some(McapPayloadKind::Message),
+            Loc::Attachment { .. } => Some(McapPayloadKind::Attachment),
+            Loc::Metadata { .. } => Some(McapPayloadKind::Metadata),
+            Loc::Note(_) => None,
+        }
+    }
+
+    pub fn raw_payload(&self, index: usize) -> Result<McapPayload, String> {
+        let slot = self
+            .slots
+            .get(index)
+            .ok_or_else(|| "消息行不存在".to_string())?;
+        let record = match slot.loc {
+            Loc::MessageFile { at, len }
+            | Loc::Attachment { at, len }
+            | Loc::Metadata { at, len } => self.slice_file(at, len),
+            Loc::MessageChunk { chunk, at, len } => {
+                let raw = self.chunk_bytes(chunk);
+                let start = at as usize;
+                let end = start.checked_add(len as usize).ok_or("载荷偏移无效")?;
+                raw.get(start..end)
+                    .ok_or("Chunk 记录超出解压结果")?
+                    .to_vec()
+            }
+            Loc::Note(_) => return Err("这一行没有原始载荷".to_string()),
+        };
+        match slot.loc {
+            Loc::MessageFile { .. } | Loc::MessageChunk { .. } => {
+                let payload = message_payload(&record).ok_or_else(|| "消息头不完整".to_string())?;
+                Ok(McapPayload {
+                    kind: McapPayloadKind::Message,
+                    name: self.topic(index).to_string(),
+                    media_type: self.schema_name(index).to_string(),
+                    data: payload.to_vec(),
+                })
+            }
+            Loc::Attachment { .. } => {
+                let (_, name, media_type, data) =
+                    attachment_parts(&record).ok_or_else(|| "附件记录不完整".to_string())?;
+                Ok(McapPayload {
+                    kind: McapPayloadKind::Attachment,
+                    name,
+                    media_type,
+                    data,
+                })
+            }
+            Loc::Metadata { .. } => Ok(McapPayload {
+                kind: McapPayloadKind::Metadata,
+                name: self.topic(index).to_string(),
+                media_type: "application/x-mcap-metadata".to_string(),
+                data: record,
+            }),
+            Loc::Note(_) => unreachable!(),
+        }
     }
 
     pub fn catalog_mut(&mut self) -> &mut McapCatalog {
@@ -302,6 +477,11 @@ impl McapBag {
 
     pub fn clock(&self, index: usize) -> i64 {
         self.slots[index].log_ns
+    }
+
+    pub fn timestamps(&self, index: usize) -> (i64, i64, i64) {
+        let slot = &self.slots[index];
+        (slot.log_ns, slot.publish_ns, slot.stamp_ns)
     }
 
     pub fn topic(&self, index: usize) -> &str {
@@ -330,7 +510,18 @@ impl McapBag {
     }
 
     pub fn number(&self, index: usize, key: &str) -> Option<f64> {
-        let id = self.field_names.iter().position(|name| name == key)? as u16;
+        let id = self.field_id(key)?;
+        self.number_by_id(index, id)
+    }
+
+    pub(crate) fn field_id(&self, key: &str) -> Option<u16> {
+        self.field_names
+            .iter()
+            .position(|name| name == key)
+            .map(|id| id as u16)
+    }
+
+    pub(crate) fn number_by_id(&self, index: usize, id: u16) -> Option<f64> {
         self.slots[index]
             .nums
             .iter()
@@ -381,6 +572,7 @@ impl McapBag {
 
     fn empty(bytes: Vec<u8>) -> Self {
         Self {
+            generation: NEXT_BAG_GENERATION.fetch_add(1, Ordering::Relaxed),
             bytes,
             consumed: 0,
             slots: Vec::new(),
@@ -450,6 +642,7 @@ impl McapBag {
                     self.chunks.push(ChunkMeta {
                         at: start as u64,
                         len: len as u32,
+                        compression: chunk_compression(&self.bytes[start..end]),
                     });
                     match inflate_chunk(&self.bytes[start..end]) {
                         Ok(raw) => {
@@ -1184,6 +1377,21 @@ pub(crate) fn field_term(key: &str, value: &str) -> String {
     }
 }
 
+pub fn topics_query(topics: &[String]) -> String {
+    if topics.is_empty() {
+        return String::new();
+    }
+    let terms: Vec<String> = topics
+        .iter()
+        .map(|topic| field_term("topic", topic))
+        .collect();
+    if terms.len() == 1 {
+        terms.into_iter().next().unwrap()
+    } else {
+        format!("({})", terms.join(" OR "))
+    }
+}
+
 fn sanitize_cell(text: &str) -> String {
     let mut out = String::with_capacity(text.len().min(BODY_LIMIT));
     for ch in text.chars().take(BODY_LIMIT) {
@@ -1298,6 +1506,15 @@ fn note_prop(props: &mut Vec<McapProp>, path: &str, value: &str) {
 }
 
 fn inflate_chunk(data: &[u8]) -> Result<Vec<u8>, String> {
+    let (compression, records, size) = chunk_parts(data)?;
+    inflate(&compression, records, size)
+}
+
+fn chunk_compression(data: &[u8]) -> String {
+    chunk_parts(data).map_or_else(|_| "invalid".to_string(), |(name, _, _)| name.to_string())
+}
+
+fn chunk_parts(data: &[u8]) -> Result<(String, &[u8], usize), String> {
     if data.len() < 8 + 8 + 8 + 4 {
         return Err("Chunk 头不完整".to_string());
     }
@@ -1306,9 +1523,20 @@ fn inflate_chunk(data: &[u8]) -> Result<Vec<u8>, String> {
     let _end = take_u64(&mut rest).unwrap();
     let size = take_u64(&mut rest).unwrap() as usize;
     let _crc = take_u32(&mut rest).unwrap();
-    let compression = take_string(&mut rest).ok_or("Chunk 压缩字段无效")?;
+    let compression = take_string(&mut rest)
+        .ok_or("Chunk 压缩字段无效")?
+        .to_string();
     let records = take_bytes_u64(&mut rest).ok_or("Chunk 数据无效")?;
-    inflate(&compression, records, size)
+    Ok((compression, records, size))
+}
+
+fn message_payload(data: &[u8]) -> Option<&[u8]> {
+    let mut rest = data;
+    take_u16(&mut rest)?;
+    take_u32(&mut rest)?;
+    take_u64(&mut rest)?;
+    take_u64(&mut rest)?;
+    Some(rest)
 }
 
 fn inflate(compression: &str, data: &[u8], size: usize) -> Result<Vec<u8>, String> {
@@ -1709,12 +1937,7 @@ impl<'a> Cdr<'a> {
 }
 
 fn parse_attachment(data: &[u8], seq: u64) -> Option<Built> {
-    let mut rest = data;
-    let log_time = take_u64(&mut rest)?;
-    let _create = take_u64(&mut rest)?;
-    let name = take_string(&mut rest)?;
-    let media = take_string(&mut rest)?;
-    let bytes = take_bytes_u64(&mut rest)?;
+    let (log_time, name, media, bytes) = attachment_parts(data)?;
     Some(Built {
         order: u64_ns(log_time),
         seq,
@@ -1729,6 +1952,16 @@ fn parse_attachment(data: &[u8], seq: u64) -> Option<Built> {
         fields: vec![("media".into(), media.clone())],
         body: format!("{media} {}B", bytes.len()),
     })
+}
+
+fn attachment_parts(data: &[u8]) -> Option<(u64, String, String, Vec<u8>)> {
+    let mut rest = data;
+    let log_time = take_u64(&mut rest)?;
+    let _create = take_u64(&mut rest)?;
+    let name = take_string(&mut rest)?.to_string();
+    let media = take_string(&mut rest)?.to_string();
+    let bytes = take_bytes_u64(&mut rest)?.to_vec();
+    Some((log_time, name, media, bytes))
 }
 
 fn parse_metadata(data: &[u8], seq: u64) -> Option<Built> {
@@ -1827,6 +2060,251 @@ mod tests {
     fn push_string(buf: &mut Vec<u8>, text: &str) {
         buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
         buf.extend_from_slice(text.as_bytes());
+    }
+
+    fn analysis_bag() -> Vec<u8> {
+        let mut buf = Vec::from(MAGIC);
+        let mut schema = Vec::new();
+        schema.extend_from_slice(&1u16.to_le_bytes());
+        push_string(&mut schema, "jsonschema");
+        push_string(&mut schema, "jsonschema");
+        schema.extend_from_slice(&0u32.to_le_bytes());
+        push_record(&mut buf, 0x03, &schema);
+
+        for (id, topic) in [(1u16, "/telemetry"), (2u16, "/imu")] {
+            let mut channel = Vec::new();
+            channel.extend_from_slice(&id.to_le_bytes());
+            channel.extend_from_slice(&1u16.to_le_bytes());
+            push_string(&mut channel, topic);
+            push_string(&mut channel, "json");
+            channel.extend_from_slice(&0u32.to_le_bytes());
+            push_record(&mut buf, 0x04, &channel);
+        }
+
+        for (channel, log, publish, stamp, temp, accel) in [
+            (1u16, 10u64, 9u64, 8u64, 1.0f64, 0.0f64),
+            (1, 12, 11, 10, 1.0, 0.0),
+            (1, 15, 14, 11, 3.0, 8.0),
+            (2, 9, 9, 9, 0.0, 1.0),
+            (2, 13, 13, 13, 0.0, 1.0),
+        ] {
+            let payload = format!(
+                "{{\"level\":\"INFO\",\"name\":\"node\",\"msg\":\"sample\",\"temp\":{temp},\"accel\":{accel},\"header\":{{\"stamp\":{{\"sec\":{stamp},\"nanosec\":0}}}}}}"
+            );
+            let mut message = Vec::new();
+            message.extend_from_slice(&channel.to_le_bytes());
+            message.extend_from_slice(&1u32.to_le_bytes());
+            message.extend_from_slice(&(log * 1_000_000_000).to_le_bytes());
+            message.extend_from_slice(&(publish * 1_000_000_000).to_le_bytes());
+            message.extend_from_slice(&payload.as_bytes());
+            push_record(&mut buf, 0x05, &message);
+        }
+        buf
+    }
+
+    #[test]
+    fn analysis_series_keep_physical_lines_and_selected_clock() {
+        use crate::mcap_analysis::{series, McapClock};
+        let bag = decode(&analysis_bag()).bag;
+        let points = series(&bag, "/telemetry", "temp", McapClock::HeaderStamp);
+        assert_eq!(points.topic, "/telemetry");
+        assert_eq!(points.field, "temp");
+        assert_eq!(points.clock, McapClock::HeaderStamp);
+        assert_eq!(points.points.len(), 3);
+        assert_eq!(points.points[0].time_ns, 8_000_000_000);
+        assert_eq!(points.points[0].line, 0);
+        assert_eq!(points.points[1].line, 2);
+        assert_eq!(points.points[2].line, 3);
+        assert_eq!(points.points[2].value, 3.0);
+    }
+
+    #[test]
+    fn analysis_timing_reports_intervals_percentiles_and_late_run() {
+        use crate::mcap_analysis::{topic_timing, McapClock};
+        let bag = decode(&analysis_bag()).bag;
+        let timing = topic_timing(&bag, "/telemetry", McapClock::HeaderStamp, 1.2);
+        assert_eq!(timing.points.len(), 2);
+        assert_eq!(timing.points[0].interval_ns, 2_000_000_000);
+        assert_eq!(timing.points[1].interval_ns, 1_000_000_000);
+        assert_eq!(timing.p50_ns, Some(1_500_000_000.0));
+        assert_eq!(timing.p95_ns, Some(1_950_000_000.0));
+        assert_eq!(timing.p99_ns, Some(1_990_000_000.0));
+        assert_eq!(timing.max_gap_ns, 2_000_000_000);
+        assert_eq!(timing.max_late_run, 1);
+        assert!(timing.points[0].late);
+    }
+
+    #[test]
+    fn analysis_clock_bias_separates_data_and_publish_delay() {
+        use crate::mcap_analysis::{clock_bias, clock_points};
+        let bag = decode(&analysis_bag()).bag;
+        let points = clock_points(&bag, Some("/telemetry"));
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[0].data_to_log_ns, Some(2_000_000_000));
+        assert_eq!(points[0].publish_to_log_ns, Some(1_000_000_000));
+        let bias = clock_bias(&points);
+        assert_eq!(bias.samples, 3);
+        assert_eq!(bias.data_p50_ns, Some(2_000_000_000.0));
+        assert_eq!(bias.publish_p50_ns, Some(1_000_000_000.0));
+        assert_eq!(bias.data_max_abs_ns, 4_000_000_000);
+        assert_eq!(bias.negative_data, 0);
+    }
+
+    #[test]
+    fn analysis_time_query_preserves_nanosecond_selection() {
+        use crate::mcap_analysis::time_range_query;
+        let start = 1_700_000_000_123_456_789;
+        let query = time_range_query(start, start + 1, &[], crate::McapClock::LogTime);
+        assert!(query.contains("123456789"), "{query}");
+        assert!(crate::parse_query(&query).is_ok(), "{query}");
+    }
+
+    #[test]
+    fn analysis_time_query_keeps_the_requested_mcap_clock() {
+        use crate::mcap_analysis::{time_range_query, McapClock};
+        for (clock, token) in [
+            (McapClock::HeaderStamp, "mcap-time:header:"),
+            (McapClock::PublishTime, "mcap-time:publish:"),
+            (McapClock::LogTime, "mcap-time:log:"),
+        ] {
+            let query = time_range_query(1, 2, &[], clock);
+            assert!(query.contains(token), "{query}");
+            assert!(crate::parse_query(&query).is_ok(), "{query}");
+        }
+    }
+
+    #[test]
+    fn analysis_events_use_the_selected_clock_and_keep_physical_lines() {
+        use crate::mcap_analysis::{events, McapClock};
+        let bag = decode(&analysis_bag()).bag;
+        let topics = vec!["/telemetry".to_string()];
+        for (clock, expected) in [
+            (
+                McapClock::HeaderStamp,
+                vec![8_000_000_000, 10_000_000_000, 11_000_000_000],
+            ),
+            (
+                McapClock::LogTime,
+                vec![10_000_000_000, 12_000_000_000, 15_000_000_000],
+            ),
+            (
+                McapClock::PublishTime,
+                vec![9_000_000_000, 11_000_000_000, 14_000_000_000],
+            ),
+        ] {
+            let all = events(&bag, &topics, clock);
+            assert_eq!(
+                all.iter().map(|event| event.time_ns).collect::<Vec<_>>(),
+                expected,
+                "{clock:?}"
+            );
+            assert_eq!(
+                all.iter().map(|event| event.line).collect::<Vec<_>>(),
+                vec![0, 2, 3]
+            );
+        }
+    }
+
+    #[test]
+    fn analysis_session_ranges_use_mcap_clocks_without_merged_doc_leaks() {
+        use crate::mcap_analysis::{time_range_query, McapClock};
+        use crate::{PluginRegistry, Session};
+        let path =
+            std::env::temp_dir().join(format!("neolog-analysis-{}.mcap", std::process::id()));
+        std::fs::write(&path, analysis_bag()).unwrap();
+        let mut session = Session::new(PluginRegistry::new(vec![]));
+        let doc = session.open_path(&path).unwrap();
+        let other = session.open_text("other.log", "2026-01-01 00:00:30 INFO other\n");
+        session.create_merged_view(&[doc, other], "merged").unwrap();
+        let topics = vec!["/telemetry".to_string()];
+        for (clock, start, end, expected) in [
+            (McapClock::HeaderStamp, 8_000_000_000, 10_000_000_000, 1),
+            (McapClock::PublishTime, 9_000_000_000, 12_000_000_000, 2),
+            (McapClock::LogTime, 10_000_000_000, 13_000_000_000, 2),
+        ] {
+            let view = session
+                .open_time_range(doc, start, end, &topics, clock)
+                .unwrap();
+            assert_eq!(session.view_docs(view), vec![doc]);
+            assert_eq!(session.visible_len(view), expected, "{clock:?}");
+            assert!(session
+                .view(view)
+                .unwrap()
+                .query
+                .contains(&time_range_query(start, end, &topics, clock)));
+        }
+        let root = session
+            .open_time_range(
+                doc,
+                8_000_000_000,
+                12_000_000_000,
+                &topics,
+                McapClock::HeaderStamp,
+            )
+            .unwrap();
+        let range = r#""mcap-time:header:1970-01-01 00:00:10..1970-01-01 00:00:12""#;
+        let mixed = session.fork_view(root, &format!("{range} json")).unwrap();
+        assert_eq!(session.visible_len(mixed), 2);
+        let excluded = session
+            .fork_view(root, &format!("{range} missing-text"))
+            .unwrap();
+        assert_eq!(session.visible_len(excluded), 0);
+        drop(session);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn analysis_events_are_sorted_and_keep_topic_and_line() {
+        use crate::mcap_analysis::{events, McapClock};
+        let bag = decode(&analysis_bag()).bag;
+        let all = events(
+            &bag,
+            &["/telemetry".to_string(), "/imu".to_string()],
+            McapClock::HeaderStamp,
+        );
+        assert_eq!(all.len(), 5);
+        assert_eq!(all[0].topic, 0);
+        assert_eq!(["/telemetry", "/imu"][all[0].topic as usize], "/telemetry");
+        assert_eq!(all[0].time_ns, 8_000_000_000);
+        assert_eq!(all[4].time_ns, 13_000_000_000);
+    }
+
+    #[test]
+    fn analysis_rules_detect_bounds_rate_stuck_gap_and_period_jump() {
+        use crate::mcap_analysis::{
+            detect_anomalies, series, McapAnomalyKind, McapAnomalyRules, McapClock,
+        };
+        let bag = decode(&analysis_bag()).bag;
+        let selected = vec![series(&bag, "/telemetry", "temp", McapClock::HeaderStamp)];
+        let rules = McapAnomalyRules {
+            min: Some(0.5),
+            max: Some(2.0),
+            max_rate_per_s: Some(1.0),
+            max_gap_ns: Some(1_500_000_000),
+            stuck_samples: 2,
+            period_factor: 1.2,
+        };
+        let found = detect_anomalies(&bag, &selected, &rules);
+        for kind in [
+            McapAnomalyKind::OutOfRange,
+            McapAnomalyKind::RateSpike,
+            McapAnomalyKind::FieldStuck,
+            McapAnomalyKind::MessageGap,
+            McapAnomalyKind::PeriodJump,
+        ] {
+            assert!(found.iter().any(|item| item.kind == kind), "{kind:?}");
+        }
+        let disabled = detect_anomalies(
+            &bag,
+            &selected,
+            &McapAnomalyRules {
+                stuck_samples: 0,
+                ..rules
+            },
+        );
+        assert!(!disabled
+            .iter()
+            .any(|item| item.kind == McapAnomalyKind::FieldStuck));
     }
 
     fn sample_bag() -> Vec<u8> {
@@ -2010,6 +2488,17 @@ mod tests {
     }
 
     #[test]
+    fn bag_generation_changes_when_reopened_but_not_on_empty_append() {
+        let first = decode(&sample_bag()).bag;
+        let second = decode(&sample_bag()).bag;
+        assert_ne!(first.generation(), second.generation());
+        let mut bag = decode(&sample_bag()).bag;
+        let generation = bag.generation();
+        assert_eq!(bag.append(&[]), 0);
+        assert_eq!(bag.generation(), generation);
+    }
+
+    #[test]
     fn append_keeps_existing_indexes_and_formats_lazily() {
         let bytes = sample_bag();
         let mut bag = decode(&bytes).bag;
@@ -2028,5 +2517,129 @@ mod tests {
             .find(|topic| topic.name == "/rosout")
             .unwrap();
         assert!(ros.max_gap_ns > 0);
+    }
+
+    #[test]
+    fn health_summary_counts_messages_chunks_and_auxiliary_records() {
+        let mut bytes = sample_bag();
+        let mut attachment = Vec::new();
+        attachment.extend_from_slice(&4_000_000_000u64.to_le_bytes());
+        attachment.extend_from_slice(&4_000_000_000u64.to_le_bytes());
+        push_string(&mut attachment, "notes.txt");
+        push_string(&mut attachment, "text/plain");
+        attachment.extend_from_slice(&5u64.to_le_bytes());
+        attachment.extend_from_slice(b"hello");
+        push_record(&mut bytes, 0x09, &attachment);
+
+        let mut metadata = Vec::new();
+        push_string(&mut metadata, "run");
+        metadata.extend_from_slice(&1u32.to_le_bytes());
+        push_string(&mut metadata, "robot");
+        push_string(&mut metadata, "atlas");
+        push_record(&mut bytes, 0x0C, &metadata);
+
+        let health = decode(&bytes).bag.health();
+        assert_eq!(health.file_bytes, bytes.len() as u64);
+        assert_eq!(health.indexed_bytes, bytes.len() as u64);
+        assert_eq!(health.messages, 4);
+        assert_eq!(health.attachments, 1);
+        assert_eq!(health.metadata, 1);
+        assert_eq!(health.topics, 2);
+        assert_eq!(health.nodes, 1);
+        assert_eq!(health.first_ns, 1_000_000_000);
+        assert_eq!(health.last_ns, 3_000_000_000);
+        assert!(health.complete);
+        assert!(health.error.is_none());
+    }
+
+    #[test]
+    fn raw_payload_reads_message_and_attachment_bytes_on_demand() {
+        let mut bytes = sample_bag();
+        let mut attachment = Vec::new();
+        attachment.extend_from_slice(&4_000_000_000u64.to_le_bytes());
+        attachment.extend_from_slice(&4_000_000_000u64.to_le_bytes());
+        push_string(&mut attachment, "notes.txt");
+        push_string(&mut attachment, "text/plain");
+        attachment.extend_from_slice(&5u64.to_le_bytes());
+        attachment.extend_from_slice(b"hello");
+        push_record(&mut bytes, 0x09, &attachment);
+        let bag = decode(&bytes).bag;
+
+        let message = (0..bag.len())
+            .find(|&index| bag.topic(index) == "/rosout")
+            .unwrap();
+        let payload = bag.raw_payload(message).unwrap();
+        assert_eq!(payload.kind, McapPayloadKind::Message);
+        assert_eq!(payload.name, "/rosout");
+        assert_eq!(payload.media_type, "json/foxglove.Log");
+        assert!(std::str::from_utf8(&payload.data)
+            .unwrap()
+            .contains("\"temp\":1"));
+
+        let attachment = (0..bag.len())
+            .find(|&index| bag.schema_name(index) == "attachment")
+            .unwrap();
+        let payload = bag.raw_payload(attachment).unwrap();
+        assert_eq!(payload.kind, McapPayloadKind::Attachment);
+        assert_eq!(payload.name, "notes.txt");
+        assert_eq!(payload.media_type, "text/plain");
+        assert_eq!(payload.data, b"hello");
+        assert!(bag.raw_payload(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn topic_browser_filters_and_sorts_by_observable_metrics() {
+        fn topic(name: &str, count: u64, last_ns: i64, max_gap_ns: i64) -> McapTopic {
+            McapTopic {
+                name: name.into(),
+                schema: String::new(),
+                log_like: false,
+                count,
+                first_ns: 0,
+                last_ns,
+                max_gap_ns,
+                props: Vec::new(),
+            }
+        }
+        let topics = vec![
+            topic("/camera/image", 3, 3_000_000_000, 2_000_000_000),
+            topic("/imu", 100, 1_000_000_000, 10_000_000),
+            topic("/camera/info", 10, 2_000_000_000, 500_000_000),
+        ];
+        let names = |sort| {
+            sorted_topics(&topics, "", sort)
+                .into_iter()
+                .map(|topic| topic.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(McapTopicSort::Name),
+            ["/camera/image", "/camera/info", "/imu"]
+        );
+        assert_eq!(
+            names(McapTopicSort::Count),
+            ["/imu", "/camera/info", "/camera/image"]
+        );
+        assert_eq!(
+            names(McapTopicSort::Frequency),
+            ["/imu", "/camera/info", "/camera/image"]
+        );
+        assert_eq!(
+            names(McapTopicSort::Gap),
+            ["/camera/image", "/camera/info", "/imu"]
+        );
+        let filtered = sorted_topics(&topics, "CAMERA", McapTopicSort::Name);
+        assert_eq!(filtered.len(), 2);
+        assert!(filtered.iter().all(|topic| topic.name.contains("camera")));
+    }
+
+    #[test]
+    fn topic_preset_query_quotes_names_and_joins_with_or() {
+        assert_eq!(topics_query(&[]), "");
+        assert_eq!(topics_query(&["/imu".to_string()]), "field:topic=/imu");
+        assert_eq!(
+            topics_query(&["/camera image".to_string(), "/imu".to_string()]),
+            "(\"field:topic=/camera image\" OR field:topic=/imu)"
+        );
     }
 }

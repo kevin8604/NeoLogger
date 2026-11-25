@@ -334,7 +334,7 @@ impl LogPlugin for DeclarativePlugin {
                     ..Default::default()
                 };
                 if let Some(severity) = Severity::parse(found.as_str().trim()) {
-                    style.fg = Some(severity.color());
+                    style.fg = Some(severity.line_color());
                 }
                 out.extend(StyledSpan::new(found.start(), found.end(), style));
             }
@@ -472,7 +472,7 @@ mod tests {
         plugin.decorate(line, &mut spans);
         assert!(spans.iter().any(|sp| sp.start == 25 && sp.end == 29));
         let error_line = "2026-10-31 10:00:02.000 [ERROR] lidar: timeout";
-        assert_eq!(plugin.row_style(error_line).bg, Some(Rgb(80, 20, 24)));
+        assert_eq!(plugin.row_style(error_line).bg, None);
     }
 
     #[test]

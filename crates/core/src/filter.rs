@@ -32,6 +32,11 @@ pub enum Filter {
         absolute: bool,
         wrap: bool,
     },
+    McapTimeRange {
+        start: i64,
+        end: i64,
+        clock: crate::McapClock,
+    },
     Bookmarked,
     /// Same trace / request / correlation id, matched across files.
     Id(Needle),
@@ -120,6 +125,10 @@ impl Filter {
                         }
                     }
             }
+            Filter::McapTimeRange { start, end, clock } => (*clock == crate::McapClock::LogTime)
+                .then(|| cx.time)
+                .filter(|time| *time > 0)
+                .is_some_and(|time| *start <= time && time < *end),
             Filter::Bookmarked => cx.bookmarked,
             Filter::Id(needle) => crate::correlate::line_has_id(cx.plugin, cx.text, needle.raw()),
             Filter::FieldNum { key, op, value } => cx
@@ -167,6 +176,14 @@ impl Filter {
                     )
                 }
             }
+            Filter::McapTimeRange { start, end, clock } => format!(
+                "mcap-time:{}:{start}..{end}",
+                match clock {
+                    crate::McapClock::HeaderStamp => "header",
+                    crate::McapClock::LogTime => "log",
+                    crate::McapClock::PublishTime => "publish",
+                }
+            ),
             Filter::Bookmarked => "bm:".to_string(),
             Filter::Id(needle) => format!("id:{}", needle.raw()),
             Filter::FieldNum { key, op, value } => format!("field:{key}{}{value}", op.token()),
@@ -243,6 +260,10 @@ impl Query {
         expr_index(&self.expr, row)
     }
 
+    pub fn matches_bag(&self, row: &dyn IndexedLine, cx: &MatchCtx) -> bool {
+        expr_bag(&self.expr, row, cx)
+    }
+
     pub fn only_atom(&self) -> Option<&Filter> {
         match &self.expr {
             Expr::Atom(filter) => Some(filter),
@@ -259,6 +280,104 @@ enum Tok {
     Not,
     LParen,
     RParen,
+}
+
+/// Negates a query, keeping `around:` / `context:` / `ctx:` on the outside.
+/// A query that is already `!(...)` unwraps back to the inner text.
+pub fn invert_query(query: &str) -> Result<String, String> {
+    let parsed = parse_query(query)?;
+    if parsed.is_all() {
+        return Err("没有可反转的过滤条件".to_string());
+    }
+    let (body, directives) = split_directives(query)?;
+    let body = body.trim();
+    if body.is_empty() {
+        return Err("没有可反转的过滤条件".to_string());
+    }
+    let inverted = unwrap_negation(body).unwrap_or_else(|| format!("!({body})"));
+    let mut out = inverted;
+    if !directives.is_empty() {
+        out.push(' ');
+        out.push_str(&directives);
+    }
+    parse_query(&out)?;
+    Ok(out)
+}
+
+fn split_directives(query: &str) -> Result<(String, String), String> {
+    let mut body = String::new();
+    let mut directives = String::new();
+    let mut token = String::new();
+    let mut quoted = false;
+    let flush = |token: &mut String, body: &mut String, directives: &mut String| {
+        if token.is_empty() {
+            return;
+        }
+        let term = std::mem::take(token);
+        let directive =
+            term.starts_with("around:") || term.starts_with("context:") || term.starts_with("ctx:");
+        let dest = if directive {
+            &mut *directives
+        } else {
+            &mut *body
+        };
+        if !dest.is_empty() {
+            dest.push(' ');
+        }
+        dest.push_str(&term);
+    };
+    for ch in query.chars() {
+        if ch == '"' {
+            quoted = !quoted;
+            token.push(ch);
+            continue;
+        }
+        if ch.is_whitespace() && !quoted {
+            flush(&mut token, &mut body, &mut directives);
+            continue;
+        }
+        token.push(ch);
+    }
+    if quoted {
+        return Err("引号未闭合".to_string());
+    }
+    flush(&mut token, &mut body, &mut directives);
+    Ok((body, directives))
+}
+
+fn unwrap_negation(body: &str) -> Option<String> {
+    let rest = body.trim().strip_prefix("!(")?;
+    let rest = rest.strip_suffix(')')?;
+    let mut depth = 0i32;
+    let mut quoted = false;
+    for ch in rest.chars() {
+        if ch == '"' {
+            quoted = !quoted;
+            continue;
+        }
+        if quoted {
+            continue;
+        }
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 || quoted {
+        return None;
+    }
+    let inner = rest.trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner.to_string())
+    }
 }
 
 pub fn parse_query(query: &str) -> Result<Query, String> {
@@ -443,6 +562,18 @@ fn parse_positive(term: &str) -> Result<Filter, String> {
             exact,
         });
     }
+    if let Some(rest) = term.strip_prefix("mcap-time:") {
+        let (clock, range) = rest
+            .split_once(':')
+            .ok_or_else(|| "MCAP 时间范围格式: mcap-time:header|log|publish:起..止".to_string())?;
+        let clock = match clock {
+            "header" => crate::McapClock::HeaderStamp,
+            "log" => crate::McapClock::LogTime,
+            "publish" => crate::McapClock::PublishTime,
+            _ => return Err(format!("未知 MCAP 时钟: {clock}")),
+        };
+        return parse_mcap_time_filter(range, clock);
+    }
     if let Some(rest) = term.strip_prefix("time:") {
         return parse_time_filter(rest);
     }
@@ -478,6 +609,9 @@ pub trait IndexedLine {
     fn schema(&self) -> &str;
     fn log_like(&self) -> bool;
     fn time(&self) -> i64;
+    fn mcap_time(&self, clock: crate::McapClock) -> Option<i64> {
+        (clock == crate::McapClock::LogTime).then(|| self.time())
+    }
     fn number(&self, key: &str) -> Option<f64>;
 }
 
@@ -512,6 +646,17 @@ fn expr_index(expr: &Expr, row: &dyn IndexedLine) -> bool {
         Expr::Or(items) => items.iter().any(|item| expr_index(item, row)),
         Expr::Not(inner) => !expr_index(inner, row),
         Expr::Atom(filter) => filter_index(filter, row),
+    }
+}
+
+fn expr_bag(expr: &Expr, row: &dyn IndexedLine, cx: &MatchCtx) -> bool {
+    match expr {
+        Expr::True => true,
+        Expr::And(items) => items.iter().all(|item| expr_bag(item, row, cx)),
+        Expr::Or(items) => items.iter().any(|item| expr_bag(item, row, cx)),
+        Expr::Not(inner) => !expr_bag(inner, row, cx),
+        Expr::Atom(filter @ Filter::McapTimeRange { .. }) => filter_index(filter, row),
+        Expr::Atom(filter) => filter.matches(cx),
     }
 }
 
@@ -557,6 +702,10 @@ fn filter_index(filter: &Filter, row: &dyn IndexedLine) -> bool {
                     }
                 }
         }
+        Filter::McapTimeRange { start, end, clock } => row
+            .mcap_time(*clock)
+            .filter(|time| *time > 0)
+            .is_some_and(|time| *start <= time && time < *end),
         Filter::Not(inner) => !filter_index(inner, row),
         _ => false,
     }
@@ -619,6 +768,18 @@ fn parse_time_filter(rest: &str) -> Result<Filter, String> {
         absolute: false,
         wrap: start > end,
     })
+}
+
+fn parse_mcap_time_filter(rest: &str, clock: crate::McapClock) -> Result<Filter, String> {
+    let (from, to) = rest
+        .split_once("..")
+        .ok_or_else(|| "MCAP 时间范围格式: mcap-time:时钟:起..止".to_string())?;
+    let start = crate::time::parse_instant(from).ok_or_else(|| format!("无法解析时间: {from}"))?;
+    let end = crate::time::parse_instant(to).ok_or_else(|| format!("无法解析时间: {to}"))?;
+    if start >= end {
+        return Err("绝对时间范围的起点必须早于终点".to_string());
+    }
+    Ok(Filter::McapTimeRange { start, end, clock })
 }
 
 fn tokenize(query: &str) -> Result<Vec<Tok>, String> {
@@ -700,6 +861,95 @@ mod tests {
             time: 0,
             bookmarked,
         }
+    }
+
+    struct TestRow {
+        log: i64,
+        publish: i64,
+        stamp: i64,
+    }
+
+    impl IndexedLine for TestRow {
+        fn severity(&self) -> Option<Severity> {
+            None
+        }
+        fn topic(&self) -> &str {
+            "/test"
+        }
+        fn node(&self) -> &str {
+            ""
+        }
+        fn schema(&self) -> &str {
+            ""
+        }
+        fn log_like(&self) -> bool {
+            false
+        }
+        fn time(&self) -> i64 {
+            self.log
+        }
+        fn number(&self, _key: &str) -> Option<f64> {
+            None
+        }
+        fn mcap_time(&self, clock: crate::McapClock) -> Option<i64> {
+            Some(match clock {
+                crate::McapClock::LogTime => self.log,
+                crate::McapClock::PublishTime => {
+                    if self.publish > 0 {
+                        self.publish
+                    } else {
+                        self.log
+                    }
+                }
+                crate::McapClock::HeaderStamp => {
+                    if self.stamp > 0 {
+                        self.stamp
+                    } else {
+                        self.log
+                    }
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn mcap_time_filters_use_the_selected_clock_and_half_open_bounds() {
+        let row = TestRow {
+            log: crate::time::parse_instant("2026-01-01 00:00:30").unwrap(),
+            publish: crate::time::parse_instant("2026-01-01 00:00:20").unwrap(),
+            stamp: crate::time::parse_instant("2026-01-01 00:00:10").unwrap(),
+        };
+        let header =
+            parse_query(r#""mcap-time:header:2026-01-01 00:00:10..2026-01-01 00:00:20""#).unwrap();
+        assert!(header.matches_index(&row));
+        assert!(!header.matches_index(&TestRow {
+            log: row.log,
+            publish: row.publish,
+            stamp: 0
+        }));
+        let publish =
+            parse_query(r#""mcap-time:publish:2026-01-01 00:00:20..2026-01-01 00:00:30""#).unwrap();
+        assert!(publish.matches_index(&row));
+        let log =
+            parse_query(r#""mcap-time:log:2026-01-01 00:00:30..2026-01-01 00:00:31""#).unwrap();
+        assert!(log.matches_index(&row));
+        assert!(parse_query("mcap-time:header:2026-01-02..2026-01-01").is_err());
+        assert!(!header.scans_text());
+    }
+
+    #[test]
+    fn mcap_clock_filter_combines_with_text_conditions() {
+        let plugin = PlainPlugin;
+        let row = TestRow {
+            log: crate::time::parse_instant("2026-01-01 00:00:30").unwrap(),
+            publish: crate::time::parse_instant("2026-01-01 00:00:20").unwrap(),
+            stamp: crate::time::parse_instant("2026-01-01 00:00:10").unwrap(),
+        };
+        let query =
+            parse_query(r#""mcap-time:header:2026-01-01 00:00:10..2026-01-01 00:00:20" sample"#)
+                .unwrap();
+        assert!(query.matches_bag(&row, &ctx("sample", &plugin, false)));
+        assert!(!query.matches_bag(&row, &ctx("other", &plugin, false)));
     }
 
     #[test]
@@ -840,6 +1090,23 @@ mod tests {
         let contains = parse_query("field:module~=lid").unwrap();
         assert!(contains.matches(&ctx("level=INFO module=lidar msg=ready", &plugin, false)));
         assert!(parse_query("field:broken").is_err());
+    }
+
+    #[test]
+    fn invert_query_negates_and_keeps_context() {
+        let plugin = PlainPlugin;
+        let inverted = invert_query("error OR timeout around:2").unwrap();
+        assert_eq!(inverted, "!(error OR timeout) around:2");
+        let query = parse_query(&inverted).unwrap();
+        assert_eq!(query.around, 2);
+        assert!(!query.matches(&ctx("ERROR: camera timeout", &plugin, false)));
+        assert!(query.matches(&ctx("INFO ready", &plugin, false)));
+        assert_eq!(
+            invert_query(&inverted).unwrap(),
+            "error OR timeout around:2"
+        );
+        assert!(invert_query("").is_err());
+        assert!(invert_query("around:2").is_err());
     }
 
     #[test]

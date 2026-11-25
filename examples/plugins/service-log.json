@@ -25,9 +25,5 @@
       "regex": "\\b(10\\.\\d+\\.\\d+\\.\\d+|192\\.168\\.\\d+\\.\\d+)\\b",
       "fg": [126, 214, 255]
     }
-  ],
-  "severity_styles": [
-    { "severity": "error", "bg": [80, 20, 24], "bold": true },
-    { "severity": "warn", "bg": [64, 48, 16] }
   ]
 }

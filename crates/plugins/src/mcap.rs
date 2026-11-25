@@ -85,7 +85,7 @@ impl LogPlugin for McapPlugin {
                 parsed.level_range.0,
                 parsed.level_range.1,
                 TextStyle {
-                    fg: Some(severity.color()),
+                    fg: Some(severity.line_color()),
                     bold: true,
                     ..Default::default()
                 },
