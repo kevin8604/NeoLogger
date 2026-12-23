@@ -415,6 +415,21 @@ impl<'a> Iterator for KvTokens<'a> {
     }
 }
 
+pub fn kv_pairs(line: &str) -> impl Iterator<Item = (&str, &str)> {
+    kv_tokens(line).filter_map(|t| {
+        let (key, value) = t.split_once('=')?;
+        let key = key.trim_matches('"');
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_.-".contains(c))
+        {
+            return None;
+        }
+        Some((key, trim_kv_value(value)))
+    })
+}
+
 fn kv_tokens(line: &str) -> KvTokens<'_> {
     KvTokens {
         line,

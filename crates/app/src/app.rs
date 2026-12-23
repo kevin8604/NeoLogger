@@ -1,3 +1,4 @@
+mod text_tools;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
@@ -46,6 +47,20 @@ pub struct NeoLogApp {
     status: String,
     open_requested: bool,
     follow: bool,
+    tail: crate::ordinary::Follow,
+    focus_reading: bool,
+    workbench: crate::text_workbench::Workbench,
+    inspector: crate::log_fields::Inspector,
+    facets: crate::log_fields::Browser,
+    notes: crate::annotations::Notes,
+    anchors: crate::annotations::Anchors,
+    schemes: Vec<crate::annotations::Scheme>,
+    scheme_name: String,
+    tool_page: usize,
+    restore_find: bool,
+    read_prefs: crate::ordinary::Preferences,
+    read_saved: crate::ordinary::Preferences,
+    query_bar: crate::query_bar::Bar,
     tab_mru: Vec<ViewId>,
     side_view: Option<ViewId>,
     side_sync: bool,
@@ -433,6 +448,28 @@ impl NeoLogApp {
             status,
             open_requested: false,
             follow: false,
+            tail: Default::default(),
+            focus_reading: false,
+            workbench: Default::default(),
+            inspector: Default::default(),
+            facets: Default::default(),
+            notes: crate::annotations::Notes::new(),
+            anchors: Default::default(),
+            schemes: user.schemes,
+            scheme_name: String::new(),
+            tool_page: 0,
+            restore_find: false,
+            read_prefs: ui_prefs
+                .reading
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default(),
+            read_saved: ui_prefs
+                .reading
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default(),
+            query_bar: crate::query_bar::Bar::new(user.query_history),
             tab_mru: tab_seed.into_iter().collect(),
             side_view: None,
             side_sync: false,
@@ -561,6 +598,12 @@ impl NeoLogApp {
             return;
         }
 
+        let before = self
+            .active
+            .last()
+            .map(|&v| self.session.visible_len(v))
+            .unwrap_or(0);
+        let mut starts = HashMap::new();
         let mut changed = false;
         let mut notes = Vec::new();
         let mut rewritten = Vec::new();
@@ -605,6 +648,14 @@ impl NeoLogApp {
             };
             match self.session.reload_doc(doc_id as DocId, mode) {
                 Ok(report) => {
+                    starts.insert(
+                        doc_id as DocId,
+                        if kind == ChangeKind::Rewrite {
+                            0
+                        } else {
+                            old_lines
+                        },
+                    );
                     self.watch[doc_id].stamp = Some(current);
                     self.watch[doc_id].missing = false;
                     changed = true;
@@ -629,7 +680,9 @@ impl NeoLogApp {
             }
         }
         if changed {
-            self.selection = None;
+            if !self.tail.paused {
+                self.selection = None;
+            }
             if let Some(line) = self.selected {
                 let gone = self
                     .session
@@ -639,7 +692,20 @@ impl NeoLogApp {
                     self.selected = None;
                 }
             }
-            self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
+            if self.tail.paused {
+                if let Some(&v) = self.active.last() {
+                    let docs = self.session.view_docs(v);
+                    self.tail.update(
+                        &self.session,
+                        v,
+                        before,
+                        rewritten.iter().any(|d| docs.contains(d)),
+                        &starts,
+                    );
+                }
+            } else {
+                self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
+            }
         }
         if changed || !notes.is_empty() {
             self.status = if changed {
@@ -716,7 +782,7 @@ impl NeoLogApp {
                 self.selected = None;
             }
         }
-        if self.follow {
+        if self.follow && !self.tail.paused {
             self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
         }
         self.last_watch = Instant::now();
@@ -798,7 +864,7 @@ impl NeoLogApp {
             let ((start_row, start_byte), (end_row, end_byte)) = selection.bounds();
             let mut parts = Vec::new();
             for row in start_row..=end_row {
-                let lr = self.session.line_ref(view, row)?;
+                let lr = self.fold_cache.context.line(&self.session, view, row)?;
                 let text: &str = &self.session.line_text(lr);
                 let from = if row == start_row {
                     floor_char(text, start_byte)
@@ -844,7 +910,8 @@ impl NeoLogApp {
             self.status = "没有活动视图".to_string();
             return;
         };
-        let rows = self.session.visible_len(view);
+        self.fold_cache.context.ensure(&self.session, view);
+        let rows = self.fold_cache.context.len(&self.session, view);
         if rows == 0 {
             self.status = "当前视图没有可选择的日志行".to_string();
             return;
@@ -880,7 +947,7 @@ impl NeoLogApp {
     }
 
     fn toggle_selected_bookmark(&mut self) {
-        let Some(line) = self.selected else {
+        let Some(line) = self.focused_line() else {
             return;
         };
         let marked = self.session.toggle_bookmark(line);
@@ -918,7 +985,34 @@ impl NeoLogApp {
         }
     }
 
+    fn toggle_focus_reading(&mut self) {
+        self.focus_reading = !self.focus_reading;
+        if self.focus_reading {
+            self.restore_find = std::mem::take(&mut self.find_open);
+        } else {
+            self.find_open |= std::mem::take(&mut self.restore_find);
+        }
+        if self.wrap || self.columns {
+            self.pending_scroll = Some(log_view::Scroll::Row(self.top_row));
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F11)) {
+            self.toggle_focus_reading();
+            ctx.memory_mut(|m| {
+                m.close_popup();
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::L)) {
+            self.focus_filter();
+            return;
+        }
+
         let (back, forward) = ctx.input_mut(|input| {
             (
                 input.consume_key(Modifiers::ALT, Key::ArrowLeft)
@@ -965,14 +1059,23 @@ impl NeoLogApp {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F7)) {
+            if self.focus_reading {
+                self.toggle_focus_reading();
+            }
             self.toggle_analysis();
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F8)) {
+            if self.focus_reading {
+                self.toggle_focus_reading();
+            }
             self.details.open = !self.details.open;
             return;
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F9)) {
+            if self.focus_reading {
+                self.toggle_focus_reading();
+            }
             self.toggle_sidebar();
             return;
         }
@@ -1028,6 +1131,12 @@ impl NeoLogApp {
             self.filter_help = false;
             return;
         }
+        if self.notes.edit.is_some()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.notes.edit = None;
+            return;
+        }
         if self.selection.is_some()
             && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
         {
@@ -1039,6 +1148,10 @@ impl NeoLogApp {
             && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
         {
             self.set_sidebar(false);
+            return;
+        }
+        if let Some((marks, forward)) = text_tools::mark_shortcut(ctx) {
+            self.step_mark(marks, forward);
             return;
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::F3)) {
@@ -1076,6 +1189,18 @@ impl NeoLogApp {
             self.reset_zoom();
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::B)) {
+            if let Some(l) = self.focused_line() {
+                self.notes.start(&self.session, l);
+            } else {
+                self.status = "请先选中日志".into();
+            }
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::H)) {
+            self.highlight_selection();
+            return;
+        }
         if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::B)) {
             self.toggle_selected_bookmark();
         }
@@ -1100,6 +1225,8 @@ impl NeoLogApp {
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::End)) {
             self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
+            self.tail = Default::default();
+            self.selection = None;
             self.status = "已跳到底部".to_string();
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::PageUp)) {
@@ -1160,6 +1287,8 @@ impl NeoLogApp {
 
     fn save_user_state(&mut self) {
         let state = config::UserState {
+            schemes: self.schemes.clone(),
+            query_history: self.query_bar.history.clone(),
             find_history: self.find_history.clone(),
             presets: self.presets.clone(),
             topic_presets: self.mcap_topic_presets.clone(),
@@ -1338,7 +1467,7 @@ impl NeoLogApp {
         if !self.find_open {
             return;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(theme::marked(theme::ICON_FIND, "查找")).color(theme::p().dim));
             let id = egui::Id::new("find-input");
             let resp = ui.add(
@@ -1413,6 +1542,10 @@ impl NeoLogApp {
             }
             if ui.button("下一个").clicked() {
                 self.find_step(true);
+            }
+            if ui.button("全部结果").clicked() {
+                self.record_history();
+                self.show_results();
             }
             if ui
                 .button("全局")
@@ -1590,8 +1723,10 @@ impl NeoLogApp {
                                 ("Ctrl+Shift+O", "打开目录，并用通配符跟上新文件"),
                                 ("F5", "从磁盘重新加载全部文件"),
                                 ("F6","显示 / 收起当前视图时间导航"),
-                                ("F7","显示 / 收起 MCAP 分析工作台"),
-                                ("F8","显示 / 收起 MCAP 消息详情与对比"),
+                                ("F7","显示 / 收起查找结果与分析工作台"),
+                                ("F8","显示 / 收起字段详情与对比"),
+                                ("F11","专注阅读 / 恢复工作区"),
+                                ("Ctrl+L","编辑过滤条件"),
                                 ("F9", "打开 / 收起工作区侧栏（浮层，不占日志宽度）"),
                                 ("Ctrl+S", "保存当前工作区会话"),
                                 ("Ctrl+Q", "退出 NeoLogger（会先自动保存）"),
@@ -1616,7 +1751,10 @@ impl NeoLogApp {
                             &[
                                 ("Enter", "过滤栏内回车：在当前文件下新开一个子标签"),
                                 ("子标签", "过滤结果挂在父标签下面，点「全部」切回父视图，× 才关闭子标签"),
-                                ("Ctrl+B", "为选中行切换书签"),
+                                ("Ctrl+B / Ctrl+Shift+B", "切换书签 / 编辑笔记"),
+                                ("Ctrl+F2 / Ctrl+Shift+F2","下一 / 上一书签"),
+                                ("Ctrl+H","高亮所选文字"),
+                                ("Ctrl+F3 / Ctrl+Shift+F3","下一 / 上一高亮"),
                                 ("Ctrl+W", "关闭当前标签页（含其派生视图）"),
                                 ("F2", "重命名当前视图 / 写备注"),
                                 ("Ctrl+C", "复制选区；无选区时复制当前行"),
@@ -2034,6 +2172,9 @@ impl NeoLogApp {
     }
 
     fn switch_to(&mut self, path: Vec<ViewId>) {
+        if self.active.last() != path.last() {
+            self.tail = Default::default();
+        }
         let changed = self.active.first() != path.first();
         self.active = path;
         if let Some(&root) = self.active.first() {
@@ -2050,6 +2191,13 @@ impl NeoLogApp {
     }
 
     fn invalidate_positions(&mut self, doc: DocId) {
+        self.anchors.invalidate(doc);
+        if self.inspector.pin.is_some_and(|l| l.doc == doc) {
+            self.inspector = Default::default();
+        }
+        if self.notes.edit.as_ref().is_some_and(|(l, _)| l.doc == doc) {
+            self.notes.edit = None;
+        }
         self.navigation.prune(&self.session, Some(doc));
         if self
             .active
@@ -2069,6 +2217,8 @@ impl NeoLogApp {
             self.side_selected = None;
             self.side_scroll = Some(log_view::Scroll::Row(0));
         }
+        self.fold_cache.context.invalidate(doc);
+        self.side_fold.context.invalidate(doc);
         self.details.invalidate(doc);
         self.mcap_analysis.invalidate_doc_anchors(doc);
     }
@@ -2080,6 +2230,11 @@ impl NeoLogApp {
             return;
         }
         self.details = Default::default();
+        self.inspector = Default::default();
+        self.notes = crate::annotations::Notes::new();
+        self.anchors = Default::default();
+        self.facets = Default::default();
+        self.workbench = Default::default();
         self.timeline = Default::default();
         self.related = None;
         self.session = Session::new(self.session.plugins().clone());
@@ -2355,11 +2510,9 @@ impl NeoLogApp {
     }
 
     fn clear_rules(&mut self) {
-        let ids: Vec<u64> = self.session.rules().iter().map(|rule| rule.id).collect();
-        for id in &ids {
-            self.session.remove_rule(*id);
-        }
-        self.status = format!("已清除 {} 条高亮规则", ids.len());
+        let n = self.session.rules().len();
+        self.session.replace_rules(Vec::new());
+        self.status = format!("已清除 {n} 条高亮规则");
     }
 
     fn reading(&self) -> Reading {
@@ -2378,6 +2531,10 @@ impl NeoLogApp {
         if self.reading() == mode {
             return;
         }
+        self.pending_scroll = Some(log_view::Scroll::Row(self.top_row));
+        if self.side_view.is_some() {
+            self.side_scroll = Some(log_view::Scroll::Row(self.side_top));
+        }
         self.wrap = mode == Reading::Wrap;
         self.fold = mode == Reading::Fold;
         self.columns = mode == Reading::Columns;
@@ -2387,12 +2544,15 @@ impl NeoLogApp {
         self.status = match mode {
             Reading::Plain => "阅读方式：原文".to_string(),
             Reading::Wrap => "阅读方式：换行".to_string(),
-            Reading::Fold => "阅读方式：折叠相邻重复行".to_string(),
+            Reading::Fold => "阅读方式：折叠堆栈和重复日志 · 显示菜单可配置".to_string(),
             Reading::Columns => "阅读方式：分列".to_string(),
         };
     }
 
     fn focus_filter(&mut self) {
+        if self.focus_reading {
+            self.toggle_focus_reading();
+        }
         self.filter_bar_open = true;
         self.filter_focus = true;
         self.filter_help = false;
@@ -2401,6 +2561,10 @@ impl NeoLogApp {
 
     fn set_follow(&mut self, on: bool) {
         self.follow = on;
+        self.tail = Default::default();
+        if on {
+            self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
+        }
         if on {
             let mut released = 0usize;
             let ids: Vec<DocId> = self.session.doc_ids().collect();
@@ -2827,6 +2991,12 @@ impl NeoLogApp {
     }
 
     fn join_watched(&mut self, opened: Vec<(PathBuf, DocId)>) {
+        let before = self
+            .active
+            .last()
+            .map(|&v| self.session.visible_len(v))
+            .unwrap_or(0);
+        let starts = opened.iter().map(|(_, id)| (*id, 0)).collect();
         let added = opened.len();
         for (path, doc) in opened {
             let parent = path.parent().map(|path| path.to_path_buf());
@@ -2842,6 +3012,19 @@ impl NeoLogApp {
                 .collect();
             for view in merges {
                 let _ = self.session.append_merged_doc(view, doc);
+            }
+        }
+        if added > 0 && self.follow {
+            if let Some(&v) = self
+                .active
+                .last()
+                .filter(|&&v| self.session.visible_len(v) > before)
+            {
+                if self.tail.paused {
+                    self.tail.update(&self.session, v, before, false, &starts);
+                } else {
+                    self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
+                }
             }
         }
         if added > 0 {
@@ -2969,6 +3152,8 @@ impl NeoLogApp {
         };
         match self.session.fork_inverted(current, &source) {
             Ok(child) => {
+                self.query_bar.remember(&source);
+                self.save_user_state();
                 let title = format!("排除 {}", truncate_chars(source.trim(), 18));
                 self.session.set_view_meta(child, &title, "反过滤");
                 let shown = self
@@ -2998,6 +3183,8 @@ impl NeoLogApp {
         let query = self.filter_input.clone();
         match self.session.fork_view(parent, &query) {
             Ok(child) => {
+                self.query_bar.remember(&query);
+                self.save_user_state();
                 let path = self.session.view_path(child);
                 self.filter_error = None;
                 self.set_active_path(path);
@@ -3020,6 +3207,8 @@ impl NeoLogApp {
         };
         match self.session.update_view(view, &self.filter_input) {
             Ok(()) => {
+                self.query_bar.remember(&self.filter_input);
+                self.save_user_state();
                 self.selection = None;
                 self.filter_error = None;
                 self.status = format!("已替换当前过滤: {}", self.filter_input);
@@ -3040,6 +3229,8 @@ impl NeoLogApp {
         self.filter_input = query.clone();
         match self.session.fork_view(parent, &query) {
             Ok(child) => {
+                self.query_bar.remember(&query);
+                self.save_user_state();
                 let path = self.session.view_path(child);
                 self.filter_error = None;
                 if side {
@@ -3177,6 +3368,7 @@ impl NeoLogApp {
             theme: Some(theme::current().id().to_string()),
             sidebar_open: Some(self.sidebar_open),
             sidebar_width: Some(self.sidebar_width.round() as u16),
+            reading: serde_json::to_string(&self.read_prefs).ok(),
             analysis_layout: serde_json::to_string(&self.mcap_analysis.layout).ok(),
             sidebar_pinned: Some(self.sidebar_pinned),
             stats_open: Some(self.stats_open),
@@ -3328,9 +3520,28 @@ impl NeoLogApp {
             theme::ICON_BOOKMARK,
             "切换书签",
             Some("Ctrl+B"),
-            self.selected.is_some(),
+            self.focused_line().is_some(),
         ) {
             self.toggle_selected_bookmark();
+        }
+        for (name, key, forward) in [
+            ("下一书签", "Ctrl+F2", true),
+            ("上一书签", "Ctrl+Shift+F2", false),
+        ] {
+            if menu_item(ui, theme::ICON_BOOKMARK, name, Some(key), true) {
+                self.step_mark(true, forward);
+            }
+        }
+        if menu_item(
+            ui,
+            theme::ICON_BOOKMARK,
+            "编辑书签笔记",
+            Some("Ctrl+Shift+B"),
+            self.focused_line().is_some(),
+        ) {
+            if let Some(l) = self.focused_line() {
+                self.notes.start(&self.session, l);
+            }
         }
         if menu_item(
             ui,
@@ -3344,6 +3555,14 @@ impl NeoLogApp {
     }
 
     fn toggle_analysis(&mut self) {
+        if self.workbench.open {
+            self.workbench.open = false;
+            return;
+        }
+        if !self.mcap_analysis.is_open() && self.active_bag().is_none() && !self.active.is_empty() {
+            self.workbench.open = true;
+            return;
+        }
         if self.mcap_analysis.is_open() {
             self.mcap_analysis.collapse();
             return;
@@ -3368,15 +3587,43 @@ impl NeoLogApp {
     }
 
     fn display_menu(&mut self, ui: &mut Ui) {
+        if ui.button("专注阅读    F11").clicked() {
+            self.toggle_focus_reading();
+            ui.close_menu();
+        }
+        ui.checkbox(&mut self.read_prefs.ruler, "普通日志行概览");
+        ui.menu_button("折叠设置", |ui| {
+            ui.checkbox(&mut self.read_prefs.stacks, "多行事件与堆栈");
+            ui.checkbox(&mut self.read_prefs.repeats, "连续相同文本");
+            ui.checkbox(&mut self.read_prefs.templates, "仅数字不同的模板");
+            if ui.button("只折叠堆栈，保留事件摘要").clicked() {
+                self.read_prefs.stacks = true;
+                self.read_prefs.repeats = false;
+                self.read_prefs.templates = false;
+                self.set_reading(Reading::Fold);
+                self.fold_cache.all(false);
+                self.side_fold.all(false);
+                ui.close_menu();
+            }
+            for (button, on) in [("全部展开", true), ("全部收起", false)] {
+                if ui.button(button).clicked() {
+                    self.set_reading(Reading::Fold);
+                    self.fold_cache.all(on);
+                    self.side_fold.all(on);
+                    ui.close_menu();
+                }
+            }
+        });
+
         ui.checkbox(
             &mut self.timeline.open,
             theme::marked(theme::ICON_HISTORY, "时间导航    F6"),
         );
-        let mut analysis = self.mcap_analysis.is_open();
+        let mut analysis = self.mcap_analysis.is_open() || self.workbench.open;
         if ui
             .checkbox(
                 &mut analysis,
-                theme::marked(theme::ICON_STATS, "MCAP 分析工作台    F7"),
+                theme::marked(theme::ICON_STATS, "查找结果与分析工作台    F7"),
             )
             .changed()
         {
@@ -3492,6 +3739,8 @@ impl NeoLogApp {
         }
         if menu_item(ui, theme::ICON_FOLLOW, "跳到底部", Some("End"), has_view) {
             self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
+            self.tail = Default::default();
+            self.selection = None;
             self.status = "已跳到底部".to_string();
         }
     }
@@ -3567,6 +3816,29 @@ impl NeoLogApp {
         });
         ui.separator();
         let has_keyword = !self.keyword_input.trim().is_empty();
+        if menu_item(
+            ui,
+            theme::ICON_HIGHLIGHT,
+            "多个关键词自动分色（逗号分隔）",
+            None,
+            has_keyword,
+        ) {
+            self.color_keywords();
+        }
+        if menu_item(
+            ui,
+            theme::ICON_HIGHLIGHT,
+            "高亮所选文字",
+            Some("Ctrl+H"),
+            true,
+        ) {
+            self.highlight_selection();
+        }
+        if menu_item(ui, theme::ICON_HIGHLIGHT, "规则与项目方案", None, true) {
+            self.workspace_page = true;
+            self.tool_page = 2;
+            self.set_sidebar(true);
+        }
         if menu_item(
             ui,
             theme::ICON_HIGHLIGHT,
@@ -4059,7 +4331,16 @@ impl NeoLogApp {
                         .color(theme::p().faint),
                 )
                 .on_hover_text("当前视图行数 / 全部文件行数");
-                if mode_button(ui, theme::ICON_FOLLOW, "跟随", self.follow) {
+                if mode_button(
+                    ui,
+                    theme::ICON_FOLLOW,
+                    if self.follow && self.tail.paused {
+                        "暂停滚动"
+                    } else {
+                        "跟随"
+                    },
+                    self.follow,
+                ) {
                     follow = Some(!self.follow);
                 }
                 for (choice, icon, label) in [
@@ -4108,15 +4389,22 @@ impl NeoLogApp {
                     .size(11.0)
                     .color(theme::p().faint),
             );
-            let width = (ui.available_width() - 380.0).clamp(140.0, 640.0);
-            let resp = ui.add(
-                TextEdit::singleline(&mut self.filter_input)
-                    .desired_width(width)
-                    .font(egui::TextStyle::Monospace)
-                    .hint_text("error OR timeout · around:2 · time:23:00:00..01:00:00"),
+            let width = (ui.available_width() - 440.).clamp(120., 680.);
+            let view = self.active.last().copied();
+            let levels = view
+                .map(|v| stats::cached_levels(&mut self.stats_cache, &self.session, v))
+                .unwrap_or_default();
+            let resp = self.query_bar.editor(
+                ui,
+                &mut self.filter_input,
+                &self.session,
+                view,
+                width,
+                levels,
+                focus,
             );
-            if focus {
-                resp.request_focus();
+            if resp.changed() {
+                self.filter_error = None;
             }
             let enter = resp.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
             if ui
@@ -4220,6 +4508,30 @@ impl NeoLogApp {
         } else {
             self.selected
         };
+        if !self.details.open {
+            return;
+        }
+        let plain = selected.map_or_else(
+            || self.active_bag().is_none(),
+            |l| self.session.doc(l.doc).is_some_and(|d| d.bag().is_none()),
+        );
+        if self.details.pinned.is_none()
+            && (plain || self.inspector.pin.is_some() && !self.inspector.comparing())
+        {
+            let v = self
+                .side_view
+                .filter(|_| self.details.side)
+                .or_else(|| self.active.last().copied());
+            if let Some(v) = v {
+                if let Some(action) =
+                    self.inspector
+                        .show(ctx, &self.session, selected, &mut self.details.open)
+                {
+                    self.text_action(v, action);
+                }
+            }
+            return;
+        }
         let Some(action) = self.details.show(ctx, &self.session, selected) else {
             return;
         };
@@ -4521,7 +4833,7 @@ impl NeoLogApp {
         ui.horizontal(|ui| {
             if doc.is_some() {
                 ui.selectable_value(&mut self.workspace_page, false, "MCAP");
-                ui.selectable_value(&mut self.workspace_page, true, "文件与书签");
+                ui.selectable_value(&mut self.workspace_page, true, "工作区");
             } else {
                 ui.strong("工作区");
             }
@@ -4548,10 +4860,38 @@ impl NeoLogApp {
         if let Some(doc) = doc.filter(|_| !self.workspace_page) {
             self.mcap_panel(ui, doc);
         } else {
-            egui::ScrollArea::vertical()
-                .id_salt("workspace-files")
-                .auto_shrink([false, false])
-                .show(ui, |ui| self.files_panel(ui));
+            ui.horizontal_wrapped(|ui| {
+                for (i, label) in ["文件", "字段", "高亮", "书签"].iter().enumerate() {
+                    ui.selectable_value(&mut self.tool_page, i, *label);
+                }
+            });
+            ui.separator();
+            match self.tool_page {
+                1 => {
+                    if let Some(&v) = self.active.last() {
+                        if let Some(a) = self.facets.show(ui, &self.session, v) {
+                            if !self.sidebar_pinned {
+                                self.set_sidebar(false);
+                            }
+                            self.text_action(v, a);
+                        }
+                    }
+                }
+                3 => self.bookmarks_panel(ui),
+                page => {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("workspace-files", page))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if page == 2 {
+                                self.schemes_panel(ui);
+                                self.rules_panel(ui);
+                            } else {
+                                self.files_panel(ui);
+                            }
+                        });
+                }
+            }
         }
     }
 
@@ -4728,9 +5068,6 @@ impl NeoLogApp {
         if let Some(doc) = open_doc_view {
             self.activate_doc(doc);
         }
-
-        self.rules_panel(ui);
-        self.bookmarks_panel(ui);
     }
 
     fn sidebar_drawer(&mut self, ctx: &egui::Context, body: egui::Rect) {
@@ -4849,7 +5186,7 @@ impl NeoLogApp {
     }
 
     fn rules_panel(&mut self, ui: &mut Ui) {
-        let rules: Vec<(u64, String, String, bool, Option<Rgb>, Option<Rgb>)> = self
+        let rules: Vec<_> = self
             .session
             .rules()
             .iter()
@@ -4867,7 +5204,7 @@ impl NeoLogApp {
                     rule.id,
                     rule.label.clone(),
                     scope,
-                    rule.row_bg.is_some(),
+                    !rule.disabled,
                     rule.row_bg,
                     rule.style.fg,
                 )
@@ -4896,15 +5233,26 @@ impl NeoLogApp {
                         .color(theme::p().faint),
                 );
             }
-            for (id, label, scope, is_row_bg, row_bg, fg) in rules {
-                ui.horizontal(|ui| {
+            for (id, label, scope, mut enabled, row_bg, fg) in rules {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .checkbox(&mut enabled, "")
+                        .on_hover_text("启用 / 暂停")
+                        .changed()
+                    {
+                        self.session.set_rule_enabled(id, enabled);
+                    }
                     let swatch = row_bg.or(fg).unwrap_or(Rgb(255, 255, 255));
                     ui.label(RichText::new("■").size(9.0).color(theme::color(swatch)));
                     ui.label(RichText::new(label).size(12.0));
                     ui.label(
                         RichText::new(format!(
                             "{scope} · {}",
-                            if is_row_bg { "行背景" } else { "文字" }
+                            if row_bg.is_some() {
+                                "行背景"
+                            } else {
+                                "文字"
+                            }
                         ))
                         .size(10.0)
                         .color(theme::p().faint),
@@ -4923,61 +5271,6 @@ impl NeoLogApp {
             self.session.remove_rule(id);
             self.status = format!("已删除高亮规则 #{id}");
         }
-    }
-
-    fn bookmarks_panel(&mut self, ui: &mut Ui) {
-        let Some(view) = self.active.last().copied() else {
-            return;
-        };
-        let rows = self.session.bookmarked_rows(view);
-        theme::card().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(theme::marked(theme::ICON_BOOKMARK, "书签"))
-                        .size(12.0)
-                        .strong(),
-                );
-                theme::chip(
-                    ui,
-                    rows.len().to_string(),
-                    theme::p().dim,
-                    theme::p().surface_high,
-                );
-            });
-            ui.add_space(1.0);
-            if rows.is_empty() {
-                ui.label(
-                    RichText::new("选中行后按 Ctrl+B，或点击行号左侧圆点")
-                        .size(11.0)
-                        .color(theme::p().faint),
-                );
-            }
-            for row in rows.iter().take(500) {
-                let Some(line) = self.session.line_ref(view, *row) else {
-                    continue;
-                };
-                let doc = self
-                    .session
-                    .doc(line.doc)
-                    .map(|doc| doc.short_name())
-                    .unwrap_or_default();
-                let snippet =
-                    truncate_chars(&self.session.line_text(line).replace(['\n', '\r'], " "), 42);
-                let label = format!("{doc}:{}  {snippet}", line.line as usize + 1);
-                if ui
-                    .selectable_label(
-                        self.selected == Some(line),
-                        RichText::new(label).monospace().size(11.0),
-                    )
-                    .clicked()
-                {
-                    self.checkpoint();
-                    self.selected = Some(line);
-                    self.selection = None;
-                    self.pending_scroll = Some(log_view::Scroll::Row(*row));
-                }
-            }
-        });
     }
 
     fn main_view(&mut self, ui: &mut Ui) {
@@ -5002,7 +5295,7 @@ impl NeoLogApp {
         }
         let applying_main = self.pending_scroll.is_some();
         let applying_side = self.side_scroll.is_some();
-        if self.side_view.is_none() {
+        if self.side_view.is_none() || self.focus_reading {
             // Preserve egui's scroll identity when entering or leaving split mode.
             let mut main = ui.new_child(
                 egui::UiBuilder::new()
@@ -5010,7 +5303,9 @@ impl NeoLogApp {
                     .max_rect(ui.available_rect_before_wrap()),
             );
             self.paint_active(&mut main);
-            self.finish_sync(applying_main, false);
+            if !self.focus_reading {
+                self.finish_sync(applying_main, false);
+            }
             return;
         }
         let area = ui.available_rect_before_wrap();
@@ -5170,6 +5465,7 @@ impl NeoLogApp {
             &self.session,
             active,
             log_view::Options {
+                prefs: &mut self.read_prefs,
                 selected: self.selected,
                 scroll: self.pending_scroll.take(),
                 selection: self.selection,
@@ -5189,6 +5485,20 @@ impl NeoLogApp {
         }
         self.selected = response.selected;
         self.selection = response.selection;
+        if self.follow {
+            let scrolling = ui.ui_contains_pointer() && ui.input(|i| i.raw_scroll_delta.y < 0.);
+            let selecting = self.selection.is_some_and(|s| !s.is_empty());
+            if scrolling && response.bottom && !ui.input(|i| i.pointer.primary_down()) {
+                self.selection = None;
+            }
+            self.tail.observe(
+                self.last_scroll_offset,
+                response.scroll_offset,
+                response.bottom,
+                selecting && self.selection.is_some(),
+                scrolling,
+            );
+        }
         self.last_scroll_offset = response.scroll_offset;
         self.top_row = response.top_row;
         self.bottom_row = response.bottom_row;
@@ -5279,6 +5589,7 @@ impl NeoLogApp {
             &self.session,
             view,
             log_view::Options {
+                prefs: &mut self.read_prefs,
                 selected: self.side_selected,
                 scroll: self.side_scroll.take(),
                 selection: self.side_selection,
@@ -5375,6 +5686,75 @@ impl NeoLogApp {
     ) {
         use log_view::RowAction;
         match action {
+            RowAction::Note(l) => self.notes.start(&self.session, l),
+            RowAction::Color(l, word) => self.auto_color(&word, RuleScope::Doc(l.doc)),
+            RowAction::Anchor(l, i) => {
+                self.anchors.lines[i] = Some(l);
+                self.status = format!("已设置时间锚点 {} · 第 {} 行", ["A", "B"][i], l.line + 1);
+            }
+            RowAction::Measure => self.measure(origin),
+            RowAction::ClearAnchors => self.anchors = Default::default(),
+            RowAction::Context(lr, a, b) => {
+                let pane = if side {
+                    &mut self.side_fold
+                } else {
+                    &mut self.fold_cache
+                };
+                pane.context.request(origin, lr, a, b);
+                if side {
+                    self.side_selection = None;
+                } else {
+                    self.selection = None;
+                }
+            }
+            RowAction::ClearContext => {
+                if side {
+                    self.side_fold.context.clear(origin);
+                    self.side_selection = None;
+                } else {
+                    self.fold_cache.context.clear(origin);
+                    self.selection = None;
+                }
+            }
+            RowAction::Original(lr) => {
+                if !self.session.roots().iter().any(|&id| {
+                    self.session.view(id).is_some_and(|v| {
+                        matches!(v.base,Base::Doc(doc) if doc==lr.doc) && v.filters.is_all()
+                    })
+                }) {
+                    self.session.create_doc_view(lr.doc);
+                }
+                self.activate_doc_line(lr.doc, lr.line);
+            }
+            RowAction::Jump(i) => {
+                let lr = self.session.line_ref(origin, i);
+                if side {
+                    self.side_scroll = Some(log_view::Scroll::Row(i));
+                    self.side_selected = lr;
+                    self.side_selection = None;
+                } else {
+                    self.checkpoint();
+                    self.pending_scroll = Some(log_view::Scroll::Row(i));
+                    self.selected = lr;
+                    self.selection = None;
+                }
+            }
+            RowAction::Append(term, op) => {
+                let base = self
+                    .session
+                    .view(origin)
+                    .map(|v| v.query.as_str())
+                    .unwrap_or("");
+                let q = if side { base } else { &self.filter_input };
+                self.filter_input = crate::query_bar::append(q, &literal_query(&term), op);
+                if side {
+                    let q = self.filter_input.clone();
+                    self.set_active_path(self.session.view_path(origin));
+                    self.filter_input = q;
+                }
+                self.focus_filter();
+                self.status = "已追加条件，可替换当前过滤或派生子视图".into();
+            }
             RowAction::CopyLine(line) => {
                 let lines = self.session.event_len(line);
                 let text = self.session.event_text(line);
@@ -5390,6 +5770,18 @@ impl NeoLogApp {
                 self.status = "已复制所选内容".to_string();
             }
             RowAction::Details(line) => {
+                if self.focus_reading {
+                    self.toggle_focus_reading();
+                }
+                if self
+                    .session
+                    .doc(line.doc)
+                    .is_some_and(|d| d.bag().is_some())
+                {
+                    self.inspector.pin = None;
+                } else {
+                    self.details.pinned = None;
+                }
                 self.details.open = true;
                 self.details.side = side;
                 if side {
@@ -5500,11 +5892,46 @@ impl NeoLogApp {
         });
     }
 
+    fn follow_hint(&mut self, ctx: &egui::Context, body: egui::Rect) {
+        if !self.follow || !self.tail.paused || (self.tail.added == 0 && !self.tail.rotated) {
+            return;
+        }
+        let text = if self.tail.added == 0 {
+            "↓ 文件已轮转 · 回到底部".to_owned()
+        } else {
+            format!(
+                "↓ {}新增 {} 行 · {} 错误",
+                if self.tail.rotated {
+                    "已轮转 · "
+                } else {
+                    ""
+                },
+                self.tail.added,
+                self.tail.errors
+            )
+        };
+        egui::Area::new(egui::Id::new("resume-tail"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::RIGHT_BOTTOM)
+            .fixed_pos(body.right_bottom() - egui::vec2(23., 12.))
+            .show(ctx, |ui| {
+                if ui
+                    .button(text)
+                    .on_hover_text("继续接收日志 · 点击恢复自动滚动 (End)")
+                    .clicked()
+                {
+                    self.tail = Default::default();
+                    self.selection = None;
+                    self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
+                }
+            });
+    }
+
     fn find_overlay(&mut self, ctx: &egui::Context, body: egui::Rect) {
         if !self.find_open {
             return;
         }
-        let width = 520.0_f32.min((body.width() - 12.0).max(280.0));
+        let width = 740.0_f32.min((body.width() - 12.0).max(280.0));
         let pos = egui::pos2(
             (body.right() - width - 6.0).max(body.left()),
             body.top() + 4.0,
@@ -6136,6 +6563,7 @@ impl NeoLogApp {
         let mut filter_level = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            self.measure_status(ui);
             let status_color = if self.filter_error.is_some() {
                 theme::ink(Severity::Error.color())
             } else {
@@ -6247,8 +6675,31 @@ impl eframe::App for NeoLogApp {
         self.handle_shortcuts(ctx);
         self.fix_active();
         self.sync_filter_input();
+        if self.follow && self.selection.is_some_and(|s| !s.is_empty()) {
+            self.tail.paused = true;
+        }
         self.check_tail(ctx);
 
+        if self.read_saved != self.read_prefs && !ctx.input(|i| i.pointer.any_down()) {
+            self.read_saved = self.read_prefs.clone();
+            self.save_ui_prefs();
+        }
+        self.notes.dialog(ctx, &mut self.session);
+        if self.focus_reading {
+            let body = ctx.available_rect();
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(theme::p().bg))
+                .show(ctx, |ui| self.main_view(ui));
+            self.follow_hint(ctx, body);
+            self.find_overlay(ctx, body);
+            self.goto_window(ctx);
+            self.global_window(ctx);
+            self.help_window(ctx);
+            self.payload_window(ctx);
+            self.related_window(ctx);
+            self.highlight_window(ctx);
+            return;
+        }
         self.top_bar(ctx);
 
         egui::TopBottomPanel::bottom("status")
@@ -6283,6 +6734,7 @@ impl eframe::App for NeoLogApp {
             }
         }
         self.message_panel(ctx);
+        self.text_panel(ctx);
         let layout = self.mcap_analysis.layout;
         let analysis_actions = self.mcap_analysis.show(ctx, &self.session, self.selected);
         self.handle_analysis_actions(analysis_actions);
@@ -6373,6 +6825,7 @@ impl eframe::App for NeoLogApp {
                 self.open_curves((*drag).clone(), false, false);
             }
         }
+        self.follow_hint(ctx, body);
         self.find_overlay(ctx, body);
         self.stats_window(ctx);
         self.filter_help_window(ctx);

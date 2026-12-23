@@ -69,6 +69,19 @@ pub fn line_has_id(plugin: &dyn LogPlugin, line: &str, value: &str) -> bool {
     value.len() >= 8 && contains_token(line, value)
 }
 
+/// Resolve inspector fields the same way for history and exact filters.
+pub fn inspector_field(plugin: &dyn LogPlugin, line: &str, key: &str) -> Option<String> {
+    match key {
+        "@module" => plugin.module(line).map(|m| m.trim().into()),
+        "@level" => plugin.severity(line).map(|l| l.label().into()),
+        _ => plugin.field(line, key).or_else(|| {
+            KEYS.contains(&key)
+                .then(|| loose_field(line, key).map(str::to_owned))
+                .flatten()
+        }),
+    }
+}
+
 fn read_id(plugin: &dyn LogPlugin, line: &str, key: &str) -> Option<String> {
     if let Some(value) = plugin.field(line, key) {
         let value = value.trim().trim_matches('"').trim().to_string();

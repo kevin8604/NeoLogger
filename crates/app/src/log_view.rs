@@ -1,3 +1,4 @@
+use crate::ordinary::{ContextRows, Preferences, Ruler};
 use chrono::{DateTime, Utc};
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{
@@ -23,6 +24,7 @@ pub enum Scroll {
 }
 
 pub struct Options<'a> {
+    pub prefs: &'a mut Preferences,
     pub selected: Option<LineRef>,
     pub scroll: Option<Scroll>,
     pub selection: Option<Selection>,
@@ -195,13 +197,25 @@ pub struct Response {
     pub top_row: usize,
     pub bottom_row: usize,
     pub viewport_height: f32,
+    pub bottom: bool,
+    pub filtered: bool,
 }
 
 /// Row commands offered by the log context menu. The view only describes the
 /// intent; the app owns clipboard, filters and highlight rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowAction {
+    Note(LineRef),
+    Anchor(LineRef, usize),
+    Measure,
+    ClearAnchors,
+    Color(LineRef, String),
     CopyLine(LineRef),
+    Context(LineRef, usize, usize),
+    ClearContext,
+    Original(LineRef),
+    Jump(usize),
+    Append(String, crate::query_bar::Join),
     CopyText(String),
     InspectPayload(LineRef),
     Details(LineRef),
@@ -231,15 +245,22 @@ pub enum RowAction {
 /// when the view, session revision or wrap width changes.
 #[derive(Default)]
 pub struct WrapCache {
-    key: Option<(ViewId, u64, usize)>,
+    key: Option<(ViewId, u64, usize, bool)>,
     counts: Vec<u32>,
     prefix: Vec<u64>,
 }
 
 impl WrapCache {
-    fn ensure(&mut self, session: &Session, view: ViewId, cols: usize) {
-        let key = (view, session.revision(), cols);
-        let rows = session.visible_len(view);
+    fn ensure(
+        &mut self,
+        session: &Session,
+        view: ViewId,
+        cols: usize,
+        context: &ContextRows,
+        message: bool,
+    ) {
+        let key = (view, context.generation, cols, message);
+        let rows = context.len(session, view);
         if self.key == Some(key) && self.prefix.len() == rows + 1 {
             return;
         }
@@ -249,9 +270,17 @@ impl WrapCache {
         self.prefix.reserve(rows + 1);
         self.prefix.push(0);
         for idx in 0..rows {
-            let count = session
-                .line_ref(view, idx)
-                .map(|lr| wrap_count(&session.line_text(lr), cols))
+            let count = context
+                .line(session, view, idx)
+                .map(|lr| {
+                    let text = session.line_text(lr);
+                    if message {
+                        if let Some(c) = session.plugin_for(lr.doc).columns(&text) {
+                            return wrap_count(&c.message.text, cols);
+                        }
+                    }
+                    wrap_count(&text, cols)
+                })
                 .unwrap_or(1);
             self.counts.push(count as u32);
             let total = self.prefix.last().copied().unwrap_or(0) + count as u64;
@@ -281,6 +310,7 @@ impl WrapCache {
 
 #[derive(Clone, Copy, Debug)]
 pub struct FoldBadge {
+    pub stack: bool,
     pub group: usize,
     pub len: usize,
     pub expanded: bool,
@@ -288,12 +318,15 @@ pub struct FoldBadge {
 
 #[derive(Clone, Copy)]
 struct FoldGroup {
+    visual: usize,
+    stack: bool,
     start: usize,
     len: usize,
 }
 
 #[derive(Clone, Copy)]
 struct FoldEntry {
+    stack: bool,
     row: usize,
     group: usize,
     len: usize,
@@ -304,77 +337,159 @@ struct FoldEntry {
 /// one row with a `×N` badge. Only rebuilt when the view or its rows change.
 #[derive(Default)]
 pub struct FoldCache {
-    key: Option<(ViewId, u64)>,
+    pub context: ContextRows,
+    ruler: Ruler,
+    key: Option<(ViewId, u64, [bool; 3])>,
     groups: Vec<FoldGroup>,
-    entries: Vec<FoldEntry>,
+    count: usize,
+    total: usize,
+    expand_next: Option<bool>,
     expanded: BTreeSet<usize>,
 }
 
 impl FoldCache {
-    fn ensure(&mut self, session: &Session, view: ViewId) {
-        let key = (view, session.revision());
+    pub fn all(&mut self, expanded: bool) {
+        self.expand_next = Some(expanded);
+    }
+    fn ensure(&mut self, s: &Session, v: ViewId, p: &Preferences) {
+        let key = (
+            v,
+            self.context.generation,
+            [p.stacks, p.repeats, p.templates],
+        );
         if self.key == Some(key) {
+            if self.expand_next.is_some() {
+                self.rebuild_entries();
+            }
             return;
+        }
+        if self.key.is_none_or(|old| old.0 != v || old.2 != key.2) {
+            self.expanded.clear();
         }
         self.key = Some(key);
-        self.expanded.clear();
         self.groups.clear();
-        self.entries.clear();
-        let rows = session.visible_len(view);
-        if rows == 0 {
-            return;
-        }
-        let mut start = 0usize;
+        let rows = self.context.len(s, v);
+        self.total = rows;
+        let mut row = 0;
         let mut prev = String::new();
+        let mut prev_template = String::new();
         let mut cur = String::new();
-        for row in 0..rows {
-            let text = session.line_ref(view, row).map(|lr| session.line_text(lr));
-            let text = text.as_deref().unwrap_or("");
-            if row == 0 {
-                template_into(text, &mut prev);
-                continue;
+        let mut last = None;
+        while row < rows {
+            let Some(lr) = self.context.line(s, v, row) else {
+                break;
+            };
+            let doc = s.doc(lr.doc).unwrap();
+            let mut len = 1;
+            let start = lr.line as usize;
+            if p.stacks && doc.bag().is_none() && self.context.resolve(row).1.is_none() {
+                let (_, end) = doc.event_bounds(start);
+                while start + len < end
+                    && self.context.resolve(row + len).1.is_none()
+                    && self.context.line(s, v, row + len) == Some(LineRef::new(lr.doc, start + len))
+                {
+                    len += 1;
+                }
             }
-            cur.clear();
-            template_into(text, &mut cur);
-            if cur != prev {
+            let stack = len > 1;
+            let extra = self.context.resolve(row).1.is_some();
+            if !stack && !extra && (p.templates || p.repeats) {
+                let text = s.line_text(lr);
+                if p.templates {
+                    template_into(&text, &mut cur);
+                }
+                let exact = prev.as_str() == &*text;
+                if last == Some(lr.doc)
+                    && ((p.repeats && exact) || (p.templates && !exact && cur == prev_template))
+                {
+                    if let Some(g) = self
+                        .groups
+                        .last_mut()
+                        .filter(|g| g.start + g.len == row && !g.stack)
+                    {
+                        g.len += 1;
+                    } else {
+                        self.groups.push(FoldGroup {
+                            start: row - 1,
+                            len: 2,
+                            stack: false,
+                            visual: 0,
+                        });
+                    }
+                    prev.clear();
+                    prev.push_str(&text);
+                    row += 1;
+                    continue;
+                }
+                prev.clear();
+                prev.push_str(&text);
+                std::mem::swap(&mut prev_template, &mut cur);
+                last = Some(lr.doc);
+            } else {
+                last = None;
+            }
+            if stack {
                 self.groups.push(FoldGroup {
-                    start,
-                    len: row - start,
+                    start: row,
+                    len,
+                    stack: true,
+                    visual: 0,
                 });
-                start = row;
-                std::mem::swap(&mut prev, &mut cur);
             }
+            row += len;
         }
-        self.groups.push(FoldGroup {
-            start,
-            len: rows - start,
-        });
         self.rebuild_entries();
     }
 
+    // Logically ungrouped rows are implicit. visual stores the number of
+    // displayed rows before each group so both directions are binary searches.
     fn rebuild_entries(&mut self) {
-        self.entries.clear();
-        for group in &self.groups {
-            if group.len <= 1 || !self.expanded.contains(&group.start) {
-                self.entries.push(FoldEntry {
-                    row: group.start,
-                    group: group.start,
-                    len: group.len,
-                    expanded: false,
-                });
-            } else {
-                for row in group.start..group.start + group.len {
-                    self.entries.push(FoldEntry {
-                        row,
-                        group: group.start,
-                        len: group.len,
-                        expanded: true,
-                    });
-                }
+        if let Some(all) = self.expand_next.take() {
+            self.expanded.clear();
+            if all {
+                self.expanded.extend(self.groups.iter().map(|g| g.start));
             }
         }
+        let mut hidden = 0;
+        for g in &mut self.groups {
+            g.visual = g.start - hidden;
+            if !self.expanded.contains(&g.start) {
+                hidden += g.len - 1;
+            }
+        }
+        self.count = self.total - hidden;
     }
-
+    fn entry(&self, i: usize) -> FoldEntry {
+        let mut row = i;
+        if let Some(pos) = self
+            .groups
+            .partition_point(|g| g.visual <= i)
+            .checked_sub(1)
+        {
+            let g = &self.groups[pos];
+            let expanded = self.expanded.contains(&g.start);
+            row = g.start + (i - g.visual);
+            if i == g.visual {
+                return FoldEntry {
+                    row,
+                    group: row,
+                    len: g.len,
+                    stack: g.stack,
+                    expanded,
+                };
+            }
+            if !expanded {
+                row += g.len - 1;
+            }
+        }
+        FoldEntry {
+            row,
+            group: row,
+            len: 1,
+            stack: false,
+            expanded: false,
+        }
+    }
     pub fn toggle(&mut self, group: usize) {
         if !self.expanded.remove(&group) {
             self.expanded.insert(group);
@@ -383,14 +498,24 @@ impl FoldCache {
     }
 
     fn entry_of_row(&self, row: usize) -> usize {
-        self.entries
-            .partition_point(|entry| entry.row <= row)
-            .saturating_sub(1)
+        let Some(i) = self
+            .groups
+            .partition_point(|g| g.start <= row)
+            .checked_sub(1)
+        else {
+            return row;
+        };
+        let g = &self.groups[i];
+        let span = row - g.start;
+        g.visual
+            + if self.expanded.contains(&g.start) {
+                span
+            } else {
+                span.saturating_sub(g.len - 1)
+            }
     }
 }
 
-const COLUMN_HEADER_H: f32 = 22.0;
-const COLUMN_GAP: f32 = 12.0;
 const COLUMN_LEVEL_CHARS: usize = 5;
 const COLUMN_MODULE_MIN: usize = 6;
 const COLUMN_MODULE_MAX: usize = 18;
@@ -399,6 +524,7 @@ const COLUMN_MODULE_MAX: usize = 18;
 /// per revision. Plugins split rows; the cache only measures their modules.
 #[derive(Default)]
 pub struct ColumnsCache {
+    state: crate::columns::State,
     key: Option<(ViewId, u64)>,
     level_chars: usize,
     module_chars: usize,
@@ -574,47 +700,6 @@ fn build_row_paint(session: &Session, lr: LineRef, find: Option<&SearchMatcher>)
     }
 }
 
-struct ColumnLayout {
-    time_x: f32,
-    time_right: f32,
-    level_x: f32,
-    level_right: f32,
-    module_x: f32,
-    module_right: f32,
-    message_x: f32,
-    message_right: f32,
-}
-
-impl ColumnLayout {
-    fn new(
-        rect: Rect,
-        gutter_w: f32,
-        char_w: f32,
-        level_chars: usize,
-        module_chars: usize,
-        span_days: bool,
-    ) -> Self {
-        let time_chars = if span_days { 18 } else { 12 };
-        let time_x = rect.left() + gutter_w + 6.0;
-        let time_right = time_x + time_chars as f32 * char_w;
-        let level_x = time_right + COLUMN_GAP;
-        let level_right = level_x + level_chars as f32 * char_w;
-        let module_x = level_right + COLUMN_GAP;
-        let module_right = module_x + module_chars as f32 * char_w;
-        let message_x = module_right + COLUMN_GAP;
-        Self {
-            time_x,
-            time_right,
-            level_x,
-            level_right,
-            module_x,
-            module_right,
-            message_x,
-            message_right: rect.right() - 6.0,
-        }
-    }
-}
-
 struct CellHit<'a> {
     rect: Rect,
     text_pos: egui::Pos2,
@@ -643,27 +728,55 @@ pub fn row_height(ctx: &egui::Context, font_size: f32) -> f32 {
     ctx.fonts(|fonts| fonts.row_height(&FontId::monospace(font_size))) + 2.0
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     session: &Session,
     view: ViewId,
-    opts: Options<'_>,
+    mut opts: Options<'_>,
     wrap_cache: &mut WrapCache,
     fold_cache: &mut FoldCache,
     columns_cache: &mut ColumnsCache,
     row_cache: &mut RowCache,
 ) -> Response {
-    let total = session.visible_len(view);
+    fold_cache.context.ensure(session, view);
+    let context = &fold_cache.context;
+    let total = context.len(session, view);
+    if let Some(Scroll::Row(row)) = opts.scroll {
+        opts.scroll = Some(Scroll::Row(context.display(row)));
+    }
+    let area = ui.available_rect_before_wrap();
+    let ruler = opts.prefs.ruler
+        && area.width() > 110.
+        && session
+            .view_docs(view)
+            .iter()
+            .any(|&id| session.doc(id).is_some_and(|d| d.bag().is_none()));
+    if ruler {
+        ui.set_width(area.width() - 10.);
+    }
+
     let font_size = opts.font_size.clamp(8.0, 32.0);
     let font = FontId::monospace(font_size);
     let char_w = ui.fonts(|fonts| fonts.glyph_width(&font, 'M'));
     let row_h = row_height(ui.ctx(), font_size);
-    let digits = total.max(1).to_string().len().max(3);
-    let gutter_w = 6.0 + 16.0 + char_w * digits as f32 + 10.0;
+    let digits = session
+        .view_docs(view)
+        .iter()
+        .filter_map(|&id| session.doc(id))
+        .map(|d| d.len())
+        .max()
+        .unwrap_or(total)
+        .to_string()
+        .len()
+        .max(3);
+    let gutter_w =
+        if context.filtered { 14. } else { 0. } + 6.0 + 16.0 + char_w * digits as f32 + 10.0;
     let find = opts.find;
     row_cache.begin(session, font_size, find);
 
     let mut out = Response {
+        filtered: context.filtered,
         selected: opts.selected,
         selection: opts.selection,
         ..Default::default()
@@ -671,7 +784,16 @@ pub fn show(
 
     ui.spacing_mut().item_spacing.y = 0.0;
     if opts.fold {
-        fold_cache.ensure(session, view);
+        fold_cache.ensure(session, view, opts.prefs);
+        if let Some(Scroll::Row(row)) = opts.scroll {
+            if row < total {
+                let e = fold_cache.entry(fold_cache.entry_of_row(row));
+                if e.row < row && !e.expanded {
+                    fold_cache.toggle(e.group);
+                }
+            }
+        }
+        let context = &fold_cache.context;
         let offset = match opts.scroll {
             Some(Scroll::Offset(offset)) => Some(offset),
             Some(Scroll::Row(row)) => Some(fold_cache.entry_of_row(row) as f32 * row_h),
@@ -681,36 +803,37 @@ pub fn show(
         if let Some(offset) = offset {
             scroll = scroll.vertical_scroll_offset(offset);
         }
-        let entries = &fold_cache.entries;
-        let output = scroll.show_rows(ui, row_h, entries.len(), |ui, range| {
+        let output = scroll.show_rows(ui, row_h, fold_cache.count, |ui, range| {
             for idx in range {
-                let entry = entries[idx];
+                let entry = fold_cache.entry(idx);
                 let badge = (entry.len > 1 && entry.row == entry.group).then_some(FoldBadge {
+                    stack: entry.stack,
                     group: entry.group,
                     len: entry.len,
                     expanded: entry.expanded,
                 });
                 draw_row(
-                    ui, session, view, entry.row, idx, row_h, gutter_w, font_size, find, badge,
-                    row_cache, &mut out,
+                    ui, session, view, context, entry.row, idx, row_h, gutter_w, font_size, find,
+                    badge, row_cache, &mut out,
                 );
             }
             auto_scroll_drag(ui, &out);
         });
         out.scroll_offset = output.state.offset.y;
-        out.top_row = entries
-            .get((out.scroll_offset / row_h) as usize)
-            .map_or(0, |entry| entry.row);
+        out.top_row = fold_cache
+            .entry(((out.scroll_offset / row_h) as usize).min(fold_cache.count.saturating_sub(1)))
+            .row;
         let last = (((out.scroll_offset + output.inner_rect.height()) / row_h).ceil() as usize)
             .saturating_sub(1);
-        out.bottom_row = entries
-            .get(last.min(entries.len().saturating_sub(1)))
-            .map_or(0, |e| e.row);
+        out.bottom_row = fold_cache
+            .entry(last.min(fold_cache.count.saturating_sub(1)))
+            .row;
         out.viewport_height = output.inner_rect.height();
+        out.bottom = out.scroll_offset + out.viewport_height + 2. >= output.content_size.y;
     } else if opts.wrap {
         let wrap_width = (ui.available_width() - gutter_w - 24.0).max(char_w * 8.0);
         let cols = ((wrap_width / char_w).floor() as usize).max(8);
-        wrap_cache.ensure(session, view, cols);
+        wrap_cache.ensure(session, view, cols, context, false);
         let offset = match opts.scroll {
             Some(Scroll::Offset(offset)) => Some(offset),
             Some(Scroll::Row(row)) => Some(wrap_cache.visual_offset(row, row_h)),
@@ -722,7 +845,7 @@ pub fn show(
         }
         let output = scroll.show_viewport(ui, |ui, viewport| {
             draw_wrapped(
-                ui, session, view, row_h, gutter_w, cols, viewport, wrap_cache, row_cache,
+                ui, session, view, context, row_h, gutter_w, cols, viewport, wrap_cache, row_cache,
                 font_size, find, &mut out,
             );
             auto_scroll_drag(ui, &out);
@@ -735,44 +858,86 @@ pub fn show(
             .row_at_visual(last as u64)
             .min(total.saturating_sub(1));
         out.viewport_height = output.inner_rect.height();
+        out.bottom = out.scroll_offset + out.viewport_height + 2. >= output.content_size.y;
     } else if opts.columns {
         columns_cache.ensure(session, view);
-        draw_columns_header(ui, gutter_w, char_w, columns_cache);
-        let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        if let Some(offset) = opts.scroll {
-            let offset = match offset {
-                Scroll::Offset(offset) => offset,
-                Scroll::Row(row) => row as f32 * row_h,
-            };
-            scroll = scroll.vertical_scroll_offset(offset);
+        let layout = columns_cache.state.header(
+            ui,
+            session,
+            view,
+            &mut opts.prefs.columns,
+            gutter_w,
+            char_w,
+            columns_cache.level_chars,
+            columns_cache.module_chars,
+            columns_cache.span_days,
+        );
+        if let Some(cols) = layout.wrap_cols {
+            wrap_cache.ensure(session, view, cols, context, true);
         }
-        let output = scroll.show_rows(ui, row_h, total, |ui, range| {
-            for idx in range {
-                draw_columns_row(
-                    ui,
-                    session,
-                    view,
-                    idx,
-                    row_h,
-                    gutter_w,
-                    char_w,
-                    columns_cache.level_chars,
-                    columns_cache.module_chars,
-                    columns_cache.span_days,
-                    font_size,
-                    find,
-                    row_cache,
-                    &mut out,
-                );
+        let offset = |i: usize| {
+            if layout.wrap_cols.is_some() {
+                wrap_cache.visual_offset(i, row_h)
+            } else {
+                i as f32 * row_h
+            }
+        };
+        let row = |y: f32| {
+            if layout.wrap_cols.is_some() {
+                wrap_cache.row_at_visual((y / row_h) as u64)
+            } else {
+                (y / row_h) as usize
+            }
+        };
+        let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(request) = opts.scroll {
+            scroll = scroll.vertical_scroll_offset(match request {
+                Scroll::Offset(off) => off,
+                Scroll::Row(i) => offset(i),
+            });
+        }
+        let output = scroll.show_viewport(ui, |ui, viewport| {
+            let width = ui.available_width().max(1.);
+            ui.set_min_size(vec2(width, offset(total)));
+            let origin = ui.min_rect().min;
+            for idx in row(viewport.top())..total {
+                let y = offset(idx);
+                if y > viewport.bottom() {
+                    break;
+                }
+                let height = if layout.wrap_cols.is_some() {
+                    wrap_cache.count(idx) as f32 * row_h
+                } else {
+                    row_h
+                };
+                let rect = Rect::from_min_size(origin + vec2(0., y), vec2(width, height));
+                ui.push_id(("column-row", idx), |ui| {
+                    draw_columns_row(
+                        ui,
+                        session,
+                        view,
+                        context,
+                        idx,
+                        rect,
+                        row_h,
+                        gutter_w,
+                        &layout,
+                        columns_cache.span_days,
+                        font_size,
+                        find,
+                        row_cache,
+                        &mut out,
+                    );
+                });
             }
             auto_scroll_drag(ui, &out);
         });
         out.scroll_offset = output.state.offset.y;
-        out.top_row = (out.scroll_offset / row_h) as usize;
-        let last = (((out.scroll_offset + output.inner_rect.height()) / row_h).ceil() as usize)
-            .saturating_sub(1);
-        out.bottom_row = last.min(total.saturating_sub(1));
         out.viewport_height = output.inner_rect.height();
+        out.top_row = row(out.scroll_offset).min(total.saturating_sub(1));
+        out.bottom_row = row((out.scroll_offset + out.viewport_height - 1.).max(0.))
+            .min(total.saturating_sub(1));
+        out.bottom = out.scroll_offset + out.viewport_height + 2. >= output.content_size.y;
     } else {
         let mut scroll = egui::ScrollArea::both().auto_shrink([false, false]);
         if let Some(offset) = opts.scroll {
@@ -785,8 +950,8 @@ pub fn show(
         let output = scroll.show_rows(ui, row_h, total, |ui, range| {
             for idx in range {
                 draw_row(
-                    ui, session, view, idx, idx, row_h, gutter_w, font_size, find, None, row_cache,
-                    &mut out,
+                    ui, session, view, context, idx, idx, row_h, gutter_w, font_size, find, None,
+                    row_cache, &mut out,
                 );
             }
             auto_scroll_drag(ui, &out);
@@ -797,8 +962,84 @@ pub fn show(
             .saturating_sub(1);
         out.bottom_row = last.min(total.saturating_sub(1));
         out.viewport_height = output.inner_rect.height();
+        out.bottom = out.scroll_offset + out.viewport_height + 2. >= output.content_size.y;
+    }
+    let base = |i| {
+        fold_cache
+            .context
+            .resolve(i)
+            .0
+            .min(session.visible_len(view).saturating_sub(1))
+    };
+    out.top_row = base(out.top_row);
+    out.bottom_row = base(out.bottom_row);
+    if ruler {
+        let rect = Rect::from_min_max(pos2(area.right() - 9., area.top()), area.right_bottom());
+        if let Some(i) = fold_cache.ruler.show(
+            ui,
+            rect,
+            session,
+            view,
+            find,
+            opts.prefs,
+            (out.top_row, out.bottom_row),
+        ) {
+            out.action = Some(RowAction::Jump(i));
+        }
     }
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gutter(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    rect: Rect,
+    width: f32,
+    context: &ContextRows,
+    view: ViewId,
+    row: usize,
+    lr: LineRef,
+    out: &mut Response,
+) -> bool {
+    if context.filtered {
+        if context.resolve(row).1.is_some() {
+            ui.painter()
+                .rect_filled(rect, 0., theme::p().bg.gamma_multiply(0.48));
+        } else {
+            let button =
+                Rect::from_min_size(rect.min + vec2(22., 0.), vec2(14., rect.height().min(22.)));
+            let open = context.expanded(view, lr);
+            ui.painter().text(
+                button.center(),
+                Align2::CENTER_CENTER,
+                if open { "▾" } else { "▸" },
+                FontId::proportional(13.),
+                theme::p().accent_strong,
+            );
+            if ui
+                .interact(button, resp.id.with("context"), Sense::click())
+                .on_hover_text("展开前后 5 行 · 右键日志选择范围")
+                .clicked()
+            {
+                out.action = Some(RowAction::Context(
+                    lr,
+                    if open { 0 } else { 5 },
+                    if open { 0 } else { 5 },
+                ));
+                return true;
+            }
+        }
+    }
+    if resp.double_clicked()
+        && resp
+            .interact_pointer_pos()
+            .is_some_and(|pos| pos.x >= rect.left() + 22. && pos.x < rect.left() + width)
+    {
+        out.action = Some(RowAction::Original(lr));
+        return true;
+    }
+    false
 }
 
 fn menu_button(ui: &mut egui::Ui, icon: char, label: &str, enabled: bool) -> bool {
@@ -856,7 +1097,80 @@ fn row_context_menu(
             .map(str::to_string);
         let marked = session.is_bookmarked(lr);
 
-        if menu_button(ui, theme::ICON_COPY, "复制整行", true) {
+        if session.doc(lr.doc).is_some_and(|d| d.bag().is_none()) {
+            if menu_button(ui, theme::ICON_GOTO, "定位到原文件", true) {
+                out.action = Some(RowAction::Original(lr));
+                ui.close_menu();
+            }
+            if out.filtered {
+                ui.menu_button("原地展开上下文", |ui| {
+                    for n in [5, 10, 20, 50] {
+                        ui.horizontal(|ui| {
+                            for (text, a, b) in [
+                                (format!("前 {n}"), n, 0),
+                                (format!("±{n} 行"), n, n),
+                                (format!("后 {n}"), 0, n),
+                            ] {
+                                if ui.button(text).clicked() {
+                                    out.action = Some(RowAction::Context(lr, a, b));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
+                    if ui.button("收起全部上下文").clicked() {
+                        out.action = Some(RowAction::ClearContext);
+                        ui.close_menu();
+                    }
+                });
+            }
+        }
+        if session.doc(lr.doc).is_some_and(|d| d.bag().is_none())
+            && ui.button("字段详情与对比    F8").clicked()
+        {
+            out.action = Some(RowAction::Details(lr));
+            ui.close_menu();
+        }
+        if ui.button("编辑书签笔记    Ctrl+Shift+B").clicked() {
+            out.action = Some(RowAction::Note(lr));
+            ui.close_menu();
+        }
+        ui.menu_button("时间测量", |ui| {
+            for (i, name) in ["设为起点 A", "设为终点 B"].iter().enumerate() {
+                if ui
+                    .add_enabled(session.line_time(lr).is_some(), egui::Button::new(*name))
+                    .clicked()
+                {
+                    out.action = Some(RowAction::Anchor(lr, i));
+                    ui.close_menu();
+                }
+            }
+            if ui.button("提取 A 与 B 之间的日志").clicked() {
+                out.action = Some(RowAction::Measure);
+                ui.close_menu();
+            }
+            if ui.button("清除时间锚点").clicked() {
+                out.action = Some(RowAction::ClearAnchors);
+                ui.close_menu();
+            }
+        });
+        if let Some(term) = selected_text.as_ref().or(word.as_ref()) {
+            if ui.button("自动分色高亮    Ctrl+H").clicked() {
+                out.action = Some(RowAction::Color(lr, term.clone()));
+                ui.close_menu();
+            }
+            ui.menu_button("追加到过滤栏", |ui| {
+                use crate::query_bar::Join::*;
+                for (label, op) in [("同时包含 AND", And), ("任一命中 OR", Or), ("排除", Not)]
+                {
+                    if ui.button(label).clicked() {
+                        out.action = Some(RowAction::Append(term.clone(), op));
+                        ui.close_menu();
+                    }
+                }
+            });
+        }
+        if menu_button(ui, theme::ICON_COPY, "复制整条事件", true) {
             out.action = Some(RowAction::CopyLine(lr));
             ui.close_menu();
         }
@@ -1028,6 +1342,7 @@ fn draw_row(
     ui: &mut egui::Ui,
     session: &Session,
     view: ViewId,
+    context: &ContextRows,
     idx: usize,
     visible_idx: usize,
     row_h: f32,
@@ -1038,13 +1353,14 @@ fn draw_row(
     row_cache: &mut RowCache,
     out: &mut Response,
 ) {
-    let Some(lr) = session.line_ref(view, idx) else {
+    let Some(lr) = context.line(session, view, idx) else {
         return;
     };
     let text: &str = &session.line_text(lr);
     let (row_style, base_color, galley) = row_cache.row(ui, session, lr, find, font_size);
 
-    let width = (gutter_w + galley.size().x + 24.0).max(ui.available_width());
+    let width = (gutter_w + galley.size().x + if fold.is_some() { 130. } else { 24. })
+        .max(ui.available_width());
     let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click_and_drag());
 
     let stripe = if visible_idx % 2 == 0 {
@@ -1080,7 +1396,15 @@ fn draw_row(
             6.5,
             Stroke::new(1.0_f32, theme::p().bookmark.gamma_multiply(0.35)),
         );
-        painter.circle_filled(bookmark_center, 3.5, theme::p().bookmark);
+        painter.circle_filled(
+            bookmark_center,
+            3.5,
+            session
+                .note(lr)
+                .and_then(|n| n.color)
+                .map(theme::color)
+                .unwrap_or(theme::p().bookmark),
+        );
     } else if resp.hovered() {
         painter.circle_stroke(
             bookmark_center,
@@ -1146,7 +1470,11 @@ fn draw_row(
         let label = if fold.expanded {
             format!("- {}", fold.len)
         } else {
-            format!("×{}", fold.len)
+            if fold.stack {
+                format!("堆栈 {} 行", fold.len)
+            } else {
+                format!("×{}", fold.len)
+            }
         };
         let badge_font = FontId::monospace(font_size - 1.0);
         let badge_galley = ui.fonts(|fonts| {
@@ -1169,7 +1497,7 @@ fn draw_row(
         let hint = if fold.expanded {
             format!("收起这 {} 行", fold.len)
         } else {
-            format!("展开这 {} 行（只折叠相邻且仅数字不同的行）", fold.len)
+            format!("展开这 {} 行", fold.len)
         };
         let badge_resp = ui
             .interact(
@@ -1183,7 +1511,7 @@ fn draw_row(
             badge_clicked = true;
         }
     }
-    if badge_clicked {
+    if gutter(ui, &resp, rect, gutter_w, context, view, idx, lr, out) || badge_clicked {
         return;
     }
 
@@ -1270,43 +1598,6 @@ fn draw_row(
     );
 }
 
-fn draw_columns_header(ui: &mut egui::Ui, gutter_w: f32, char_w: f32, cache: &ColumnsCache) {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, COLUMN_HEADER_H), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, theme::p().surface);
-    painter.line_segment(
-        [
-            pos2(rect.left(), rect.bottom() - 0.5),
-            pos2(rect.right(), rect.bottom() - 0.5),
-        ],
-        Stroke::new(1.0_f32, theme::p().border_soft),
-    );
-    let layout = ColumnLayout::new(
-        rect,
-        gutter_w,
-        char_w,
-        cache.level_chars,
-        cache.module_chars,
-        cache.span_days,
-    );
-    let font = FontId::proportional(10.5);
-    for (x, label) in [
-        (layout.time_x, "时间"),
-        (layout.level_x, "级别"),
-        (layout.module_x, "模块"),
-        (layout.message_x, "消息"),
-    ] {
-        painter.text(
-            pos2(x, rect.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            font.clone(),
-            theme::p().faint,
-        );
-    }
-}
-
 fn time_text(session: &Session, lr: LineRef, span_days: bool) -> Option<String> {
     let nanos = session.line_time(lr)?;
     if nanos == 0 {
@@ -1329,19 +1620,19 @@ fn draw_columns_row(
     ui: &mut egui::Ui,
     session: &Session,
     view: ViewId,
+    context: &ContextRows,
     idx: usize,
+    rect: Rect,
     row_h: f32,
     gutter_w: f32,
-    char_w: f32,
-    level_chars: usize,
-    module_chars: usize,
+    layout: &crate::columns::Layout,
     span_days: bool,
     font_size: f32,
     find: Option<&SearchMatcher>,
     row_cache: &mut RowCache,
     out: &mut Response,
 ) {
-    let Some(lr) = session.line_ref(view, idx) else {
+    let Some(lr) = context.line(session, view, idx) else {
         return;
     };
     let text: &str = &session.line_text(lr);
@@ -1350,8 +1641,7 @@ fn draw_columns_row(
     let base_color = paint.base_color;
     let spans = paint.spans.as_slice();
 
-    let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click_and_drag());
+    let resp = ui.interact(rect, ui.id().with("row"), Sense::click_and_drag());
 
     let stripe = if idx % 2 == 0 {
         theme::p().row_even
@@ -1386,7 +1676,15 @@ fn draw_columns_row(
             6.5,
             Stroke::new(1.0_f32, theme::p().bookmark.gamma_multiply(0.35)),
         );
-        painter.circle_filled(bookmark_center, 3.5, theme::p().bookmark);
+        painter.circle_filled(
+            bookmark_center,
+            3.5,
+            session
+                .note(lr)
+                .and_then(|n| n.color)
+                .map(theme::color)
+                .unwrap_or(theme::p().bookmark),
+        );
     } else if resp.hovered() {
         painter.circle_stroke(
             bookmark_center,
@@ -1415,96 +1713,123 @@ fn draw_columns_row(
         },
     );
 
-    let layout = ColumnLayout::new(rect, gutter_w, char_w, level_chars, module_chars, span_days);
-
-    if let Some(clock) = time_text(session, lr, span_days) {
+    use crate::columns::Kind;
+    let mut hits = Vec::new();
+    let plugin = session.plugin_for(lr.doc);
+    let columns = plugin.columns(text);
+    let fallback = ColumnCell::sliced(text, (0, text.len()));
+    let msg = columns.as_ref().map_or(&fallback, |c| &c.message);
+    let segments = layout
+        .wrap_cols
+        .map(|n| wrap_segments(&msg.text, n))
+        .unwrap_or_else(|| vec![(0, msg.text.len())]);
+    let pieces: Vec<_> = segments
+        .iter()
+        .map(|&(a, b)| ColumnCell {
+            text: (&msg.text[a..b]).into(),
+            range: msg.range.map(|(start, _)| (start + a, start + b)),
+        })
+        .collect();
+    let mut message_x = rect.right();
+    let top = Rect::from_min_size(rect.min, vec2(rect.width(), row_h));
+    for cell in &layout.cells {
+        let (x, right) = (cell.x, cell.right.min(rect.right()));
+        if right <= cell.clip.max(x) || x >= rect.right() {
+            continue;
+        }
         let clip = Rect::from_min_max(
-            pos2(layout.time_x, rect.top()),
-            pos2(layout.time_right, rect.bottom()),
+            pos2(cell.clip.max(x), rect.top()),
+            pos2(right, rect.bottom()),
         );
-        ui.painter().with_clip_rect(clip).text(
-            pos2(layout.time_x, rect.center().y),
-            Align2::LEFT_CENTER,
-            clock,
-            FontId::monospace(font_size - 1.0),
-            theme::p().dim,
-        );
-    }
-
-    let mut hits: Vec<CellHit<'_>> = Vec::new();
-    let columns = session.plugin_for(lr.doc).columns(text);
-    let fallback;
-    if let Some(columns) = columns.as_ref() {
-        if let Some(level) = &columns.level {
-            let color = Severity::parse(level.text.trim())
-                .map(|severity| theme::ink(severity.color()))
-                .unwrap_or(theme::p().dim);
-            draw_cell(
-                ui,
-                level,
-                layout.level_x,
-                layout.level_right,
-                rect,
-                font_size,
-                color,
-                true,
-                spans,
-                out.selection,
-                idx,
-                &mut hits,
-            );
+        match &cell.kind {
+            Kind::Level | Kind::Module => {
+                let level = cell.kind == Kind::Level;
+                if let Some(c) = columns.as_ref().and_then(|c| {
+                    if level {
+                        c.level.as_ref()
+                    } else {
+                        c.module.as_ref()
+                    }
+                }) {
+                    let color = if level {
+                        Severity::parse(c.text.trim())
+                            .map(|s| theme::ink(s.color()))
+                            .unwrap_or(theme::p().dim)
+                    } else {
+                        theme::p().dim
+                    };
+                    draw_cell(
+                        ui,
+                        c,
+                        x,
+                        right,
+                        cell.clip,
+                        top,
+                        font_size,
+                        color,
+                        level,
+                        spans,
+                        out.selection,
+                        idx,
+                        &mut hits,
+                    );
+                }
+            }
+            Kind::Message => {
+                message_x = x;
+                for (j, piece) in pieces.iter().enumerate() {
+                    let part = top.translate(vec2(0., j as f32 * row_h));
+                    if part.intersects(ui.clip_rect()) {
+                        draw_cell(
+                            ui,
+                            piece,
+                            x,
+                            right,
+                            cell.clip,
+                            part,
+                            font_size,
+                            base_color,
+                            row_style.bold,
+                            spans,
+                            out.selection,
+                            idx,
+                            &mut hits,
+                        );
+                    }
+                }
+            }
+            k => {
+                let value = match k {
+                    Kind::Time => time_text(session, lr, span_days).unwrap_or_default(),
+                    Kind::Source => session
+                        .doc(lr.doc)
+                        .map(|d| d.short_name())
+                        .unwrap_or_default(),
+                    Kind::Delta => crate::columns::delta(
+                        session,
+                        lr,
+                        idx.checked_sub(1)
+                            .and_then(|i| context.line(session, view, i)),
+                    ),
+                    Kind::Field(key) => plugin.field(text, key).unwrap_or_default(),
+                    _ => unreachable!(),
+                };
+                ui.painter_at(clip).text(
+                    pos2(x, top.center().y),
+                    Align2::LEFT_CENTER,
+                    &value,
+                    FontId::monospace(font_size - 1.),
+                    theme::p().dim,
+                );
+                if resp.hover_pos().is_some_and(|pos| clip.contains(pos)) && !value.is_empty() {
+                    resp.clone().on_hover_text(value);
+                }
+            }
         }
-        if let Some(module) = &columns.module {
-            draw_cell(
-                ui,
-                module,
-                layout.module_x,
-                layout.module_right,
-                rect,
-                font_size,
-                theme::p().dim,
-                false,
-                spans,
-                out.selection,
-                idx,
-                &mut hits,
-            );
-        }
-        draw_cell(
-            ui,
-            &columns.message,
-            layout.message_x,
-            layout.message_right,
-            rect,
-            font_size,
-            base_color,
-            row_style.bold,
-            spans,
-            out.selection,
-            idx,
-            &mut hits,
-        );
-    } else {
-        fallback = ColumnCell {
-            text: text.into(),
-            range: Some((0, text.len())),
-        };
-        draw_cell(
-            ui,
-            &fallback,
-            layout.message_x,
-            layout.message_right,
-            rect,
-            font_size,
-            base_color,
-            row_style.bold,
-            spans,
-            out.selection,
-            idx,
-            &mut hits,
-        );
     }
-
+    if gutter(ui, &resp, rect, gutter_w, context, view, idx, lr, out) {
+        return;
+    }
     if resp.clicked() || resp.double_clicked() {
         out.selected = Some(lr);
     }
@@ -1519,7 +1844,7 @@ fn draw_columns_row(
                 start + byte_of_char(hit.text, char_idx).min(end - start)
             })
             .unwrap_or_else(|| {
-                if pointer.x <= layout.message_x {
+                if pointer.x <= message_x {
                     0
                 } else {
                     text.len()
@@ -1599,6 +1924,7 @@ fn draw_cell<'a, 'b>(
     cell: &'b ColumnCell<'a>,
     x: f32,
     right: f32,
+    min_x: f32,
     rect: Rect,
     font_size: f32,
     base_color: Color32,
@@ -1611,7 +1937,10 @@ fn draw_cell<'a, 'b>(
     if x >= right {
         return;
     }
-    let clip = Rect::from_min_max(pos2(x, rect.top() + 1.0), pos2(right, rect.bottom() - 1.0));
+    let clip = Rect::from_min_max(
+        pos2(x.max(min_x), rect.top() + 1.0),
+        pos2(right, rect.bottom() - 1.0),
+    );
     if clip.width() <= 0.0 {
         return;
     }
@@ -1650,7 +1979,7 @@ fn draw_cell<'a, 'b>(
 
     if let Some(range) = cell.range {
         hits.push(CellHit {
-            rect: Rect::from_min_max(pos2(x, rect.top()), pos2(right, rect.bottom())),
+            rect: Rect::from_min_max(pos2(x.max(min_x), rect.top()), pos2(right, rect.bottom())),
             text_pos,
             text,
             range,
@@ -1664,6 +1993,7 @@ fn draw_wrapped(
     ui: &mut egui::Ui,
     session: &Session,
     view: ViewId,
+    context: &ContextRows,
     row_h: f32,
     gutter_w: f32,
     cols: usize,
@@ -1699,8 +2029,8 @@ fn draw_wrapped(
             Sense::click_and_drag(),
         );
         draw_wrapped_row(
-            ui, session, view, row, rect, &resp, row_h, gutter_w, cols, font_size, find, row_cache,
-            out,
+            ui, session, view, context, row, rect, &resp, row_h, gutter_w, cols, font_size, find,
+            row_cache, out,
         );
         row += 1;
     }
@@ -1711,6 +2041,7 @@ fn draw_wrapped_row(
     ui: &mut egui::Ui,
     session: &Session,
     view: ViewId,
+    context: &ContextRows,
     idx: usize,
     rect: Rect,
     resp: &egui::Response,
@@ -1722,7 +2053,7 @@ fn draw_wrapped_row(
     row_cache: &mut RowCache,
     out: &mut Response,
 ) {
-    let Some(lr) = session.line_ref(view, idx) else {
+    let Some(lr) = context.line(session, view, idx) else {
         return;
     };
     let text: &str = &session.line_text(lr);
@@ -1762,7 +2093,15 @@ fn draw_wrapped_row(
             6.5,
             Stroke::new(1.0_f32, theme::p().bookmark.gamma_multiply(0.35)),
         );
-        painter.circle_filled(bookmark_center, 3.5, theme::p().bookmark);
+        painter.circle_filled(
+            bookmark_center,
+            3.5,
+            session
+                .note(lr)
+                .and_then(|n| n.color)
+                .map(theme::color)
+                .unwrap_or(theme::p().bookmark),
+        );
     } else if resp.hovered() {
         painter.circle_stroke(
             bookmark_center,
@@ -1833,6 +2172,9 @@ fn draw_wrapped_row(
         out.selected = Some(lr);
     }
     let gutter_cut = rect.left() + gutter_w;
+    if gutter(ui, resp, rect, gutter_w, context, view, idx, lr, out) {
+        return;
+    }
     let byte_at = |pointer: egui::Pos2| -> usize {
         if pointer.x <= gutter_cut || galleys.is_empty() {
             return 0;
@@ -2166,5 +2508,112 @@ mod tests {
         let single = line_selection(3, 3);
         assert_eq!(single.row_range(3), Some((0, usize::MAX)));
         assert!(!single.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod reading_tests {
+    use super::*;
+    fn sample() -> (Session, ViewId) {
+        let mut s = Session::new(neolog_core::PluginRegistry::new(
+            neolog_plugins::builtin_plugins(),
+        ));
+        let d=s.open_text("events.log","2026-10-01 10:00:00 INFO start\n2026-10-01 10:00:01 ERROR 中文 timeout\nTraceback:\n  File \"a.py\" line 12\n2026-10-01 10:00:02 INFO retry 1\n2026-10-01 10:00:03 INFO retry 2\n");
+        let v = s.create_doc_view(d).unwrap();
+        (s, v)
+    }
+    #[test]
+    fn fold_stacks_and_templates_independently() {
+        let (s, v) = sample();
+        let mut cache = FoldCache::default();
+        cache.context.ensure(&s, v);
+        let mut p = Preferences::default();
+        cache.ensure(&s, v, &p);
+        assert_eq!(cache.count, 3);
+        assert!(cache.entry(1).stack);
+        for (idx, source) in [0, 1, 4].into_iter().enumerate() {
+            assert_eq!(cache.entry(idx).row, source);
+            assert_eq!(cache.entry_of_row(source), idx);
+        }
+        cache.all(true);
+        cache.ensure(&s, v, &p);
+        assert_eq!(cache.count, 6);
+        cache.all(false);
+        cache.ensure(&s, v, &p);
+        cache.toggle(1);
+        assert_eq!(cache.count, 5);
+        p.templates = false;
+        cache.ensure(&s, v, &p);
+        assert_eq!(cache.count, 4);
+        p.stacks = false;
+        cache.ensure(&s, v, &p);
+        assert_eq!(cache.count, 6);
+    }
+    #[test]
+    fn filtered_gutter_click_and_all_renderers() {
+        let (mut s, v) = sample();
+        let child = s.fork_view(v, "timeout").unwrap();
+        let mut prefs = Preferences::default();
+        let mut wrap = WrapCache::default();
+        let mut fold = FoldCache::default();
+        let mut columns = ColumnsCache::default();
+        let mut rows = RowCache::default();
+        let ctx = egui::Context::default();
+        let pos = pos2(37., 15.);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (mode, events) in [
+            (0, vec![]),
+            (0, vec![egui::Event::PointerMoved(pos), button(true)]),
+            (0, vec![button(false)]),
+            (1, vec![]),
+            (2, vec![]),
+            (3, vec![]),
+        ] {
+            let click = events.len() == 1;
+            let mut result = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(440., 230.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        result = Some(show(
+                            ui,
+                            &s,
+                            child,
+                            Options {
+                                prefs: &mut prefs,
+                                selected: None,
+                                scroll: None,
+                                selection: None,
+                                wrap: mode == 1,
+                                fold: mode == 2,
+                                columns: mode == 3,
+                                font_size: 13.,
+                                find: None,
+                            },
+                            &mut wrap,
+                            &mut fold,
+                            &mut columns,
+                            &mut rows,
+                        ));
+                    });
+                },
+            );
+            if click {
+                let Some(RowAction::Context(lr, a, b)) = result.unwrap().action else {
+                    panic!("gutter did not respond")
+                };
+                fold.context.request(child, lr, a, b);
+            }
+        }
+        assert_eq!(fold.context.len(&s, child), 6);
     }
 }

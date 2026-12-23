@@ -7,6 +7,14 @@ use crate::session::{Base, Session, ViewId};
 use crate::source::{DocId, TextEncoding};
 use crate::style::{HighlightRule, Matcher, Rgb, RuleScope, TextStyle};
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BookmarkNote {
+    pub label: String,
+    pub group: String,
+    pub color: Option<Rgb>,
+}
+
 pub const VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -58,6 +66,8 @@ pub struct RestoreReport {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DocBookmarks {
+    #[serde(default)]
+    pub notes: Vec<(u32, BookmarkNote)>,
     pub doc: DocId,
     pub lines: Vec<u32>,
     #[serde(default)]
@@ -84,8 +94,10 @@ pub enum BaseSnapshot {
     View(ViewId),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuleSnapshot {
+    #[serde(default)]
+    pub disabled: bool,
     pub id: u64,
     pub label: String,
     pub scope: RuleScope,
@@ -95,7 +107,7 @@ pub struct RuleSnapshot {
     pub row_bg: Option<Rgb>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum MatcherSnapshot {
     Plain { text: String, case_sensitive: bool },
     Regex { pattern: String },
@@ -171,6 +183,17 @@ impl Session {
                     } else {
                         Some(DocBookmarks {
                             doc: mapped,
+                            notes: self
+                                .notes
+                                .range(
+                                    crate::LineRef::new(doc, 0)..=crate::LineRef {
+                                        doc,
+                                        line: u32::MAX,
+                                    },
+                                )
+                                .filter(|(lr, _)| self.is_bookmarked(**lr))
+                                .map(|(lr, n)| (lr.line, n.clone()))
+                                .collect(),
                             lines,
                             physical_order: true,
                         })
@@ -180,13 +203,12 @@ impl Session {
             rules: self
                 .rules()
                 .iter()
-                .map(|rule| RuleSnapshot {
-                    id: rule.id,
-                    label: rule.label.clone(),
-                    scope: rule.scope.clone(),
-                    matcher: MatcherSnapshot::from(&rule.matcher),
-                    style: rule.style,
-                    row_bg: rule.row_bg,
+                .filter_map(|rule| {
+                    let mut value = RuleSnapshot::from(rule);
+                    if let RuleScope::Doc(id) = value.scope {
+                        value.scope = RuleScope::Doc(doc_map.get(id as usize).copied().flatten()?);
+                    }
+                    Some(value)
                 })
                 .collect(),
             active: Vec::new(),
@@ -201,10 +223,10 @@ impl Session {
     pub fn restore(&mut self, snapshot: &SessionSnapshot) -> Result<RestoreReport, String> {
         let mut fresh = Session::new(self.plugins().clone());
         let missing = fresh.restore_docs(snapshot)?;
+        fresh.restore_rules(snapshot)?;
         fresh.restore_views(snapshot)?;
         fresh.restore_bookmarks(snapshot);
         fresh.recompute_bookmark_views();
-        fresh.restore_rules(snapshot)?;
         fresh.rebuild_mcap_series();
         *self = fresh;
         Ok(RestoreReport { missing })
@@ -311,14 +333,26 @@ impl Session {
                 continue;
             };
             let length = doc.len();
-            let legacy = if !entry.physical_order {
+            let doc_missing = doc.missing;
+            let legacy = if !entry.physical_order && !doc_missing {
                 doc.bag().map(|bag| bag.legacy_order())
             } else {
                 None
             };
             let set = self.bookmarks.entry(entry.doc).or_default();
+            for (line, note) in &entry.notes {
+                if (*line as usize) < length || doc_missing {
+                    self.notes.insert(
+                        crate::LineRef {
+                            doc: entry.doc,
+                            line: *line,
+                        },
+                        note.clone(),
+                    );
+                }
+            }
             for line in &entry.lines {
-                if (*line as usize) < length {
+                if (*line as usize) < length || doc_missing {
                     set.insert(legacy.as_ref().map_or(*line, |order| order[*line as usize]));
                 }
             }
@@ -327,29 +361,49 @@ impl Session {
 
     fn restore_rules(&mut self, snapshot: &SessionSnapshot) -> Result<(), String> {
         for saved in &snapshot.rules {
-            let matcher = match &saved.matcher {
-                MatcherSnapshot::Plain {
-                    text,
-                    case_sensitive,
-                } => Matcher::Plain(Needle::new(text.clone(), *case_sensitive)),
-                MatcherSnapshot::Regex { pattern } => Matcher::Regex(
-                    regex::RegexBuilder::new(pattern)
-                        .case_insensitive(true)
-                        .build()
-                        .map_err(|error| format!("规则 {} 的正则无效: {error}", saved.id))?,
-                ),
-            };
-            self.rules.push(HighlightRule {
-                id: saved.id,
-                label: saved.label.clone(),
-                scope: saved.scope.clone(),
-                matcher,
-                style: saved.style,
-                row_bg: saved.row_bg,
-            });
+            self.rules.push(saved.to_rule()?);
             self.next_rule = self.next_rule.max(saved.id);
         }
         Ok(())
+    }
+}
+
+impl From<&HighlightRule> for RuleSnapshot {
+    fn from(rule: &HighlightRule) -> Self {
+        Self {
+            id: rule.id,
+            label: rule.label.clone(),
+            scope: rule.scope.clone(),
+            matcher: MatcherSnapshot::from(&rule.matcher),
+            style: rule.style,
+            row_bg: rule.row_bg,
+            disabled: rule.disabled,
+        }
+    }
+}
+impl RuleSnapshot {
+    pub fn to_rule(&self) -> Result<HighlightRule, String> {
+        let matcher = match &self.matcher {
+            MatcherSnapshot::Plain {
+                text,
+                case_sensitive,
+            } => Matcher::Plain(Needle::new(text.clone(), *case_sensitive)),
+            MatcherSnapshot::Regex { pattern } => Matcher::Regex(
+                regex::RegexBuilder::new(pattern)
+                    .case_insensitive(true)
+                    .build()
+                    .map_err(|e| format!("规则 {} 的正则无效: {e}", self.id))?,
+            ),
+        };
+        Ok(HighlightRule {
+            id: self.id,
+            label: self.label.clone(),
+            scope: self.scope.clone(),
+            matcher,
+            style: self.style,
+            row_bg: self.row_bg,
+            disabled: self.disabled,
+        })
     }
 }
 
@@ -395,8 +449,13 @@ mod tests {
         let child = session.fork_view(merged, "level>=warn").unwrap();
         assert!(session.set_view_meta(child, "告警与错误", "排查 08:12 启动"));
         let lr = session.line_ref(doc_view, 1).unwrap();
-        session.toggle_bookmark(lr);
-        session.add_rule(HighlightRule::plain(
+        let note = BookmarkNote {
+            label: "camera timeout".into(),
+            group: "startup".into(),
+            color: Some(Rgb(123, 45, 67)),
+        };
+        session.set_note(lr, note.clone());
+        let rid = session.add_rule(HighlightRule::plain(
             "camera",
             RuleScope::Doc(da),
             "camera",
@@ -405,6 +464,11 @@ mod tests {
             Some(Rgb(60, 40, 0)),
         ));
 
+        let highlights = session.fork_view(doc_view, "hl:").unwrap();
+        let hits = session.visible_len(highlights);
+        assert!(hits > 0);
+        session.set_rule_enabled(rid, false);
+        assert_eq!(session.visible_len(highlights), 0);
         let json = session.snapshot().to_json().unwrap();
         let snapshot = SessionSnapshot::from_json(&json).unwrap();
         let mut restored = Session::new(registry());
@@ -418,6 +482,11 @@ mod tests {
         assert_eq!(restored.view(child).unwrap().title, "告警与错误");
         assert_eq!(restored.view(child).unwrap().note, "排查 08:12 启动");
         assert!(restored.is_bookmarked(lr));
+        assert_eq!(restored.note(lr), Some(&note));
+        assert!(restored.rules()[0].disabled);
+        assert_eq!(restored.visible_len(highlights), 0);
+        restored.set_rule_enabled(rid, true);
+        assert_eq!(restored.visible_len(highlights), hits);
         assert_eq!(restored.bookmarked_rows(doc_view), vec![1]);
         assert_eq!(restored.rules().len(), 1);
         assert_eq!(restored.rules()[0].scope, RuleScope::Doc(da));

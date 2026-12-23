@@ -131,7 +131,7 @@ impl Record {
 pub struct Details {
     pub open: bool,
     pub side: bool,
-    pinned: Option<LineRef>,
+    pub(crate) pinned: Option<LineRef>,
     page: Page,
     current: Option<Record>,
     previous: Option<Record>,

@@ -97,6 +97,7 @@ pub struct LogDoc {
     /// True when the line parsed its own timestamp. Continuation lines are false
     /// and belong to the previous event.
     owned: Vec<bool>,
+    first_owned: Option<usize>,
     pub plugin_id: String,
     pub day_base: i64,
     pub encoding: TextEncoding,
@@ -204,6 +205,7 @@ impl LogDoc {
             starts,
             times: Vec::new(),
             owned: Vec::new(),
+            first_owned: None,
             plugin_id: "plain".to_string(),
             day_base: crate::time::local_day_base(),
             encoding,
@@ -356,6 +358,7 @@ impl LogDoc {
 
     pub fn set_owned(&mut self, owned: Vec<bool>) {
         debug_assert!(owned.is_empty() || owned.len() == self.len());
+        self.first_owned = owned.iter().position(|flag| *flag);
         self.owned = owned;
     }
 
@@ -369,7 +372,7 @@ impl LogDoc {
             let start = line.min(len);
             return (start, (start + 1).min(len.max(start)));
         }
-        let Some(first_owned) = self.owned.iter().position(|flag| *flag) else {
+        let Some(first_owned) = self.first_owned else {
             return (line, line + 1);
         };
         let anchor = if line <= first_owned {
@@ -395,6 +398,10 @@ impl LogDoc {
         if let Some(bag) = &self.bag {
             return (line < bag.len()).then(|| bag.clock(line));
         }
+        // An entirely untimed text file has zero-filled sort keys, not Unix epoch timestamps.
+        if self.first_owned.is_none() && !self.owned.is_empty() {
+            return None;
+        }
         self.times
             .get(line)
             .copied()
@@ -402,7 +409,9 @@ impl LogDoc {
     }
 
     pub fn has_times(&self) -> bool {
-        self.bag.is_some() || self.times.iter().any(|t| *t != crate::time::UNKNOWN)
+        self.bag.is_some()
+            || self.first_owned.is_some()
+            || (self.owned.is_empty() && self.times.iter().any(|t| *t != crate::time::UNKNOWN))
     }
 }
 

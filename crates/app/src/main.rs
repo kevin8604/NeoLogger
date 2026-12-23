@@ -1,19 +1,25 @@
 #![cfg_attr(all(not(test), target_os = "windows"), windows_subsystem = "windows")]
 
+mod annotations;
 mod app;
 mod chart;
+mod columns;
 mod config;
 mod demo;
 mod details;
 mod export;
 mod loader;
+mod log_fields;
 mod log_view;
 mod mcap_analysis;
 mod mcap_tree;
 mod navigation;
+mod ordinary;
 mod payload;
+mod query_bar;
 mod related;
 mod stats;
+mod text_workbench;
 mod theme;
 mod timeline;
 

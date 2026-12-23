@@ -123,6 +123,7 @@ pub struct Session {
     pub(crate) docs: Vec<LogDoc>,
     pub(crate) views: Vec<Option<ViewNode>>,
     pub(crate) roots: Vec<ViewId>,
+    pub(crate) notes: BTreeMap<LineRef, crate::persist::BookmarkNote>,
     pub(crate) bookmarks: BTreeMap<DocId, BTreeSet<u32>>,
     pub(crate) rules: Vec<HighlightRule>,
     pub(crate) next_view: ViewId,
@@ -138,6 +139,7 @@ impl Session {
             docs: Vec::new(),
             views: Vec::new(),
             roots: Vec::new(),
+            notes: BTreeMap::new(),
             bookmarks: BTreeMap::new(),
             rules: Vec::new(),
             next_view: 0,
@@ -298,6 +300,9 @@ impl Session {
         apply_plugin(&mut doc, plugin.as_ref());
         let lines = doc.len();
         self.docs[doc_id as usize] = doc;
+        self.notes.retain(|lr, _| {
+            lr.doc != doc_id || (mode == ReloadMode::Append && (lr.line as usize) < lines)
+        });
         let dropped_bookmarks = match mode {
             ReloadMode::Rewrite => self.bookmarks.remove(&doc_id).map_or(0, |set| set.len()),
             ReloadMode::Append => match self.bookmarks.get_mut(&doc_id) {
@@ -1163,6 +1168,9 @@ impl Session {
         }
         let (start, end) = doc.event_bounds(lr.line as usize);
         let on = self.is_bookmarked(lr);
+        if on {
+            self.notes.remove(&LineRef::new(lr.doc, start));
+        }
         {
             let set = self.bookmarks.entry(lr.doc).or_default();
             if on {
@@ -1200,10 +1208,65 @@ impl Session {
             .unwrap_or_default()
     }
 
+    pub fn event_head(&self, lr: LineRef) -> LineRef {
+        self.doc(lr.doc).map_or(lr, |doc| {
+            LineRef::new(lr.doc, doc.event_bounds(lr.line as usize).0)
+        })
+    }
+    pub fn note(&self, lr: LineRef) -> Option<&crate::persist::BookmarkNote> {
+        if self.notes.is_empty() {
+            return None;
+        }
+        self.notes.get(&self.event_head(lr))
+    }
+    pub fn set_note(&mut self, lr: LineRef, note: crate::persist::BookmarkNote) {
+        let lr = self.event_head(lr);
+        if !self.is_bookmarked(lr) && !self.toggle_bookmark(lr) {
+            return;
+        }
+        self.notes.insert(lr, note);
+        self.touch();
+    }
+    pub fn mark_many(&mut self, view: ViewId, rows: &[usize]) -> usize {
+        let mut count = 0;
+        for &i in rows {
+            let Some(lr) = self.line_ref(view, i) else {
+                continue;
+            };
+            if self.is_bookmarked(lr) {
+                continue;
+            }
+            let (a, b) = self.docs[lr.doc as usize].event_bounds(lr.line as usize);
+            self.bookmarks
+                .entry(lr.doc)
+                .or_default()
+                .extend((a..b).map(|n| n as u32));
+            count += 1;
+        }
+        if count > 0 {
+            self.recompute_bookmark_views();
+            self.touch();
+        }
+        count
+    }
+
     pub fn bookmarked_rows(&self, view: ViewId) -> Vec<usize> {
         let Some(node) = self.view(view) else {
             return Vec::new();
         };
+        if self.bookmarks.is_empty() {
+            return Vec::new();
+        }
+        if let Rows::Doc(doc) = node.rows {
+            return self
+                .bookmarks
+                .get(&doc)
+                .into_iter()
+                .flatten()
+                .map(|&i| i as usize)
+                .filter(|&i| i < self.docs[doc as usize].len())
+                .collect();
+        }
         let mut rows = Vec::new();
         for idx in 0..node.rows.len(&self.docs) {
             if self.is_bookmarked(node.rows.get(idx, &self.docs)) {
@@ -1232,12 +1295,39 @@ impl Session {
         rule.id = self.next_rule;
         let id = rule.id;
         self.rules.push(rule);
-        self.touch();
+        self.rules_changed();
         id
     }
 
     pub fn remove_rule(&mut self, id: u64) {
         self.rules.retain(|rule| rule.id != id);
+        self.rules_changed();
+    }
+    pub fn set_rule_enabled(&mut self, id: u64, on: bool) {
+        if let Some(r) = self.rules.iter_mut().find(|r| r.id == id) {
+            r.disabled = !on;
+            self.rules_changed();
+        }
+    }
+    pub fn replace_rules(&mut self, mut rules: Vec<HighlightRule>) {
+        for rule in &mut rules {
+            self.next_rule += 1;
+            rule.id = self.next_rule;
+        }
+        self.rules = rules;
+        self.rules_changed();
+    }
+    fn rules_changed(&mut self) {
+        let ids: Vec<_> = self
+            .views
+            .iter()
+            .flatten()
+            .filter(|v| v.filters.uses_highlights())
+            .map(|v| v.id)
+            .collect();
+        for id in ids {
+            self.recompute_subtree(id);
+        }
         self.touch();
     }
 
@@ -1249,7 +1339,7 @@ impl Session {
         let plugin_id = self.plugin_id_of(lr.doc);
         self.rules
             .iter()
-            .filter(move |rule| rule.applies_to(lr.doc, plugin_id))
+            .filter(move |rule| !rule.disabled && rule.applies_to(lr.doc, plugin_id))
     }
 
     pub fn plugin_row_style(&self, lr: LineRef) -> RowStyle {
@@ -1393,6 +1483,7 @@ impl Session {
         plugins: &[Arc<dyn LogPlugin>],
     ) -> Bitmap {
         let needs_bookmarks = query.uses_bookmarks();
+        let needs_highlights = query.uses_highlights();
         let scans_text = query.scans_text();
         let mut bits = Bitmap::new(total);
         let mut filled = 0;
@@ -1406,8 +1497,10 @@ impl Session {
             let matched = if doc.bag().is_some() && !scans_text {
                 query.matches_index(&row)
             } else {
+                let text = doc.line_text(line);
                 let ctx = MatchCtx {
-                    text: &doc.line_text(line),
+                    highlighted: needs_highlights && self.rules_for(lr).any(|r| r.is_match(&text)),
+                    text: &text,
                     plugin: plugins[lr.doc as usize].as_ref(),
                     time: doc.time_at(line).unwrap_or(0),
                     bookmarked: needs_bookmarks && self.is_bookmarked(lr),

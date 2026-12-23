@@ -8,10 +8,14 @@ pub struct MatchCtx<'a> {
     pub plugin: &'a dyn LogPlugin,
     pub time: i64,
     pub bookmarked: bool,
+    pub highlighted: bool,
 }
 
 #[derive(Debug, Clone)]
 pub enum Filter {
+    Highlighted,
+    Search(String, crate::matcher::SearchMatcher),
+    Exact(String, String),
     Contains(Needle),
     Regex {
         re: Regex,
@@ -130,6 +134,11 @@ impl Filter {
                 .filter(|time| *time > 0)
                 .is_some_and(|time| *start <= time && time < *end),
             Filter::Bookmarked => cx.bookmarked,
+            Filter::Highlighted => cx.highlighted,
+            Filter::Search(_, matcher) => matcher.is_match(cx.text),
+            Filter::Exact(k, v) => {
+                crate::correlate::inspector_field(cx.plugin, cx.text, k).as_ref() == Some(v)
+            }
             Filter::Id(needle) => crate::correlate::line_has_id(cx.plugin, cx.text, needle.raw()),
             Filter::FieldNum { key, op, value } => cx
                 .plugin
@@ -185,6 +194,9 @@ impl Filter {
                 }
             ),
             Filter::Bookmarked => "bm:".to_string(),
+            Filter::Highlighted => "hl:".into(),
+            Filter::Search(token, _) => format!("\"{token}\""),
+            Filter::Exact(k, v) => exact_term(k, v),
             Filter::Id(needle) => format!("id:{}", needle.raw()),
             Filter::FieldNum { key, op, value } => format!("field:{key}{}{value}", op.token()),
             Filter::Not(f) => format!("!{}", f.describe()),
@@ -264,6 +276,17 @@ impl Query {
         expr_bag(&self.expr, row, cx)
     }
 
+    pub fn uses_highlights(&self) -> bool {
+        fn uses(expr: &Expr) -> bool {
+            match expr {
+                Expr::Atom(Filter::Highlighted) => true,
+                Expr::And(items) | Expr::Or(items) => items.iter().any(uses),
+                Expr::Not(inner) => uses(inner),
+                _ => false,
+            }
+        }
+        uses(&self.expr)
+    }
     pub fn only_atom(&self) -> Option<&Filter> {
         match &self.expr {
             Expr::Atom(filter) => Some(filter),
@@ -513,7 +536,54 @@ impl Tok {
     }
 }
 
+// Keep arbitrary search expressions and exact values safe inside a quoted DSL term.
+fn encode(value: &str) -> String {
+    value
+        .replace('%', "%25")
+        .replace('"', "%22")
+        .replace(')', "%29")
+        .replace('=', "%3D")
+}
+fn decode(value: &str) -> String {
+    value
+        .replace("%3D", "=")
+        .replace("%29", ")")
+        .replace("%22", "\"")
+        .replace("%25", "%")
+}
+pub fn exact_term(k: &str, v: &str) -> String {
+    format!("\"exact:{}={}\"", encode(k), encode(v))
+}
+pub fn search_term(text: &str, opts: crate::matcher::SearchOptions) -> String {
+    let flags = opts.case_sensitive as u8 + 2 * opts.whole_word as u8 + 4 * opts.regex as u8;
+    format!("\"find:{flags}:{}\"", encode(text))
+}
 fn parse_positive(term: &str) -> Result<Filter, String> {
+    if term == "hl:" {
+        return Ok(Filter::Highlighted);
+    }
+    if let Some(payload) = term.strip_prefix("exact:") {
+        let (k, v) = payload.split_once('=').ok_or("需要字段和值")?;
+        return Ok(Filter::Exact(decode(k), decode(v)));
+    }
+    if let Some(payload) = term.strip_prefix("find:") {
+        let (bits, q) = payload.split_once(':').ok_or("缺少查找参数")?;
+        let flags = bits
+            .parse::<u8>()
+            .ok()
+            .filter(|&v| v <= 7)
+            .ok_or("无效查找参数")?;
+        let matcher = crate::matcher::SearchMatcher::build(
+            &decode(q),
+            crate::matcher::SearchOptions {
+                case_sensitive: flags & 1 != 0,
+                whole_word: flags & 2 != 0,
+                regex: flags & 4 != 0,
+            },
+        )?
+        .ok_or("查找内容为空")?;
+        return Ok(Filter::Search(term.into(), matcher));
+    }
     if let Some(pattern) = term
         .strip_prefix("re-s:")
         .or_else(|| term.strip_prefix("re:"))
@@ -581,6 +651,11 @@ fn parse_positive(term: &str) -> Result<Filter, String> {
     if lower == "bm:" || lower == "bookmark" || lower == "bookmarked" {
         return Ok(Filter::Bookmarked);
     }
+    if let Some(rest) = lower.strip_prefix("level:") {
+        return Severity::parse(rest)
+            .map(Filter::Level)
+            .ok_or_else(|| format!("未知日志级别: {rest}"));
+    }
     if let Some(rest) = lower.strip_prefix("level") {
         for op in [">=", "<=", ">", "<", "="] {
             if let Some(value) = rest.strip_prefix(op) {
@@ -626,7 +701,13 @@ fn expr_scans(expr: &Expr) -> bool {
 
 fn filter_scans(filter: &Filter) -> bool {
     match filter {
-        Filter::Contains(_) | Filter::Regex { .. } | Filter::Id(_) | Filter::Bookmarked => true,
+        Filter::Highlighted
+        | Filter::Search(..)
+        | Filter::Exact(..)
+        | Filter::Contains(_)
+        | Filter::Regex { .. }
+        | Filter::Id(_)
+        | Filter::Bookmarked => true,
         Filter::Field { key, exact, .. } => {
             !*exact
                 || !matches!(
@@ -859,6 +940,7 @@ mod tests {
             text,
             plugin,
             time: 0,
+            highlighted: false,
             bookmarked,
         }
     }
@@ -1141,12 +1223,14 @@ mod tests {
             text: "x",
             plugin: &plugin,
             time: day + 10 * 3_600_000_000_000,
+            highlighted: false,
             bookmarked: false,
         }));
         assert!(!filters.matches(&MatchCtx {
             text: "x",
             plugin: &plugin,
             time: day + 10 * 3_600_000_000_000 + 5 * 60_000_000_000,
+            highlighted: false,
             bookmarked: false,
         }));
         let wrap = parse_query("time:23:00:00..01:00:00").unwrap();
@@ -1154,18 +1238,21 @@ mod tests {
             text: "x",
             plugin: &plugin,
             time: day + 23 * 3_600_000_000_000,
+            highlighted: false,
             bookmarked: false,
         }));
         assert!(wrap.matches(&MatchCtx {
             text: "x",
             plugin: &plugin,
             time: day + 30 * 60_000_000_000,
+            highlighted: false,
             bookmarked: false,
         }));
         assert!(!wrap.matches(&MatchCtx {
             text: "x",
             plugin: &plugin,
             time: day + 12 * 3_600_000_000_000,
+            highlighted: false,
             bookmarked: false,
         }));
         let absolute = parse_query("time:2026-10-31T08:00:00..2026-10-31T09:30:00").unwrap();
@@ -1175,12 +1262,14 @@ mod tests {
             text: "x",
             plugin: &plugin,
             time: start,
+            highlighted: false,
             bookmarked: false,
         }));
         assert!(!absolute.matches(&MatchCtx {
             text: "x",
             plugin: &plugin,
             time: outside,
+            highlighted: false,
             bookmarked: false,
         }));
     }

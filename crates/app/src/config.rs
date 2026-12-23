@@ -49,7 +49,11 @@ pub struct TopicPreset {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserState {
     #[serde(default)]
+    pub schemes: Vec<crate::annotations::Scheme>,
+    #[serde(default)]
     pub find_history: Vec<String>,
+    #[serde(default)]
+    pub query_history: Vec<String>,
     #[serde(default)]
     pub presets: Vec<Preset>,
     #[serde(default)]
@@ -81,6 +85,7 @@ pub struct UiPrefs {
     pub theme: Option<String>,
     pub sidebar_open: Option<bool>,
     pub sidebar_width: Option<u16>,
+    pub reading: Option<String>,
     pub analysis_layout: Option<String>,
     pub sidebar_pinned: Option<bool>,
     pub stats_open: Option<bool>,
@@ -109,6 +114,7 @@ fn parse_ui(text: &str) -> UiPrefs {
         match key.trim() {
             "theme" if !value.is_empty() => prefs.theme = Some(value.to_string()),
             "sidebar_width" => prefs.sidebar_width = value.parse().ok(),
+            "reading" => prefs.reading = Some(value.into()),
             "analysis_layout" => prefs.analysis_layout = Some(value.to_owned()),
             "sidebar_pinned" => prefs.sidebar_pinned = parse_bool(value),
             "sidebar" => prefs.sidebar_open = parse_bool(value),
@@ -165,6 +171,9 @@ pub fn save_ui(prefs: &UiPrefs) -> Result<(), String> {
     }
     if let Some(width) = prefs.sidebar_width {
         text.push_str(&format!("sidebar_width={width}\n"));
+    }
+    if let Some(reading) = &prefs.reading {
+        text.push_str(&format!("reading={}\n", reading));
     }
     if let Some(layout) = &prefs.analysis_layout {
         text.push_str(&format!("analysis_layout={}\n", layout));

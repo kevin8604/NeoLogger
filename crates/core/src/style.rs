@@ -77,6 +77,7 @@ impl Matcher {
 
 #[derive(Debug)]
 pub struct HighlightRule {
+    pub disabled: bool,
     pub id: u64,
     pub label: String,
     pub scope: RuleScope,
@@ -96,6 +97,7 @@ impl HighlightRule {
     ) -> Self {
         let needle = needle.into();
         Self {
+            disabled: false,
             id: 0,
             label: label.into(),
             scope,
@@ -116,6 +118,7 @@ impl HighlightRule {
             .case_insensitive(true)
             .build()?;
         Ok(Self {
+            disabled: false,
             id: 0,
             label: label.into(),
             scope,
