@@ -302,6 +302,7 @@ pub const ICON_TOP: char = '\u{E74A}';
 pub const ICON_QUIT: char = '\u{E7E8}';
 pub const ICON_INFO: char = '\u{E946}';
 pub const ICON_LINK: char = '\u{E71B}';
+pub const ICON_HISTORY: char = '\u{E81C}';
 pub const ICON_STATS: char = '\u{E9D2}';
 pub const ICON_THEME: char = '\u{E790}';
 pub const ICON_VIEW: char = '\u{E8FD}';

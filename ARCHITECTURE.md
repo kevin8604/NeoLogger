@@ -366,7 +366,7 @@ ColumnsCache::ensure(view, revision)
 
 过滤栏本身也可收起：`top_bar` 只在 `filter_bar_open` 为真时挂载过滤卡片，隐藏时 `filter_input`、活动视图、过滤结果与书签都不受影响；显示菜单的“过滤栏”复选框调用 `set_filter_bar`，状态提示写入状态栏。隐藏后跟随、换行等开关仍可从显示菜单操作，窗口变窄时收起过滤栏即可消除顶部横向溢出。高亮关键词与颜色选择器随高亮菜单展开，因此顶部不再需要常驻输入行。
 
-工作区侧栏不再是 `SidePanel`，而是 `sidebar_drawer`（app.rs:2834）渲染的 `Order::Middle` 浮层：固定贴在日志区左上角、宽度 318px，覆盖日志而不参与布局，因此收起时日志立即获得全部宽度。开关来自 `F9`、标签行 `◧` 或显示菜单；`sidebar_guard` 保证打开那一帧不会被同一次点击立即关闭，之后点击日志区（背景层）、按 `Esc` 或点 `×` 都会收起，点击浮动窗口/菜单不会误收。统计同样是浮动的 `egui::Window`（`stats_window`，app.rs:2876），可拖动、可缩放、带标题栏关闭按钮，不再占用右侧固定宽度。
+工作区侧栏默认用 `sidebar_drawer` 渲染 `Order::Middle` 浮层，拖动右边缘可调整宽度。用户点「固定」时才在中央日志区之前分配 `SidePanel`，收起后释放全部宽度。侧栏在 MCAP 和文件与书签两个页面间切换。顶部的导航箭头和 MCAP 专用 Topic 按钮复用现有标签行。统计窗口仍为浮窗。
 
 状态栏压缩为单行：`TopBottomPanel::bottom` 上下内边距 2px、文字 10px，右侧“文件 · 标签页 · 规则”改为普通小字而非 chip，整条约 20px。界面开关与主题一起写入 `ui.conf`（`config::UiPrefs`，键为 `theme` / `sidebar` / `stats` / `filter_bar`），启动时在构建界面之前读回；旧文件只有 `theme=` 时其余项取默认值（侧栏关闭、统计关闭、过滤栏展开）。
 
@@ -423,12 +423,13 @@ MCAP <log_ns> <LEVEL> <topic> <schema> <log?> <node> <publish_ns> <stamp_ns> <k:
 | 属性「历史」 | `field:series=<topic>#<field>` | 值变化才新增一行，正文带 `×次数` |
 | 属性「原始」 | `field:series=<topic>#<field>#raw` | 逐条取值，最多 10000 行 |
 
-同一查询已经存在时直接返回那个子视图。属性历史是单独的临时文档，视图挂在原文件的标签下，不写回消息索引，所以行号和书签不动。点按 `header.stamp` 对齐。重载和会话恢复走 `rebuild_mcap_series`，用视图查询把这些投影重建出来。topic、级别、时间和 `field:key>40` 直接查索引；正则和全文搜索才格式化文本。高频通道（约 20 Hz 以上，以及名字里带 `/tf`、`imu`）在树上先显示频率和间隙，不自动展开。右键一行可以在当前合并视图上开「同节点 ±50ms」。
+同一查询已经存在时直接返回那个子视图。属性历史是单独的临时文档，视图挂在原文件的标签下，不写回消息索引，所以行号和书签不动。点按 `header.stamp` 对齐。重载和会话恢复走 `rebuild_mcap_series`，用视图查询把这些投影重建出来。topic、级别、时间和 `field:key>40` 直接查索引；正则和全文搜索才格式化文本。高频通道（约 20 Hz 以上，以及名字里带 `/tf`、`imu`）在树上先显示频率和间隙，不自动展开。右键有时间的行打开时间关联设置，默认半径 50 ms。
 
 ### 4.17 MCAP 一档工作台能力
 
 - **健康摘要**：`McapBag::health()` 只把 Message 计入消息数、Topic/节点集合与首尾时间，Attachment 和 Metadata 单独计数；Chunk 压缩按压缩字段聚合。`complete` 表示 `consumed == bytes.len()`，UI 同时检查 `catalog.error`，因此「完整」是索引是否走到包尾且没有解析错误，不包含逐条 record CRC 校验。
-- **Topic 检索与排序**：`sorted_topics()` 接收查询和 `McapTopicSort`，对克隆出的 Topic 做不区分大小写的名称过滤，再按名称、频率、消息数或最大间隙排序，同值时以名称稳定兜底；不修改 `McapCatalog`。
+- **树形浏览** 位于 `app/src/mcap_tree.rs`。按文档缓存树结构和检索词，只在 `McapBag::generation()` 或排序方式改变时重建。搜索、折叠和收藏变更只更新可见行索引。搜索独立记录临时折叠状态，清空时恢复原有层级。`ScrollArea::show_rows` 只绘制视口附近的固定高度行。收藏项保存在 `user.json`，最近访问及多选状态按文档保留在内存中。
+- **初始视图与导航** 首次选择录包时优先打开非空日志页，附件和元数据单独存在时仍显示全部消息。`app/src/navigation.rs` 维护最多 128 步前进后退记录，关闭视图和源文件重写时剔除失效位置。`session.json` 的可选字段 `positions` 和 `leaves` 保存滚动位置、顶部时间、选中消息与各根视图上次使用的子视图。曲线跳转历史仅保存在本次运行中，记录时钟、字段、缩放、光标和框选范围，复用已有图表数据。
 - **Topic 显示预设**：`topics_query()` 把多个 Topic 转成 `field:topic=...` 的 OR 查询，带空格的 term 整体加引号；`NeoLogApp::open_mcap_topics()` 在文档根视图下调用 `Session::fork_view`。预设独立于普通查询预设，写入 `user.json` 的 `topic_presets`，旧文件通过 `serde(default)` 兼容；每个文档的勾选状态只在运行时按 `DocId` 保存。
 - **按需载荷读取**：`raw_payload()` 对 Message 跳过 22 字节记录头，对 Attachment 解析名字、媒体类型与内容，对 Metadata 返回完整原始记录；Chunk 内消息先取对应解压结果。`McapPayloadKind` 让 UI 只对可读取载荷显示右键入口。Metadata 的文本预览复用 `Session::line_text()` 的可读摘要，Hex 与另存仍使用原始记录。
 - **预览与另存边界**：`payload.rs` 负责 JSON 美化、UTF-8 lossy 解码、按字符截断和 Hex dump；文本最多 200000 字符，Hex 最多 64 KiB。预览不修改载荷，另存始终写完整字节。`export.rs::safe_payload_name()` 剥离目录、控制字符与 Windows 非法字符，并处理保留设备名，附件名不能借此穿越保存目录。
@@ -436,6 +437,10 @@ MCAP <log_ns> <LEVEL> <topic> <schema> <log?> <node> <publish_ns> <stamp_ns> <k:
 
 ### 4.18 MCAP 二档分析工作台
 
+- **分屏** 右侧持有独立的 `ViewId` 与滚动、选择和绘制缓存。两侧根据实际可见行同步。共享祖先的过滤视图通过位图 select 回溯和 count_before 下推，时间重复或缺失时仍能定位原始行。文件和独立投影之间按时间定位。
+- **时间导航** `timeline.rs` 按视图和会话版本分帧计算时间范围与 1024 个统计桶，已排序数据缩放时二分确定扫描区间。导航选区调用 `Session::derive_range`，只复用指定父视图的直接子标签。关联对话框的闭区间会将右端增加 1 ns 转为查询使用的半开区间。全部文件范围取自当前打开的根视图，排除失效和临时文档。
+- **详情与差异** `details.rs` 仅缓存当前记录和基准记录，按物理行与录包代次校验。通过 `payload_prefix` 限制载荷复制，上一条消息通过 Topic 索引查找。对比使用两侧字段路径的并集。完整导出继续走 `raw_payload`。
+- **工作台布局** 三种布局共用一份分析状态，停靠面板在日志中心区之前分配，最大化使用临时浮层。按需打开的面板收起后释放布局空间。偏好写入 `ui.conf`，不改变会话文件格式。无窗口测试用双 Topic 录包覆盖五个分析页、详情切换与固定、关联边界和时间条事件。
 - **纯分析层与物理行锚点**：`core/src/mcap_analysis.rs` 直接读取 `McapBag` 的时间戳、Topic 与数值字段索引，不格式化消息正文。`McapPoint`、`McapTimingPoint`、`McapClockPoint`、`McapEvent`、`McapAnomaly` 都保留 `line`，UI 的跳转最终仍落到 `LineRef { doc, line }`。数值字段 ID 在每条曲线开始时解析一次，避免逐行重复查找字段名；非有限数值不进入曲线。
 - **统一时钟语义**：`McapClock` 支持 HeaderStamp / LogTime / PublishTime。HeaderStamp 与 PublishTime 缺失时回退到 LogTime。偏差页分别计算 `log_time - header.stamp` 与 `log_time - publish_time`，展示 P50/P95/P99、最大绝对偏差和负值数量；前者是数据产生到记录延迟，后者更接近发布到记录延迟，不能直接解释为网络延迟。
 - **曲线组件与联动**：`app/src/chart.rs` 是自绘 egui 组件，不引入图表依赖。多条曲线默认共用值轴，只有开启「各曲线独立归一化」时才分别映射到 0..1；原始阈值在归一化模式下按每条曲线自身的可见值域换算，共享值轴模式则按全局可见值域换算。共享 `Arc<Vec<PlotSeries>>` 数据只在数据对象变化时重建时间索引，稳定帧复用可见范围的 min/max 降采样结果；HeaderStamp 等可能让原始点序非时间有序的情况由索引兜住，最近光标也按时间二分查找。滚轮围绕指针缩放，拖拽平移并限制在数据时间范围，`Shift+拖拽` 框选，单击返回 `PlotAction::Jump(line)`。日志同步使用固定光标，与临时 hover 光标分离。框选结果由 `Session::open_time_range()` 在单个 MCAP 文档根视图下派生半开绝对时间区间，即使存在合并根也不会污染分析时间范围；查询携带选中的 MCAP 时钟并保留到纳秒，避免窄窗口被毫秒格式折叠。

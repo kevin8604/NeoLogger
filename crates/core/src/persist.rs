@@ -26,6 +26,18 @@ pub struct SessionSnapshot {
     /// App-owned cursor, restored by the UI layer.
     #[serde(default)]
     pub active: Vec<ViewId>,
+    #[serde(default)]
+    pub positions: Vec<ViewPosition>,
+    #[serde(default)]
+    pub leaves: Vec<(ViewId, ViewId)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ViewPosition {
+    pub view: ViewId,
+    pub offset: f32,
+    pub top: Option<(usize, i64)>,
+    pub selected: Option<(PathBuf, u32, Option<i64>)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -178,6 +190,8 @@ impl Session {
                 })
                 .collect(),
             active: Vec::new(),
+            positions: Vec::new(),
+            leaves: Vec::new(),
         }
     }
 

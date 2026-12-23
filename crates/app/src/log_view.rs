@@ -192,6 +192,8 @@ pub struct Response {
     /// Action picked from a row's context menu.
     pub action: Option<RowAction>,
     pub scroll_offset: f32,
+    pub top_row: usize,
+    pub bottom_row: usize,
     pub viewport_height: f32,
 }
 
@@ -202,6 +204,7 @@ pub enum RowAction {
     CopyLine(LineRef),
     CopyText(String),
     InspectPayload(LineRef),
+    Details(LineRef),
     ToggleBookmark(LineRef),
     Highlight {
         line: LineRef,
@@ -218,7 +221,7 @@ pub enum RowAction {
         key: String,
         value: String,
     },
-    /// Other topics from the same node, ±50ms around this line.
+    /// Choose a time window, clock and source scope.
     TimeWindow(LineRef),
     GlobalSearch(String),
     ToggleFold(usize),
@@ -695,6 +698,14 @@ pub fn show(
             auto_scroll_drag(ui, &out);
         });
         out.scroll_offset = output.state.offset.y;
+        out.top_row = entries
+            .get((out.scroll_offset / row_h) as usize)
+            .map_or(0, |entry| entry.row);
+        let last = (((out.scroll_offset + output.inner_rect.height()) / row_h).ceil() as usize)
+            .saturating_sub(1);
+        out.bottom_row = entries
+            .get(last.min(entries.len().saturating_sub(1)))
+            .map_or(0, |e| e.row);
         out.viewport_height = output.inner_rect.height();
     } else if opts.wrap {
         let wrap_width = (ui.available_width() - gutter_w - 24.0).max(char_w * 8.0);
@@ -717,6 +728,12 @@ pub fn show(
             auto_scroll_drag(ui, &out);
         });
         out.scroll_offset = output.state.offset.y;
+        out.top_row = wrap_cache.row_at_visual((out.scroll_offset / row_h) as u64);
+        let last = (((out.scroll_offset + output.inner_rect.height()) / row_h).ceil() as usize)
+            .saturating_sub(1);
+        out.bottom_row = wrap_cache
+            .row_at_visual(last as u64)
+            .min(total.saturating_sub(1));
         out.viewport_height = output.inner_rect.height();
     } else if opts.columns {
         columns_cache.ensure(session, view);
@@ -751,6 +768,10 @@ pub fn show(
             auto_scroll_drag(ui, &out);
         });
         out.scroll_offset = output.state.offset.y;
+        out.top_row = (out.scroll_offset / row_h) as usize;
+        let last = (((out.scroll_offset + output.inner_rect.height()) / row_h).ceil() as usize)
+            .saturating_sub(1);
+        out.bottom_row = last.min(total.saturating_sub(1));
         out.viewport_height = output.inner_rect.height();
     } else {
         let mut scroll = egui::ScrollArea::both().auto_shrink([false, false]);
@@ -771,6 +792,10 @@ pub fn show(
             auto_scroll_drag(ui, &out);
         });
         out.scroll_offset = output.state.offset.y;
+        out.top_row = (out.scroll_offset / row_h) as usize;
+        let last = (((out.scroll_offset + output.inner_rect.height()) / row_h).ceil() as usize)
+            .saturating_sub(1);
+        out.bottom_row = last.min(total.saturating_sub(1));
         out.viewport_height = output.inner_rect.height();
     }
     out
@@ -860,6 +885,10 @@ fn row_context_menu(
             .is_some()
         {
             ui.separator();
+            if menu_button(ui, theme::ICON_INFO, "消息详情与对比    F8", true) {
+                out.action = Some(RowAction::Details(lr));
+                ui.close_menu();
+            }
             if menu_button(ui, theme::ICON_INFO, "检视原始载荷…", true) {
                 out.action = Some(RowAction::InspectPayload(lr));
                 ui.close_menu();
@@ -952,15 +981,7 @@ fn row_context_menu(
             .doc(lr.doc)
             .and_then(|doc| doc.time_at(lr.line as usize));
         if stamp.is_some() {
-            let same_node = plugin.field(text, "node").is_some_and(|node| {
-                let node = node.trim();
-                !node.is_empty() && node != "-"
-            });
-            let label = if same_node {
-                "同节点 ±50ms"
-            } else {
-                "前后 ±50ms"
-            };
+            let label = "时间关联…";
             if menu_button(ui, theme::ICON_COMPARE, label, true) {
                 out.action = Some(RowAction::TimeWindow(lr));
                 ui.close_menu();

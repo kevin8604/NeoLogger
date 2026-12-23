@@ -712,23 +712,51 @@ impl Session {
                 .create_doc_view(doc)
                 .ok_or_else(|| "文档不存在，无法派生时间范围".to_string())?,
         };
-        let query = crate::mcap_analysis::time_range_query(start, end, topics, clock);
-        if let Some(existing) = self.find_query(root, &query) {
-            return Ok(existing);
+        self.derive_range(root, start, end, topics, clock, None)
+    }
+
+    /// Derive directly from the requested view, preserving its filters.
+    pub fn derive_range(
+        &mut self,
+        root: ViewId,
+        start: i64,
+        end: i64,
+        topics: &[String],
+        clock: crate::McapClock,
+        node: Option<&str>,
+    ) -> Result<ViewId, String> {
+        if start >= end {
+            return Err("无效的时间范围".into());
+        }
+        let mut query = crate::time_range_query(start, end, topics, clock);
+        let node = node.filter(|n| !n.is_empty() && *n != "-");
+        if let Some(node) = node {
+            query.push(' ');
+            query.push_str(&mcap::field_term("node", node));
+        }
+        let parent = self.view(root).ok_or("视图不存在")?;
+        if let Some(&id) = parent
+            .children
+            .iter()
+            .find(|&&id| self.view(id).is_some_and(|v| v.query == query))
+        {
+            return Ok(id);
         }
         let id = self.fork_view(root, &query)?;
-        let duration = (end.saturating_sub(start) as f64 / 1e9).max(0.001);
-        let title = if topics.is_empty() {
-            format!("时段 · {duration:.3}s")
-        } else {
-            format!("时段 · {} Topic · {duration:.3}s", topics.len())
+        let duration = end.saturating_sub(start) as f64 / 1e9;
+        let scope = match node {
+            Some(n) => format!(" · {n}"),
+            None if !topics.is_empty() => format!(" · {} Topic", topics.len()),
+            _ => String::new(),
         };
-        self.set_view_meta(id, &title, "绝对时间范围内的消息");
+        self.set_view_meta(
+            id,
+            &format!("时段{scope} · {duration:.3}s"),
+            "绝对时间范围内的消息",
+        );
         Ok(id)
     }
 
-    /// A sub-tab of the merged view, or of the bag itself, covering ±50ms
-    /// around a line and the other topics published by the same node.
     pub fn open_time_window(
         &mut self,
         doc: DocId,
@@ -736,29 +764,33 @@ impl Session {
         end: i64,
         node: Option<&str>,
     ) -> Result<ViewId, String> {
-        let root = self
-            .host_root(doc)
-            .ok_or_else(|| "没有可以挂时间窗的视图".to_string())?;
-        let mut query = format!(
-            "\"time:{}..{}\"",
-            crate::time::format_ts(start),
-            crate::time::format_ts(end)
-        );
-        let node = node.filter(|node| !node.is_empty() && *node != "-");
-        if let Some(node) = node {
-            query.push(' ');
-            query.push_str(&mcap::field_term("node", node));
+        let root = self.host_root(doc).ok_or("没有可以挂时间窗的视图")?;
+        self.derive_range(root, start, end, &[], crate::McapClock::LogTime, node)
+    }
+
+    /// Ignore closed files, unavailable placeholders and synthetic histories.
+    pub fn all_files_root(&mut self) -> Result<ViewId, String> {
+        let ids: Vec<_> = self
+            .roots
+            .iter()
+            .flat_map(|&r| self.view_docs(r))
+            .filter(|&d| self.doc(d).is_some_and(|d| !d.missing && !d.ephemeral))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if let [doc] = ids.as_slice() {
+            return self
+                .doc_root(*doc)
+                .or_else(|| self.create_doc_view(*doc))
+                .ok_or_else(|| "没有可用的文件".into());
         }
-        if let Some(existing) = self.find_query(root, &query) {
-            return Ok(existing);
+        if let Some(&root) = self.roots.iter().find(|&&r| {
+            self.view(r)
+                .is_some_and(|v| v.query.is_empty() && matches!(&v.base,Base::Merged(d) if d==&ids))
+        }) {
+            return Ok(root);
         }
-        let id = self.fork_view(root, &query)?;
-        let title = match node {
-            Some(node) => format!("±50ms {node}"),
-            None => "±50ms".to_string(),
-        };
-        self.set_view_meta(id, &title, "同一时刻的其他 topic");
-        Ok(id)
+        self.create_merged_view(&ids, "时间关联 · 全部文件")
     }
 
     fn doc_root(&self, doc: DocId) -> Option<ViewId> {
@@ -1546,6 +1578,31 @@ mod tests {
         assert!(lines[0].contains("10:00:00"));
         assert!(lines[1].contains("10:00:01"));
         assert!(lines[5].contains("10:00:05"));
+    }
+
+    #[test]
+    fn all_open_files_range_keeps_nanoseconds_and_parent_filters() {
+        let mut s = session();
+        for path in ["a", "b"] {
+            let d = s.open_text(path, if path == "a" { LOG_A } else { LOG_B });
+            s.create_doc_view(d).unwrap();
+        }
+        s.open_text("closed", LOG_A);
+        let root = s.all_files_root().unwrap();
+        assert_eq!(s.visible_len(root), 6);
+        assert_eq!(s.all_files_root().unwrap(), root);
+        let t = crate::time::parse_instant("2026-10-31 10:00:02").unwrap();
+        let clock = crate::McapClock::LogTime;
+        let exact = s.derive_range(root, t, t + 1, &[], clock, None).unwrap();
+        assert_eq!(s.visible_len(exact), 1);
+        let sub = s
+            .derive_range(exact, t - 1_000_000_000, t + 1, &[], clock, None)
+            .unwrap();
+        assert_eq!(s.visible_len(sub), 1);
+        let all = s
+            .derive_range(root, t - 1_000_000_000, t + 1, &[], clock, None)
+            .unwrap();
+        assert_eq!(s.visible_len(all), 2);
     }
 
     #[test]

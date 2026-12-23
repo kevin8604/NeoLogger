@@ -369,6 +369,8 @@ fn show_impl(
     };
     if scroll != 0.0 {
         if let Some(pointer) = response.hover_pos().filter(|pos| plot_rect.contains(*pos)) {
+            // The dock also scrolls. A wheel event over the plot belongs to zoom.
+            ui.input_mut(|i| i.smooth_scroll_delta.y = 0.);
             let ratio = (pointer.x - plot_rect.left()) / plot_rect.width();
             let factor = (scroll * 0.002).exp().clamp(0.05, 20.0);
             axis = zoom_axis(axis, full_axis.start, full_axis.end, ratio, factor as f64);

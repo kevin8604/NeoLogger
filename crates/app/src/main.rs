@@ -4,13 +4,18 @@ mod app;
 mod chart;
 mod config;
 mod demo;
+mod details;
 mod export;
 mod loader;
 mod log_view;
 mod mcap_analysis;
+mod mcap_tree;
+mod navigation;
 mod payload;
+mod related;
 mod stats;
 mod theme;
+mod timeline;
 
 fn main() -> eframe::Result<()> {
     leave_parent_console();
@@ -122,3 +127,6 @@ mod win_console {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 }
+
+#[cfg(test)]
+mod test_bag;

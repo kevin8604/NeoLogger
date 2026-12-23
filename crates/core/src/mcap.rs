@@ -585,7 +585,32 @@ impl McapBag {
         }
     }
 
+    /// The Topic index is ordered by header stamp (recording time fallback), then line ID.
+    pub fn previous_message(&self, index: usize) -> Option<usize> {
+        if self.payload_kind(index)? != McapPayloadKind::Message {
+            return None;
+        }
+        let ids = self.topic_lines.get(self.topic(index))?;
+        let key = (self.slots[index].order(), index);
+        let pos = ids.partition_point(|&id| (self.slots[id as usize].order(), id as usize) < key);
+        ids[..pos]
+            .iter()
+            .rev()
+            .map(|&i| i as usize)
+            .find(|&i| self.payload_kind(i) == Some(McapPayloadKind::Message))
+    }
+
     pub fn raw_payload(&self, index: usize) -> Result<McapPayload, String> {
+        self.payload_prefix(index, usize::MAX)
+            .map(|(payload, _)| payload)
+    }
+
+    /// Copy only the requested preview, including for large images and attachments.
+    pub fn payload_prefix(
+        &self,
+        index: usize,
+        limit: usize,
+    ) -> Result<(McapPayload, usize), String> {
         let slot = self
             .slots
             .get(index)
@@ -593,29 +618,38 @@ impl McapBag {
         self.with_record(index, |record| match slot.loc {
             Loc::MessageFile { .. } | Loc::MessageChunk { .. } | Loc::Indexed { .. } => {
                 let payload = message_payload(record).ok_or_else(|| "消息头不完整".to_string())?;
-                Ok(McapPayload {
-                    kind: McapPayloadKind::Message,
-                    name: self.topic(index).to_string(),
-                    media_type: self.schema_name(index).to_string(),
-                    data: payload.to_vec(),
-                })
+                Ok((
+                    McapPayload {
+                        kind: McapPayloadKind::Message,
+                        name: self.topic(index).to_string(),
+                        media_type: self.schema_name(index).to_string(),
+                        data: payload[..limit.min(payload.len())].to_vec(),
+                    },
+                    payload.len(),
+                ))
             }
             Loc::Attachment { .. } => {
                 let (_, name, media_type, data) =
                     attachment_parts(record).ok_or_else(|| "附件记录不完整".to_string())?;
-                Ok(McapPayload {
-                    kind: McapPayloadKind::Attachment,
-                    name,
-                    media_type,
-                    data: data.to_vec(),
-                })
+                Ok((
+                    McapPayload {
+                        kind: McapPayloadKind::Attachment,
+                        name,
+                        media_type,
+                        data: data[..limit.min(data.len())].to_vec(),
+                    },
+                    data.len(),
+                ))
             }
-            Loc::Metadata { .. } => Ok(McapPayload {
-                kind: McapPayloadKind::Metadata,
-                name: self.topic(index).to_string(),
-                media_type: "application/x-mcap-metadata".to_string(),
-                data: record.to_vec(),
-            }),
+            Loc::Metadata { .. } => Ok((
+                McapPayload {
+                    kind: McapPayloadKind::Metadata,
+                    name: self.topic(index).to_string(),
+                    media_type: "application/x-mcap-metadata".to_string(),
+                    data: record[..limit.min(record.len())].to_vec(),
+                },
+                record.len(),
+            )),
             Loc::Note(_) => unreachable!(),
         })?
     }
@@ -1632,6 +1666,27 @@ pub(crate) fn field_term(key: &str, value: &str) -> String {
     } else {
         term
     }
+}
+
+/// Match the same tokens that the MCAP display plugin exposes. Use an
+/// anchored field-list match for values that the query grammar cannot quote.
+pub fn property_query(topic: &str, field: &str, value: &str) -> String {
+    let field = sanitize_token(field);
+    let value = sanitize_token(value);
+    let scope = field_term("topic", topic);
+    if !value.is_empty()
+        && !value.starts_with('=')
+        && !value.ends_with(')')
+        && !field.contains(['=', '~'])
+        && !field.contains(['"', '<', '>'])
+        && !value.contains(['"', '<', '>'])
+    {
+        return format!("{scope} {}", field_term(&field, &value));
+    }
+    let token = regex::escape(&format!("{field}:{value}"))
+        .replace('"', r"\x22")
+        .replace(' ', r"\x20");
+    format!(r#"{scope} "re-s:^MCAP\t(?:[^\t]*\t){{8}}(?:[^\t]*;)?{token}(?:;|\t)""#)
 }
 
 pub fn topics_query(topics: &[String]) -> String {
@@ -2924,6 +2979,19 @@ mod tests {
         assert_eq!(health.last_ns, 3_000_000_000);
         assert!(health.complete);
         assert!(health.error.is_none());
+    }
+
+    #[test]
+    fn bounded_previews_and_previous_message_use_topic_index() {
+        let bag = decode(&analysis_bag()).bag;
+        assert_eq!(bag.previous_message(0), None);
+        assert_eq!(bag.previous_message(3), None);
+        assert_eq!(bag.previous_message(4), Some(3));
+        let all = bag.raw_payload(2).unwrap();
+        let (preview, len) = bag.payload_prefix(2, 5).unwrap();
+        assert_eq!(len, all.data.len());
+        assert_eq!(preview.data, &all.data[..5]);
+        assert!(bag.payload_prefix(bag.len(), 2).is_err());
     }
 
     #[test]

@@ -108,7 +108,23 @@ struct CorrelationState {
     view: Option<(i64, i64)>,
 }
 
+#[derive(Clone)]
+pub struct Bookmark {
+    doc: DocId,
+    tab: Tab,
+    clock: McapClock,
+    selected: Vec<SeriesKey>,
+    topic: String,
+    field: String,
+    timing_topic: String,
+    correlation_topics: Vec<String>,
+    view: Option<(i64, i64)>,
+    range: Option<(i64, i64)>,
+    cursor: Option<(i64, usize)>,
+}
+
 pub enum AnalysisAction {
+    Drop(crate::mcap_tree::Curves),
     Jump(LineRef),
     OpenRange {
         doc: DocId,
@@ -119,7 +135,39 @@ pub enum AnalysisAction {
     },
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Dock {
+    #[default]
+    Bottom,
+    Right,
+    Float,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PanelLayout {
+    mode: Dock,
+    bottom: u16,
+    right: u16,
+    width: u16,
+    height: u16,
+}
+impl Default for PanelLayout {
+    fn default() -> Self {
+        Self {
+            mode: Dock::Bottom,
+            bottom: 304,
+            right: 430,
+            width: 980,
+            height: 720,
+        }
+    }
+}
+
 pub struct AnalysisState {
+    pub layout: PanelLayout,
+    expanded: bool,
+    plot_height: f32,
     open: bool,
     doc: Option<DocId>,
     tab: Tab,
@@ -154,6 +202,9 @@ impl Default for AnalysisState {
     fn default() -> Self {
         Self {
             open: false,
+            layout: PanelLayout::default(),
+            expanded: false,
+            plot_height: 330.,
             doc: None,
             tab: Tab::Curves,
             clock: McapClock::HeaderStamp,
@@ -186,6 +237,25 @@ impl Default for AnalysisState {
 }
 
 impl AnalysisState {
+    pub fn with_layout(layout: PanelLayout) -> Self {
+        Self {
+            layout,
+            ..Self::default()
+        }
+    }
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+    pub fn collapse(&mut self) {
+        self.open = false;
+        self.expanded = false;
+    }
+    pub fn reveal_log(&mut self) {
+        self.expanded = false;
+        if self.layout.mode == Dock::Float {
+            self.open = false;
+        }
+    }
     pub fn open_for(&mut self, doc: DocId) {
         if self.doc != Some(doc) {
             self.doc = Some(doc);
@@ -203,6 +273,106 @@ impl AnalysisState {
             self.needs_seed = true;
         }
         self.open = true;
+    }
+
+    pub fn open_fields(
+        &mut self,
+        request: crate::mcap_tree::Curves,
+        add: bool,
+        anomalies: bool,
+    ) -> String {
+        if request.fields.is_empty() {
+            return "请选择数值属性".into();
+        }
+        self.open_for(request.doc);
+        self.needs_seed = false;
+        self.tab = if anomalies {
+            Tab::Anomalies
+        } else {
+            Tab::Curves
+        };
+        if !add {
+            self.selected.clear();
+            self.curve = chart::ChartState::default();
+            self.last_log_line = None;
+        }
+        for (topic, field) in request.fields {
+            let key = SeriesKey { topic, field };
+            if !self.selected.contains(&key) {
+                if self.selected.len() >= COLORS.len() {
+                    return "最多同时显示 8 条曲线".into();
+                }
+                self.selected.push(key.clone());
+            }
+            self.topic = key.topic;
+            self.field = key.field;
+        }
+        self.timing_topic = self.topic.clone();
+        if self.correlation_topics.is_empty() {
+            self.correlation_topics.push(self.topic.clone());
+        }
+        format!("已选择 {} 条曲线", self.selected.len())
+    }
+
+    pub fn bookmark(&self) -> Option<Bookmark> {
+        if !self.open {
+            return None;
+        }
+        let plot = match self.tab {
+            Tab::Frequency => &self.frequency,
+            Tab::Clock => &self.bias,
+            _ => &self.curve,
+        };
+        Some(Bookmark {
+            doc: self.doc?,
+            tab: self.tab,
+            clock: self.clock,
+            selected: self.selected.clone(),
+            topic: self.topic.clone(),
+            field: self.field.clone(),
+            timing_topic: self.timing_topic.clone(),
+            correlation_topics: self.correlation_topics.clone(),
+            view: if self.tab == Tab::Correlation {
+                self.correlation.view
+            } else {
+                plot.view
+            },
+            range: plot.selection,
+            cursor: plot.cursor_ns.zip(plot.cursor_line),
+        })
+    }
+
+    pub fn restore(&mut self, bookmark: Option<Bookmark>, selected: Option<LineRef>) {
+        let Some(b) = bookmark else {
+            self.collapse();
+            return;
+        };
+        self.open_for(b.doc);
+        self.set_clock(b.clock);
+        self.needs_seed = false;
+        self.tab = b.tab;
+        self.topic = b.topic;
+        self.field = b.field;
+        self.timing_topic = b.timing_topic;
+        self.selected = b.selected;
+        self.correlation_topics = b.correlation_topics;
+        self.last_log_line = selected;
+        if b.tab == Tab::Correlation {
+            self.correlation.view = b.view;
+            return;
+        }
+        let plot = match b.tab {
+            Tab::Frequency => &mut self.frequency,
+            Tab::Clock => &mut self.bias,
+            _ => &mut self.curve,
+        };
+        plot.view = b.view;
+        plot.selection = b.range;
+        if let Some((time, line)) = b.cursor {
+            plot.set_cursor(time, line);
+        } else {
+            plot.clear_cursor();
+        }
     }
 
     fn set_clock(&mut self, clock: McapClock) {
@@ -239,38 +409,159 @@ impl AnalysisState {
             return Vec::new();
         }
         let mut actions = Vec::new();
-        let mut open = self.open;
-        egui::Window::new("MCAP 分析工作台")
-            .open(&mut open)
-            .default_size([980.0, 720.0])
-            .min_size([720.0, 520.0])
-            .show(ctx, |ui| {
-                self.doc_selector(ui, session);
-                ui.horizontal(|ui| {
-                    for (tab, label) in [
-                        (Tab::Curves, "时序曲线"),
-                        (Tab::Frequency, "频率诊断"),
-                        (Tab::Correlation, "跨 Topic 关联"),
-                        (Tab::Clock, "时间偏差"),
-                        (Tab::Anomalies, "规则异常"),
-                    ] {
-                        if ui.selectable_label(self.tab == tab, label).clicked() {
-                            self.tab = tab;
-                        }
+        let area = ctx.available_rect();
+        // Avoid a second right-hand pane squeezing the log out of narrow windows.
+        // The preferred docking side is restored when there is room again.
+        let narrow = self.layout.mode == Dock::Right && area.width() < 740.;
+        let mode = if narrow {
+            Dock::Bottom
+        } else {
+            self.layout.mode
+        };
+        let previous = self.layout;
+        let expanded = self.expanded;
+        let mut close = false;
+        let mut content = |ui: &mut Ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(false, "MCAP 分析")
+                    .on_hover_text("双击最大化或还原")
+                    .double_clicked()
+                {
+                    self.expanded = !expanded;
+                }
+                for (dock, label) in [
+                    (Dock::Bottom, "底部"),
+                    (Dock::Right, "右侧"),
+                    (Dock::Float, "浮窗"),
+                ] {
+                    if ui.selectable_label(mode == dock, label).clicked() {
+                        self.layout.mode = dock;
+                        self.expanded = false;
                     }
-                });
-                ui.separator();
-                self.ensure_data(session);
-                self.sync_log_cursor(session, selected_line);
-                match self.tab {
-                    Tab::Curves => self.curves(ui, session, &mut actions),
-                    Tab::Frequency => self.frequency_view(ui, session, &mut actions),
-                    Tab::Correlation => self.correlation_view(ui, session, &mut actions),
-                    Tab::Clock => self.clock_view(ui, session, &mut actions),
-                    Tab::Anomalies => self.anomalies_view(ui, session, &mut actions),
+                }
+                if ui
+                    .small_button(if expanded { "还原" } else { "最大化" })
+                    .clicked()
+                {
+                    self.expanded = !expanded;
+                }
+                close = ui.small_button("收起").on_hover_text("F7").clicked();
+                if narrow && !expanded {
+                    ui.weak("宽度不足，暂靠底部");
                 }
             });
-        self.open = open;
+            let compact = !expanded && mode != Dock::Float;
+            self.plot_height = if compact {
+                (ui.available_height() - 117.).clamp(110., 360.)
+            } else {
+                (ui.available_height() - 230.).clamp(170., 650.)
+            };
+            egui::ScrollArea::both()
+                .id_salt("analysis-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.clip_rect().width().max(240.) - 12.);
+                    ui.horizontal_wrapped(|ui| {
+                        self.doc_selector(ui, session);
+                        for (tab, label) in [
+                            (Tab::Curves, "时序曲线"),
+                            (Tab::Frequency, "频率诊断"),
+                            (Tab::Correlation, "跨 Topic 关联"),
+                            (Tab::Clock, "时间偏差"),
+                            (Tab::Anomalies, "规则异常"),
+                        ] {
+                            if ui.selectable_label(self.tab == tab, label).clicked() {
+                                self.tab = tab;
+                            }
+                        }
+                    });
+                    self.ensure_data(session);
+                    self.sync_log_cursor(session, selected_line);
+                    match self.tab {
+                        Tab::Curves => self.curves(ui, session, &mut actions),
+                        Tab::Frequency => self.frequency_view(ui, session, &mut actions),
+                        Tab::Correlation => self.correlation_view(ui, session, &mut actions),
+                        Tab::Clock => self.clock_view(ui, session, &mut actions),
+                        Tab::Anomalies => self.anomalies_view(ui, session, &mut actions),
+                    }
+                });
+        };
+        let response = if expanded {
+            egui::Window::new("分析最大化")
+                .title_bar(false)
+                .fixed_rect(area.shrink(8f32.min(area.width().min(area.height()).max(0.) / 4.)))
+                .movable(false)
+                .resizable(false)
+                .show(ctx, &mut content)
+                .map(|w| w.response)
+        } else {
+            match mode {
+                Dock::Bottom => {
+                    let max = (area.height() * 0.55).max(1.);
+                    Some(
+                        egui::TopBottomPanel::bottom("analysis-bottom")
+                            .resizable(true)
+                            .default_height((previous.bottom as f32).min(max))
+                            .height_range(120f32.min(max)..=max)
+                            .show(ctx, &mut content)
+                            .response,
+                    )
+                }
+                Dock::Right => {
+                    let max = (area.width() * 0.48).max(1.);
+                    Some(
+                        egui::SidePanel::right("analysis-right")
+                            .resizable(true)
+                            .default_width((previous.right as f32).min(max))
+                            .width_range(300f32.min(max)..=max)
+                            .show(ctx, &mut content)
+                            .response,
+                    )
+                }
+                Dock::Float => egui::Window::new("MCAP 分析工作台")
+                    .title_bar(false)
+                    .default_size([
+                        previous.width.clamp(320, 4000) as f32,
+                        previous.height.clamp(180, 3000) as f32,
+                    ])
+                    .min_size([290., 160.])
+                    .show(ctx, &mut content)
+                    .map(|w| w.response),
+            }
+        };
+        if let Some(response) = response {
+            if !expanded && !narrow && !ctx.input(|i| i.pointer.any_down()) {
+                match mode {
+                    Dock::Bottom => self.layout.bottom = response.rect.height().round() as u16,
+                    Dock::Right => self.layout.right = response.rect.width().round() as u16,
+                    Dock::Float => {
+                        self.layout.width = (response.rect.width()
+                            - 2. * ctx.style().spacing.window_margin.left)
+                            .round() as u16;
+                        self.layout.height = (response.rect.height()
+                            - 2. * ctx.style().spacing.window_margin.top)
+                            .round() as u16;
+                    }
+                }
+            }
+            if response
+                .dnd_hover_payload::<crate::mcap_tree::Curves>()
+                .is_some()
+            {
+                ctx.layer_painter(response.layer_id).rect_stroke(
+                    response.rect,
+                    5.,
+                    egui::Stroke::new(2.0_f32, theme::p().accent),
+                );
+            }
+            if let Some(payload) = response.dnd_release_payload::<crate::mcap_tree::Curves>() {
+                actions.push(AnalysisAction::Drop((*payload).clone()));
+            }
+        }
+        if close {
+            self.collapse();
+        }
         actions
     }
 
@@ -328,6 +619,7 @@ impl AnalysisState {
         }
         for topic in topics {
             if let Some(prop) = topic.props.iter().find(|prop| prop.numeric) {
+                self.topic = topic.name.clone();
                 self.field = prop.path.clone();
                 self.selected.push(SeriesKey {
                     topic: topic.name.clone(),
@@ -379,8 +671,14 @@ impl AnalysisState {
 
     fn curves(&mut self, ui: &mut Ui, session: &Session, actions: &mut Vec<AnalysisAction>) {
         self.ensure_data(session);
-        self.series_controls(ui);
-        ui.horizontal(|ui| {
+        if self.expanded || self.layout.mode == Dock::Float || self.selected.is_empty() {
+            self.series_controls(ui);
+        } else {
+            ui.collapsing(format!("曲线设置 ({})", self.selected.len()), |ui| {
+                self.series_controls(ui)
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
             ui.label("时间轴");
             egui::ComboBox::from_id_salt("mcap-analysis-clock")
                 .selected_text(clock_label(self.clock))
@@ -424,7 +722,7 @@ impl AnalysisState {
         let options = chart::PlotOptions {
             threshold: parse_optional_f64(&self.threshold),
             normalize: self.normalize,
-            height: 330.0,
+            height: self.plot_height,
         };
         let action = self
             .data
@@ -439,7 +737,7 @@ impl AnalysisState {
             }
         }
         if let Some((start, end)) = self.curve.selection {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
                     "已框选 {} → {}（{:.3}s）",
                     format_ts(start),
@@ -499,7 +797,7 @@ impl AnalysisState {
         if !fields.iter().any(|field| field == &self.field) {
             self.field = fields.first().cloned().unwrap_or_default();
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("mcap-analysis-series-topic")
                 .selected_text(&self.topic)
                 .width(260.0)
@@ -550,7 +848,7 @@ impl AnalysisState {
         });
         let mut remove = None;
         for (index, key) in self.selected.iter().enumerate() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("●").color(COLORS[index % COLORS.len()]));
                 ui.label(RichText::new(format!("{} · {}", key.topic, key.field)).size(11.5));
                 if ui.small_button("移除").clicked() {
@@ -577,7 +875,7 @@ impl AnalysisState {
         if !topics.iter().any(|topic| topic == &self.timing_topic) {
             self.timing_topic = topics.first().cloned().unwrap_or_default();
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Topic");
             egui::ComboBox::from_id_salt("mcap-frequency-topic")
                 .selected_text(&self.timing_topic)
@@ -652,7 +950,7 @@ impl AnalysisState {
         let options = chart::PlotOptions {
             threshold: None,
             normalize: false,
-            height: 260.0,
+            height: self.plot_height,
         };
         if let Some(chart::PlotAction::Jump(line)) = self.data.as_ref().and_then(|data| {
             chart::show_shared(ui, &data.frequency_plot, &mut self.frequency, options)
@@ -727,7 +1025,7 @@ impl AnalysisState {
                     }
                 }
             });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("关联窗口");
             ui.add(egui::TextEdit::singleline(&mut self.correlation_window_ms).desired_width(70.0));
             ui.label("ms");
@@ -770,7 +1068,7 @@ impl AnalysisState {
                 self.correlation.center.unwrap(),
                 window,
             );
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
                     "事件 {} · {} · {} · 关联 {} 条",
                     center.line + 1,
@@ -835,7 +1133,7 @@ impl AnalysisState {
         if !topics.iter().any(|topic| topic == &self.timing_topic) {
             self.timing_topic = topics.first().cloned().unwrap_or_default();
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Topic");
             egui::ComboBox::from_id_salt("mcap-clock-topic")
                 .selected_text(&self.timing_topic)
@@ -929,7 +1227,7 @@ impl AnalysisState {
         let options = chart::PlotOptions {
             threshold: parse_optional_f64(&self.bias_threshold_ms),
             normalize: false,
-            height: 220.0,
+            height: self.plot_height,
         };
         if let Some(chart::PlotAction::Jump(line)) = self
             .data
@@ -1032,7 +1330,13 @@ impl AnalysisState {
         session: &Session,
         actions: &mut Vec<AnalysisAction>,
     ) {
-        self.series_controls(ui);
+        if self.expanded || self.layout.mode == Dock::Float || self.selected.is_empty() {
+            self.series_controls(ui);
+        } else {
+            ui.collapsing(format!("曲线设置 ({})", self.selected.len()), |ui| {
+                self.series_controls(ui)
+            });
+        }
         ui.label(
             RichText::new("规则应用到上方已选数值字段；间隔与周期规则按 Topic 去重。")
                 .size(10.5)
@@ -1728,6 +2032,36 @@ mod tests {
     use super::*;
     use neolog_core::{McapEvent, Severity};
 
+    #[test]
+    fn tree_charts_replace_append_and_restore_without_default_seeding() {
+        let mut state = AnalysisState::default();
+        let request = |doc, field: &str| crate::mcap_tree::Curves {
+            doc,
+            fields: vec![("/imu".into(), field.into())],
+        };
+        state.open_fields(request(1, "x"), false, false);
+        state.open_fields(request(1, "y"), true, false);
+        state.open_fields(request(1, "y"), true, false);
+        assert!(!state.needs_seed);
+        assert_eq!(state.selected.len(), 2);
+        state.curve.view = Some((20, 40));
+        state.curve.selection = Some((21, 30));
+        state.curve.set_cursor(24, 7);
+        let saved = state.bookmark();
+        state.open_fields(request(2, "z"), true, true);
+        assert_eq!(state.selected.len(), 1);
+        assert_eq!(state.tab, Tab::Anomalies);
+        state.restore(saved, None);
+        assert_eq!(state.doc, Some(1));
+        assert_eq!(state.tab, Tab::Curves);
+        assert_eq!(state.selected.len(), 2);
+        assert_eq!(state.curve.view, Some((20, 40)));
+        assert_eq!(state.curve.selection, Some((21, 30)));
+        assert_eq!(state.curve.cursor_line, Some(7));
+        state.restore(None, None);
+        assert!(!state.open);
+    }
+
     fn empty_dataset(key: DatasetKey) -> Dataset {
         Dataset {
             key,
@@ -2059,5 +2393,52 @@ mod tests {
         assert_eq!(format_duration(1_500_000_000), "1.500s");
         assert_eq!(format_duration(250_000_000), "250.000ms");
         assert_eq!(format_duration(999), "999ns");
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    #[test]
+    fn docked_pages_keep_log_space_and_restore_state() {
+        let s = crate::test_bag::session("panels");
+        let ctx = egui::Context::default();
+        let mut state = AnalysisState::default();
+        state.open_for(0);
+        for mode in [Dock::Bottom, Dock::Right, Dock::Float] {
+            state.layout.mode = mode;
+            for tab in [
+                Tab::Curves,
+                Tab::Clock,
+                Tab::Frequency,
+                Tab::Anomalies,
+                Tab::Correlation,
+            ] {
+                state.tab = tab;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960., 600.),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    state.show(ctx, &s, Some(LineRef::new(0, 1)));
+                    let space = ctx.available_rect();
+                    assert!(space.width() >= 470. && space.height() >= 250., "{space:?}");
+                });
+                assert!(state.is_open());
+            }
+            state.expanded = true;
+            let _ = ctx.run(Default::default(), |ctx| {
+                state.show(ctx, &s, None);
+            });
+            state.reveal_log();
+            assert_eq!(state.is_open(), mode != Dock::Float);
+            state.open_for(0);
+        }
+        let layout: PanelLayout =
+            serde_json::from_str(&serde_json::to_string(&state.layout).unwrap()).unwrap();
+        assert!(layout == state.layout);
     }
 }

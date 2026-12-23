@@ -54,6 +54,8 @@ pub struct UserState {
     pub presets: Vec<Preset>,
     #[serde(default)]
     pub topic_presets: Vec<TopicPreset>,
+    #[serde(default)]
+    pub mcap_favorites: Vec<crate::mcap_tree::Item>,
 }
 
 pub fn load_user() -> UserState {
@@ -78,6 +80,9 @@ pub fn save_user(state: &UserState) -> Result<(), String> {
 pub struct UiPrefs {
     pub theme: Option<String>,
     pub sidebar_open: Option<bool>,
+    pub sidebar_width: Option<u16>,
+    pub analysis_layout: Option<String>,
+    pub sidebar_pinned: Option<bool>,
     pub stats_open: Option<bool>,
     pub filter_bar_open: Option<bool>,
     pub warn_bg: Option<Rgb>,
@@ -103,6 +108,9 @@ fn parse_ui(text: &str) -> UiPrefs {
         let value = value.trim();
         match key.trim() {
             "theme" if !value.is_empty() => prefs.theme = Some(value.to_string()),
+            "sidebar_width" => prefs.sidebar_width = value.parse().ok(),
+            "analysis_layout" => prefs.analysis_layout = Some(value.to_owned()),
+            "sidebar_pinned" => prefs.sidebar_pinned = parse_bool(value),
             "sidebar" => prefs.sidebar_open = parse_bool(value),
             "stats" => prefs.stats_open = parse_bool(value),
             "filter_bar" => prefs.filter_bar_open = parse_bool(value),
@@ -155,6 +163,15 @@ pub fn save_ui(prefs: &UiPrefs) -> Result<(), String> {
     if let Some(open) = prefs.sidebar_open {
         text.push_str(&format!("sidebar={}\n", open as u8));
     }
+    if let Some(width) = prefs.sidebar_width {
+        text.push_str(&format!("sidebar_width={width}\n"));
+    }
+    if let Some(layout) = &prefs.analysis_layout {
+        text.push_str(&format!("analysis_layout={}\n", layout));
+    }
+    if let Some(pin) = prefs.sidebar_pinned {
+        text.push_str(&format!("sidebar_pinned={}\n", pin as u8));
+    }
     if let Some(open) = prefs.stats_open {
         text.push_str(&format!("stats={}\n", open as u8));
     }
@@ -180,8 +197,13 @@ mod tests {
             serde_json::from_str("{\"find_history\":[\"boom\"],\"presets\":[]}").unwrap();
         assert_eq!(legacy.find_history, ["boom"]);
         assert!(legacy.topic_presets.is_empty());
+        assert!(legacy.mcap_favorites.is_empty());
 
         let state = UserState {
+            mcap_favorites: vec![crate::mcap_tree::Item::Field(
+                "/vehicle".into(),
+                "speed".into(),
+            )],
             topic_presets: vec![TopicPreset {
                 name: "驾驶".into(),
                 topics: vec!["/imu".into(), "/camera/image".into()],
