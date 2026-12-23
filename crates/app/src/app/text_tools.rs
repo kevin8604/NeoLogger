@@ -189,14 +189,9 @@ impl NeoLogApp {
                 q,
                 self.active.last() != Some(&v) && self.side_view == Some(v),
             ),
-            Action::Named(q, title) => match self.session.fork_view(v, &q) {
-                Ok(child) => {
-                    self.session
-                        .set_view_meta(child, &truncate_chars(&title, 40), &title);
-                    self.set_active_path(self.session.view_path(child));
-                }
-                Err(e) => self.status = e,
-            },
+            Action::Named(q, title) => {
+                self.start_edit(Edit::Named(v, q, truncate_chars(&title, 40), title, false))
+            }
             Action::History(key, chart) => {
                 if self.active.last() != Some(&v) {
                     self.set_active_path(self.session.view_path(v));
@@ -217,36 +212,19 @@ impl NeoLogApp {
             }
             Action::ResultsView => {
                 let q = neolog_core::filter::search_term(&self.find_input, self.find_options);
-                match self.session.fork_view(v, &q) {
-                    Ok(child) => {
-                        self.session.set_view_meta(
-                            child,
-                            &format!("查找 {}", truncate_chars(&self.find_input, 32)),
-                            &self.find_input,
-                        );
-                        self.set_active_path(self.session.view_path(child));
-                        self.workbench.open = false;
-                        self.find_open = false;
-                    }
-                    Err(e) => self.status = e,
-                }
+                self.start_edit(Edit::Named(
+                    v,
+                    q,
+                    format!("查找 {}", truncate_chars(&self.find_input, 32)),
+                    self.find_input.clone(),
+                    true,
+                ));
             }
-            Action::Range(a, b) => {
-                match self
-                    .session
-                    .derive_range(v, a, b, &[], neolog_core::McapClock::LogTime, None)
-                {
-                    Ok(child) => self.set_active_path(self.session.view_path(child)),
-                    Err(e) => self.status = e,
-                }
-            }
+            Action::Range(a, b) => self.start_edit(Edit::Range(v, a, b)),
         }
     }
     pub(super) fn measure(&mut self, v: ViewId) {
-        match self.anchors.derive(&mut self.session, v) {
-            Ok(child) => self.set_active_path(self.session.view_path(child)),
-            Err(e) => self.status = e,
-        }
+        self.start_edit(Edit::Measure(v, self.anchors.lines));
     }
     pub(super) fn measure_status(&mut self, ui: &mut Ui) {
         let (sel, v, fold) = if self.side_focused() {

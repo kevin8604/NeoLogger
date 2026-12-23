@@ -70,7 +70,7 @@ impl Anchors {
 #[derive(Default)]
 pub struct Notes {
     pub edit: Option<(LineRef, BookmarkNote)>,
-    cached: Option<(ViewId, u64)>,
+    cached: Option<(ViewId, u64, u64)>,
     rows: std::sync::Arc<Vec<usize>>,
     filtered: Option<(String, std::sync::Arc<Vec<usize>>)>,
     group: Option<String>,
@@ -89,11 +89,11 @@ impl Notes {
         }
     }
     fn ensure(&mut self, s: &Session, v: ViewId) {
-        let key = Some((v, s.revision()));
+        let key = Some((v, s.rows_rev(v), s.bookmark_rev()));
         if self.cached == key {
             return;
         }
-        if self.cached.is_none_or(|(id, _)| id != v) {
+        if self.cached.is_none_or(|(id, _, _)| id != v) {
             self.group = None;
         }
         self.cached = key;

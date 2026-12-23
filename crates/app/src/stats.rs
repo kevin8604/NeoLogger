@@ -13,6 +13,9 @@ pub enum Action {
 
 #[derive(Default)]
 pub struct StatsCache {
+    level_job: Option<((ViewId, u64), crate::jobs::Job<[usize; 6]>)>,
+    level_rows: usize,
+    full_job: Option<crate::jobs::Job<ViewStats>>,
     key: Option<(ViewId, u64)>,
     data: Option<ViewStats>,
     levels: Option<((ViewId, u64), [usize; 6])>,
@@ -35,15 +38,56 @@ struct Gap {
 }
 
 /// Keep the status bar independent of histograms, gap sorting and text rendering.
-pub fn cached_levels(cache: &mut StatsCache, session: &Session, view: ViewId) -> [usize; 6] {
-    let key = (view, session.revision());
+pub fn cached_levels(
+    cache: &mut StatsCache,
+    session: &Session,
+    view: ViewId,
+    ctx: &egui::Context,
+) -> [usize; 6] {
+    let key = (view, session.rows_rev(view));
+    let n = session.visible_len(view);
+    let mut init = ([0; 6], 0);
     if let Some((prev, levels)) = cache.levels {
         if prev == key {
+            cache.level_job = None;
             return levels;
         }
+        if prev.0 == view && session.appended_after(view) == Some((prev.1, cache.level_rows)) {
+            init = (levels, cache.level_rows);
+        }
     }
-    let mut levels = [0; 6];
-    for row in 0..session.visible_len(view) {
+    let levels = if n.saturating_sub(init.1) < crate::jobs::LARGE {
+        cache.level_job = None;
+        count(session, view, init, None)
+    } else {
+        if cache.level_job.as_ref().is_none_or(|(k, _)| *k != key) {
+            let snapshot = session.clone();
+            cache.level_job = Some((
+                key,
+                crate::jobs::Job::start(move |token| count(&snapshot, view, init, Some(&token))),
+            ));
+        }
+        let Some(result) = cache.level_job.as_ref().unwrap().1.poll(ctx) else {
+            return init.0;
+        };
+        cache.level_job = None;
+        result.unwrap_or(init.0)
+    };
+    cache.levels = Some((key, levels));
+    cache.level_rows = n;
+    levels
+}
+
+fn count(
+    session: &Session,
+    view: ViewId,
+    (mut levels, start): ([usize; 6], usize),
+    control: Option<&neolog_core::session::ScanControl>,
+) -> [usize; 6] {
+    for row in start..session.visible_len(view) {
+        if row % 1024 == 0 && control.is_some_and(|c| c.cancelled()) {
+            break;
+        }
         let Some(lr) = session.line_ref(view, row) else {
             continue;
         };
@@ -56,27 +100,48 @@ pub fn cached_levels(cache: &mut StatsCache, session: &Session, view: ViewId) ->
             levels[level as usize] += 1;
         }
     }
-    cache.levels = Some((key, levels));
     levels
 }
 
 impl StatsCache {
-    fn ensure(&mut self, session: &Session, view: ViewId) {
-        let key = (view, session.revision());
+    fn ensure(&mut self, ui: &mut Ui, session: &Session, view: ViewId) {
+        let key = (view, session.rows_rev(view));
         if self.key != Some(key) {
             self.key = Some(key);
-            self.data = Some(compute(session, view));
+            self.data = None;
+            self.full_job = None;
+            if session.visible_len(view) < crate::jobs::LARGE {
+                self.data = Some(compute(session, view));
+            } else {
+                let mut s = session.clone();
+                self.full_job = Some(crate::jobs::Job::start(move |token| {
+                    s.set_scan_control(Some(token));
+                    compute(&s, view)
+                }));
+            }
+        }
+        if let Some(j) = &self.full_job {
+            if let Some(result) = j.poll(ui.ctx()) {
+                self.full_job = None;
+                self.data = result.ok();
+            } else {
+                ui.spinner();
+                if ui.button("取消统计").clicked() {
+                    self.full_job = None;
+                }
+            }
+        } else if self.data.is_none() && ui.button("重新统计").clicked() {
+            self.key = None;
         }
     }
 }
-
 pub fn show(
     ui: &mut Ui,
     session: &Session,
     view: ViewId,
     cache: &mut StatsCache,
 ) -> Option<Action> {
-    cache.ensure(session, view);
+    cache.ensure(ui, session, view);
     let data = cache.data.as_ref()?;
     let mut action = None;
 
@@ -300,6 +365,9 @@ fn compute(session: &Session, view: ViewId) -> ViewStats {
     let mut times: Vec<(i64, usize)> = Vec::new();
 
     for row in 0..rows {
+        if row % 1024 == 0 && session.scan_cancelled() {
+            break;
+        }
         let Some(lr) = session.line_ref(view, row) else {
             continue;
         };

@@ -10,11 +10,11 @@ mod index_tests;
 mod native;
 
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::sync::Arc;
+use std::sync::Mutex;
 
 const MAX_RECORD: usize = 512 * 1024 * 1024;
 const CHUNK_BUDGET: usize = 128 * 1024 * 1024;
@@ -322,7 +322,7 @@ impl Cache {
 enum Storage {
     Memory(Vec<u8>),
     File {
-        reader: RefCell<(BufReader<File>, u64)>,
+        reader: Mutex<(BufReader<File>, u64)>,
         len: u64,
     },
 }
@@ -343,7 +343,7 @@ impl Storage {
         match self {
             Self::Memory(bytes) => buf.copy_from_slice(&bytes[offset as usize..end as usize]),
             Self::File { reader, .. } => {
-                let (reader, pos) = &mut *reader.borrow_mut();
+                let (reader, pos) = &mut *reader.lock().unwrap();
                 if *pos != offset {
                     reader.seek(SeekFrom::Start(offset))?;
                 }
@@ -375,7 +375,7 @@ pub struct McapBag {
     nodes: Vec<String>,
     notes: Vec<String>,
     catalog: McapCatalog,
-    cache: RefCell<Cache>,
+    cache: Mutex<Cache>,
 }
 
 pub struct Decoded {
@@ -423,7 +423,7 @@ impl McapBag {
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<Self> {
         let len = file.metadata()?.len();
-        let reader = RefCell::new((BufReader::with_capacity(16 * 1024, file), 0));
+        let reader = Mutex::new((BufReader::with_capacity(16 * 1024, file), 0));
         Self::empty(Storage::File { reader, len }).open_indexed(path, progress)
     }
 
@@ -433,7 +433,7 @@ impl McapBag {
         from: u64,
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<usize> {
-        self.cache.get_mut().health = None;
+        self.cache.get_mut().unwrap().health = None;
         let before = self.slots.len();
         if self.pending.take().is_some() {
             self.catalog.error = None;
@@ -478,7 +478,7 @@ impl McapBag {
 
     pub(crate) fn extend_file(&mut self, file: File, size: u64) {
         self.storage = Storage::File {
-            reader: RefCell::new((BufReader::with_capacity(16 * 1024, file), 0)),
+            reader: Mutex::new((BufReader::with_capacity(16 * 1024, file), 0)),
             len: size,
         };
         self.generation = NEXT_BAG_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -515,7 +515,7 @@ impl McapBag {
 
     pub fn health(&self) -> McapHealth {
         let mut result = self.index_health();
-        let cache = self.cache.borrow();
+        let cache = self.cache.lock().unwrap();
         result.decompressions = cache.decompressions;
         if let Some(error) = &cache.read_error {
             result.error = Some(error.clone());
@@ -525,7 +525,7 @@ impl McapBag {
     }
 
     fn index_health(&self) -> McapHealth {
-        if let Some(health) = &self.cache.borrow().health {
+        if let Some(health) = &self.cache.lock().unwrap().health {
             return health.clone();
         }
         let mut health = McapHealth {
@@ -570,7 +570,7 @@ impl McapBag {
                 .entry(chunk.compression.clone())
                 .or_default() += 1;
         }
-        self.cache.borrow_mut().health = Some(health.clone());
+        self.cache.lock().unwrap().health = Some(health.clone());
         health
     }
 
@@ -739,11 +739,11 @@ impl McapBag {
     }
 
     pub fn line(&self, index: usize) -> Arc<str> {
-        if let Some(text) = self.cache.borrow().lines.get(&index) {
+        if let Some(text) = self.cache.lock().unwrap().lines.get(&index) {
             return text.clone();
         }
         let text: Arc<str> = self.render(index).into();
-        let mut cache = self.cache.borrow_mut();
+        let mut cache = self.cache.lock().unwrap();
         cache.insert_line(index, text.clone());
         text
     }
@@ -788,7 +788,7 @@ impl McapBag {
             nodes: vec![String::new()],
             notes: Vec::new(),
             catalog: McapCatalog::default(),
-            cache: RefCell::new(Cache::default()),
+            cache: Mutex::new(Cache::default()),
         }
     }
 
@@ -884,7 +884,7 @@ impl McapBag {
                     });
                     let parsed = inflate_chunk(&data).and_then(|raw| {
                         if matches!(raw, std::borrow::Cow::Owned(_)) {
-                            self.cache.get_mut().decompressions += 1;
+                            self.cache.get_mut().unwrap().decompressions += 1;
                         }
                         // Uncompressed chunks can address the message directly in the file.
                         let base = match &raw {
@@ -1253,7 +1253,7 @@ impl McapBag {
             Ok(read(record))
         })();
         if let Err(message) = &result {
-            self.cache.borrow_mut().read_error = Some(format!("记录 {} · {message}", index + 1));
+            self.cache.lock().unwrap().read_error = Some(format!("记录 {} · {message}", index + 1));
         }
         result
     }
@@ -1309,7 +1309,7 @@ impl McapBag {
     }
 
     fn chunk_bytes(&self, chunk: u32) -> Result<Arc<Vec<u8>>, String> {
-        let mut cache = self.cache.borrow_mut();
+        let mut cache = self.cache.lock().unwrap();
         if let Some(pos) = cache.chunks.iter().position(|(id, _)| *id == chunk) {
             let entry = cache.chunks.remove(pos).unwrap();
             let raw = entry.1.clone();
@@ -2800,7 +2800,7 @@ mod tests {
             let bag = McapBag::open(buf);
             assert!(bag.health().complete, "{:?}", bag.health());
             assert_eq!(bag.len(), 4);
-            assert!(bag.cache.borrow().lines.is_empty());
+            assert!(bag.cache.lock().unwrap().lines.is_empty());
             let first = bag.line(0);
             assert!(Arc::ptr_eq(&first, &bag.line(0)));
             assert!(first.contains("ERROR"));
@@ -2829,18 +2829,19 @@ mod tests {
         for i in 1..65 {
             bag.chunk_bytes(i).unwrap();
         }
-        assert_eq!(bag.cache.borrow().chunks.len(), 64);
+        assert_eq!(bag.cache.lock().unwrap().chunks.len(), 64);
         assert!(!Arc::ptr_eq(&first, &bag.chunk_bytes(0).unwrap()));
         assert_eq!(first.as_slice(), inner);
         let held = bag.line(0);
         // Exercise the real byte limit with one large cached line.
         bag.cache
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .insert_line(usize::MAX, Arc::from("x".repeat(LINE_BUDGET)));
-        assert_eq!(bag.cache.borrow().line_bytes, LINE_BUDGET);
+        assert_eq!(bag.cache.lock().unwrap().line_bytes, LINE_BUDGET);
         bag.line(1);
-        assert!(bag.cache.borrow().line_bytes < LINE_BUDGET);
-        assert!(!bag.cache.borrow().lines.contains_key(&0));
+        assert!(bag.cache.lock().unwrap().line_bytes < LINE_BUDGET);
+        assert!(!bag.cache.lock().unwrap().lines.contains_key(&0));
         assert!(held.contains("ERROR"));
     }
 

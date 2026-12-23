@@ -40,11 +40,6 @@ pub struct Loader {
     running: Option<Running>,
 }
 
-pub fn is_bag(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mcap"))
-}
-
 impl Loader {
     pub fn needs_start(&self) -> bool {
         self.running.is_none() && !self.queue.is_empty()
@@ -58,6 +53,9 @@ impl Loader {
     }
 
     pub fn enqueue(&mut self, paths: Vec<PathBuf>, destination: Destination) {
+        if paths.is_empty() {
+            return;
+        }
         self.queue.push_back(Batch { paths, destination });
     }
 
@@ -83,12 +81,15 @@ impl Loader {
     pub fn poll(
         &mut self,
         ctx: &eframe::egui::Context,
+        plugins: &neolog_core::PluginRegistry,
+        follow: bool,
     ) -> Option<Result<(Destination, Loaded), String>> {
         if self.running.is_none() {
             let job = self.queue.pop_front()?;
             let progress = Arc::new(Progress::default());
             let state = progress.clone();
             let paths = job.paths.clone();
+            let plugins = plugins.clone();
             let worker = std::thread::spawn(move || {
                 let mut docs = Vec::new();
                 for (i, path) in paths.into_iter().enumerate() {
@@ -103,6 +104,25 @@ impl Loader {
                             Ordering::Relaxed,
                         );
                         !state.cancel.load(Ordering::Relaxed)
+                    });
+                    let doc = doc.and_then(|mut doc| {
+                        if follow && doc.bag().is_none() {
+                            doc.unpin();
+                        }
+                        if !neolog_core::Session::prepare_document(
+                            &mut doc,
+                            &plugins,
+                            |at, total| {
+                                state.percent.store(
+                                    at.saturating_mul(100) / total.max(1),
+                                    Ordering::Relaxed,
+                                );
+                                !state.cancel.load(Ordering::Relaxed)
+                            },
+                        ) {
+                            return Err(std::io::ErrorKind::Interrupted.into());
+                        }
+                        Ok(doc)
                     });
                     docs.push((path, doc));
                 }
@@ -142,7 +162,6 @@ mod tests {
         let bag = dir.join("test.MCAP");
         let missing = dir.join("missing.mcap");
         std::fs::write(&bag, b"\x89MCAP0\r\n").unwrap();
-        assert!(is_bag(&bag));
         let mut loader = Loader::default();
         let ctx = eframe::egui::Context::default();
         loader.enqueue(vec![bag.clone(), missing.clone()], Destination::Tabs);
@@ -150,7 +169,11 @@ mod tests {
         assert!(loader.needs_start());
         let wait = std::time::Instant::now();
         let result = loop {
-            if let Some(done) = loader.poll(&ctx) {
+            if let Some(done) = loader.poll(
+                &ctx,
+                &neolog_core::PluginRegistry::new(neolog_plugins::builtin_plugins()),
+                false,
+            ) {
                 break done;
             }
             assert!(wait.elapsed() < std::time::Duration::from_secs(10));

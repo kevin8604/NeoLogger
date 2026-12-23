@@ -1,3 +1,5 @@
+mod background;
+use background::Edit;
 mod text_tools;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -25,6 +27,10 @@ type Restored = Result<(Session, Vec<ViewId>, usize), String>;
 
 pub struct NeoLogApp {
     loader: Loader,
+    probe: Option<crate::jobs::Job<Vec<Probe>>>,
+    discovery: Option<crate::jobs::Job<Vec<PathBuf>>>,
+    closed_paths: HashSet<PathBuf>,
+    background: background::Background,
     restoring: Option<std::thread::JoinHandle<Restored>>,
     session: Session,
     active: Vec<ViewId>,
@@ -169,6 +175,7 @@ struct GlobalHit {
 }
 
 struct GlobalCache {
+    options: SearchOptions,
     query: String,
     revision: u64,
     matcher: SearchMatcher,
@@ -191,6 +198,15 @@ struct FileStamp {
     tail: u64,
 }
 
+struct Probe {
+    doc: DocId,
+    rev: u64,
+    current: Option<FileStamp>,
+    kind: Option<ChangeKind>,
+    patch: Option<std::io::Result<Option<neolog_core::source::AppendPatch>>>,
+}
+
+#[derive(Clone, Copy)]
 struct WatchFile {
     stamp: Option<FileStamp>,
     missing: bool,
@@ -273,7 +289,7 @@ fn hash_tail(path: &Path, len: u64) -> Option<u64> {
     let start = len.saturating_sub(HEAD_BYTES as u64);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::new();
-    file.take(HEAD_BYTES as u64).read_to_end(&mut buf).ok()?;
+    file.take(len - start).read_to_end(&mut buf).ok()?;
     Some(hash_bytes(&buf))
 }
 
@@ -309,7 +325,9 @@ fn change_kind(path: &Path, previous: &FileStamp, current: &FileStamp) -> Option
     }
     if current.len > previous.len {
         let probe = previous.len.min(HEAD_BYTES as u64) as usize;
-        if hash_prefix(path, probe) != Some(previous.head) {
+        if hash_prefix(path, probe) != Some(previous.head)
+            || hash_tail(path, previous.len) != Some(previous.tail)
+        {
             return Some(ChangeKind::Rewrite);
         }
         return Some(ChangeKind::Append);
@@ -347,12 +365,7 @@ impl NeoLogApp {
             leaves.extend(std::mem::take(&mut saved.leaves));
         }
         match snapshot {
-            Ok(Some(snapshot))
-                if snapshot
-                    .docs
-                    .iter()
-                    .any(|doc| doc.plugin_id == "mcap" || loader::is_bag(&doc.path)) =>
-            {
+            Ok(Some(snapshot)) if !snapshot.docs.is_empty() => {
                 let mut fresh = Session::new(session.plugins().clone());
                 restoring = Some(std::thread::spawn(move || {
                     let report = fresh.restore(&snapshot)?;
@@ -428,6 +441,10 @@ impl NeoLogApp {
         let tab_seed = active.first().copied();
         let mut app = Self {
             loader: Loader::default(),
+            probe: None,
+            discovery: None,
+            closed_paths: Default::default(),
+            background: Default::default(),
             restoring,
             session,
             active,
@@ -569,6 +586,7 @@ impl NeoLogApp {
     }
 
     fn arm_watch(&mut self) {
+        self.probe = None;
         self.watch = self
             .session
             .docs()
@@ -585,19 +603,88 @@ impl NeoLogApp {
     }
 
     fn check_tail(&mut self, ctx: &egui::Context) {
-        if !self.follow {
+        if !self.follow || self.editing() {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(500));
-        if self.last_watch.elapsed() < Duration::from_millis(600) {
-            return;
+        if self.probe.is_none() {
+            if self.last_watch.elapsed() < Duration::from_millis(600) {
+                return;
+            }
+            self.last_watch = Instant::now();
+            if self.watch.len() != self.session.docs().len() {
+                self.arm_watch();
+                return;
+            }
+            let docs: Vec<_> = self
+                .session
+                .docs()
+                .iter()
+                .filter(|d| !d.ephemeral)
+                .map(|d| {
+                    (
+                        d.clone(),
+                        self.watch[d.id as usize],
+                        self.session.content_rev(d.id),
+                        self.session.plugins().by_id(&d.plugin_id),
+                    )
+                })
+                .collect();
+            self.probe = Some(crate::jobs::Job::start(move |token| {
+                let mut updates = Vec::new();
+                for (doc, watch, rev, plugin) in docs {
+                    if token.cancelled() {
+                        break;
+                    }
+                    let current = file_stamp(&doc.path);
+                    let indexed = doc
+                        .bag()
+                        .map_or_else(|| doc.indexed_bytes(), |b| b.stored_len());
+                    let kind = current.and_then(|stamp| {
+                        if watch.missing || watch.stamp.is_none() {
+                            return Some(ChangeKind::Rewrite);
+                        }
+                        change_kind(&doc.path, &watch.stamp.unwrap(), &stamp).or_else(|| {
+                            if indexed < stamp.len {
+                                Some(ChangeKind::Append)
+                            } else if indexed > stamp.len {
+                                Some(ChangeKind::Rewrite)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    if kind.is_none() && current.is_some() {
+                        continue;
+                    }
+                    let patch = if kind == Some(ChangeKind::Append)
+                        && doc.bag().is_none()
+                        && current
+                            .is_some_and(|stamp| stamp.len.saturating_sub(indexed) <= 1024 * 1024)
+                    {
+                        Some(doc.read_append(plugin.as_ref()))
+                    } else {
+                        None
+                    };
+                    updates.push(Probe {
+                        doc: doc.id,
+                        rev,
+                        current,
+                        kind,
+                        patch,
+                    });
+                }
+                updates
+            }));
         }
-        self.last_watch = Instant::now();
-        if self.watch.len() != self.session.docs().len() {
-            self.arm_watch();
+        let Some(result) = self.probe.as_ref().unwrap().poll(ctx) else {
             return;
-        }
-
+        };
+        self.probe = None;
+        let Ok(probes) = result else {
+            self.status = "跟随检查失败".into();
+            return;
+        };
         let before = self
             .active
             .last()
@@ -608,45 +695,53 @@ impl NeoLogApp {
         let mut notes = Vec::new();
         let mut rewritten = Vec::new();
         let mut failure = None;
-        for doc_id in 0..self.session.docs().len() {
-            if self.session.docs()[doc_id].ephemeral {
+        for probe in probes {
+            let doc_id = probe.doc as usize;
+            let Some(doc) = self.session.doc(probe.doc) else {
+                continue;
+            };
+            if probe.rev != self.session.content_rev(probe.doc) {
                 continue;
             }
-            let (path, name, old_lines) = {
-                let doc = &self.session.docs()[doc_id];
-                (doc.path.clone(), doc.short_name(), doc.len())
-            };
-            let current = file_stamp(&path);
-            let Some(current) = current else {
+            let name = doc.short_name();
+            let old_lines = doc.len();
+            let Some(current) = probe.current else {
                 if !self.watch[doc_id].missing {
                     self.watch[doc_id].missing = true;
-                    self.session.mark_unavailable(doc_id as DocId);
+                    self.session.mark_unavailable(probe.doc);
                     notes.push(format!("{name} 已消失，保留现有内容"));
                 }
                 continue;
             };
-            // The file can grow while the background indexer is finishing.
-            let indexed = self.session.docs()[doc_id].bag().map(|b| b.stored_len());
-            let kind = match self.watch[doc_id].stamp {
-                Some(previous) => {
-                    change_kind(&path, &previous, &current).or_else(|| match indexed {
-                        Some(n) if n < current.len => Some(ChangeKind::Append),
-                        Some(n) if n > current.len => Some(ChangeKind::Rewrite),
-                        _ => None,
-                    })
-                }
-                None => Some(ChangeKind::Rewrite),
-            };
-            let Some(kind) = kind else {
-                // The file came back unchanged after a transient miss.
-                self.watch[doc_id].missing = false;
+            let Some(kind) = probe.kind else {
                 continue;
             };
             let mode = match kind {
                 ChangeKind::Append => ReloadMode::Append,
                 ChangeKind::Rewrite => ReloadMode::Rewrite,
             };
-            match self.session.reload_doc(doc_id as DocId, mode) {
+            if doc.bag().is_none()
+                && (mode == ReloadMode::Rewrite
+                    || current.len.saturating_sub(doc.indexed_bytes()) > 1024 * 1024
+                    || matches!(&probe.patch, Some(Ok(Some(patch))) if self.session.expensive_append(patch,crate::jobs::LARGE)))
+            {
+                self.start_edit(Edit::Reload(doc_id as DocId, mode, current));
+                break;
+            }
+            let result = match probe.patch {
+                Some(Ok(Some(patch))) => {
+                    // Readers keep immutable buffers. Delay a tick instead of
+                    // copying a gigabyte because a layout task is finishing.
+                    if doc.has_readers() {
+                        self.last_watch = Instant::now() - Duration::from_millis(600);
+                        continue;
+                    }
+                    self.session.publish_append(patch)
+                }
+                Some(Err(e)) => Err(e),
+                _ => self.session.reload_doc(probe.doc, mode),
+            };
+            match result {
                 Ok(report) => {
                     starts.insert(
                         doc_id as DocId,
@@ -726,26 +821,34 @@ impl NeoLogApp {
     }
 
     fn reload_all(&mut self) {
+        self.probe = None;
+        self.start_edit(Edit::Refresh(self.watch.clone(), Vec::new(), String::new()));
+    }
+
+    fn refresh_files(session: &mut Session, watch: &mut [WatchFile]) -> (Vec<DocId>, String) {
         let mut reloaded = 0usize;
         let mut rewritten = 0usize;
         let mut dropped = 0usize;
         let mut skipped = 0usize;
         let mut rewritten_docs = Vec::new();
         let mut failures = Vec::new();
-        for doc_id in 0..self.session.docs().len() {
-            if self.session.docs()[doc_id].ephemeral {
+        for doc_id in 0..session.docs().len() {
+            if session.scan_cancelled() {
+                break;
+            }
+            if session.docs()[doc_id].ephemeral {
                 continue;
             }
             let (path, name) = {
-                let doc = &self.session.docs()[doc_id];
+                let doc = &session.docs()[doc_id];
                 (doc.path.clone(), doc.short_name())
             };
             let Some(current) = file_stamp(&path) else {
-                self.session.mark_unavailable(doc_id as DocId);
+                session.mark_unavailable(doc_id as DocId);
                 skipped += 1;
                 continue;
             };
-            let kind = match self.watch.get(doc_id) {
+            let kind = match watch.get(doc_id) {
                 Some(watch) if !watch.missing => watch
                     .stamp
                     .and_then(|previous| change_kind(&path, &previous, &current)),
@@ -755,15 +858,14 @@ impl NeoLogApp {
                 Some(ChangeKind::Rewrite) => ReloadMode::Rewrite,
                 _ => ReloadMode::Append,
             };
-            match self.session.reload_doc(doc_id as DocId, mode) {
+            match session.reload_doc(doc_id as DocId, mode) {
                 Ok(report) => {
                     reloaded += 1;
-                    if let Some(watch) = self.watch.get_mut(doc_id) {
+                    if let Some(watch) = watch.get_mut(doc_id) {
                         watch.stamp = Some(current);
                         watch.missing = false;
                     }
                     if mode == ReloadMode::Rewrite {
-                        self.invalidate_positions(doc_id as DocId);
                         rewritten += 1;
                         dropped += report.dropped_bookmarks;
                         rewritten_docs.push(doc_id as DocId);
@@ -772,28 +874,7 @@ impl NeoLogApp {
                 Err(error) => failures.push(format!("{name}: {error}")),
             }
         }
-        self.selection = None;
-        if let Some(line) = self.selected {
-            let gone = self
-                .session
-                .doc(line.doc)
-                .is_none_or(|doc| line.line as usize >= doc.len());
-            if gone || rewritten_docs.contains(&line.doc) {
-                self.selected = None;
-            }
-        }
-        if self.follow && !self.tail.paused {
-            self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
-        }
-        self.last_watch = Instant::now();
-        if self.watch.len() != self.session.docs().len() {
-            self.arm_watch();
-        }
-
-        let mut message = format!(
-            "已重载 {reloaded} 个文件 · 共 {} 行",
-            self.session.total_lines()
-        );
+        let mut message = format!("已重载 {reloaded} 个文件 · 共 {} 行", session.total_lines());
         if rewritten > 0 {
             message.push_str(&format!(" · 轮转/重写 {rewritten} 个"));
             if dropped > 0 {
@@ -806,7 +887,7 @@ impl NeoLogApp {
         if !failures.is_empty() {
             message.push_str(&format!(" · {} 个失败: {}", failures.len(), failures[0]));
         }
-        self.status = message;
+        (rewritten_docs, message)
     }
 
     fn snapshot(&self) -> SessionSnapshot {
@@ -998,6 +1079,12 @@ impl NeoLogApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.task_status().is_some()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.cancel_task();
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F11)) {
             self.toggle_focus_reading();
             ctx.memory_mut(|m| {
@@ -1245,13 +1332,14 @@ impl NeoLogApp {
         };
         let key = (
             view,
-            self.session.revision(),
+            self.session.rows_rev(view),
             self.find_input.clone(),
             self.find_options,
         );
         if self.find_cache.key.as_ref() == Some(&key) {
             return;
         }
+        self.clear_find_job();
         self.find_cache = FindCache {
             key: Some(key),
             ..Default::default()
@@ -1260,6 +1348,11 @@ impl NeoLogApp {
             Ok(None) => {}
             Err(error) => self.find_cache.error = Some(error),
             Ok(Some(matcher)) => {
+                if self.session.visible_len(view) >= crate::jobs::LARGE {
+                    self.queue_find(view, matcher.clone());
+                    self.find_cache.matcher = Some(matcher);
+                    return;
+                }
                 for row in 0..self.session.visible_len(view) {
                     if let Some(lr) = self.session.line_ref(view, row) {
                         if matcher.is_match(&self.session.line_text(lr)) {
@@ -1304,6 +1397,9 @@ impl NeoLogApp {
             return;
         };
         self.ensure_find();
+        if self.search_pending(Some(forward)) {
+            return;
+        }
         if let Some(error) = &self.find_cache.error {
             self.status = format!("查找失败: {error}");
             return;
@@ -1348,36 +1444,7 @@ impl NeoLogApp {
             Ok(None) => self.global_error = Some("请输入搜索内容".to_string()),
             Ok(Some(matcher)) => {
                 self.global_error = None;
-                const LIMIT: usize = 5000;
-                let mut hits = Vec::new();
-                let mut truncated = false;
-                'docs: for doc in self.session.docs() {
-                    for line in 0..doc.len() {
-                        if matcher.is_match(&doc.line_text(line)) {
-                            if hits.len() >= LIMIT {
-                                truncated = true;
-                                break 'docs;
-                            }
-                            hits.push(GlobalHit {
-                                doc: doc.id,
-                                line: line as u32,
-                            });
-                        }
-                    }
-                }
-                let count = hits.len();
-                self.global_cache = Some(GlobalCache {
-                    query: self.find_input.clone(),
-                    revision: self.session.revision(),
-                    matcher,
-                    hits,
-                    truncated,
-                });
-                self.status = if truncated {
-                    format!("全局搜索: 命中超过 {LIMIT} 条，已截断")
-                } else {
-                    format!("全局搜索: {count} 条命中")
-                };
+                self.queue_global(matcher);
             }
         }
     }
@@ -1528,7 +1595,9 @@ impl NeoLogApp {
             } else {
                 let total = self.find_cache.matches.len();
                 let current = self.find_cache.cursor.map_or(0, |cursor| cursor + 1);
-                let counter = if self.find_input.is_empty() {
+                let counter = if self.search_pending(None) {
+                    "查找中…".into()
+                } else if self.find_input.is_empty() {
                     "未输入".to_string()
                 } else if total == 0 {
                     "无匹配".to_string()
@@ -1906,7 +1975,9 @@ impl NeoLogApp {
                     );
                     return;
                 };
-                let stale = cache.revision != self.session.revision();
+                let stale = cache.revision != self.session.revision()
+                    || cache.options != self.find_options
+                    || cache.query != self.find_input;
                 let mut header = format!("“{}” · {} 条命中", cache.query, cache.hits.len());
                 if cache.truncated {
                     header.push_str(" · 已截断");
@@ -2056,7 +2127,36 @@ impl NeoLogApp {
 
     fn close_tab(&mut self, root: ViewId) {
         let was_active = self.active.first().copied() == Some(root);
+        let docs = self.session.view_docs(root);
+        let paths: Vec<_> = docs
+            .iter()
+            .filter_map(|&id| {
+                self.session
+                    .doc(id)
+                    .filter(|d| !d.ephemeral)
+                    .map(|d| (id, d.path.clone()))
+            })
+            .collect();
         self.session.remove_view(root);
+        for (id, path) in paths {
+            if self.session.doc(id).is_none() && (self.watcher.is_some() || self.follow) {
+                self.closed_paths.insert(path);
+            }
+        }
+        self.watched.retain(|dir| dir.merge != Some(root));
+        self.discovery = None;
+        self.background = Default::default();
+        self.probe = None;
+        self.find_cache = Default::default();
+        for d in docs {
+            if self.session.doc(d).is_none() {
+                self.invalidate_positions(d);
+                if let Some(flag) = self.merge_selected.get_mut(d as usize) {
+                    *flag = false;
+                }
+                self.global_cache = None;
+            }
+        }
         self.navigation.prune(&self.session, None);
         self.leaves.remove(&root);
         if self
@@ -2068,9 +2168,19 @@ impl NeoLogApp {
         }
         self.tab_mru
             .retain(|id| *id != root && self.session.view(*id).is_some());
+        if self.side_view.is_none() {
+            self.side_wrap = Default::default();
+            self.side_fold = Default::default();
+        }
         if !was_active {
             return;
         }
+        self.wrap_cache = Default::default();
+        self.fold_cache = Default::default();
+        self.row_cache = Default::default();
+        self.stats_cache = Default::default();
+        self.workbench = Default::default();
+        self.facets = Default::default();
         if let Some(next) = self.tab_mru.first().copied() {
             self.activate_root(next);
             return;
@@ -2224,9 +2334,7 @@ impl NeoLogApp {
     }
 
     fn discard_demo_workspace(&mut self) {
-        if self.session.docs().is_empty()
-            || self.session.docs().iter().any(|doc| doc.path.is_file())
-        {
+        if self.session.docs().is_empty() || self.session.docs().iter().any(|doc| !doc.ephemeral) {
             return;
         }
         self.details = Default::default();
@@ -2237,6 +2345,10 @@ impl NeoLogApp {
         self.workbench = Default::default();
         self.timeline = Default::default();
         self.related = None;
+        self.background = Default::default();
+        self.wrap_cache = Default::default();
+        self.side_wrap = Default::default();
+        self.side_fold = Default::default();
         self.session = Session::new(self.session.plugins().clone());
         self.active.clear();
         self.navigation = navigation::History::default();
@@ -2267,7 +2379,7 @@ impl NeoLogApp {
                     ui.vertical_centered(|ui| {
                         ui.add_space(48.0);
                         ui.spinner();
-                        ui.label("正在恢复 MCAP 会话…");
+                        ui.label("正在恢复日志会话…");
                         if ui.button("跳过恢复").clicked() {
                             self.restoring = None;
                             self.leaves.clear();
@@ -2307,7 +2419,7 @@ impl NeoLogApp {
                 }
             }
         }
-        if let Some(result) = self.loader.poll(ctx) {
+        if let Some(result) = self.loader.poll(ctx, self.session.plugins(), self.follow) {
             match result {
                 Err(error) => self.status = error,
                 Ok((destination, loaded)) => self.finish_loading(destination, loaded),
@@ -2321,18 +2433,28 @@ impl NeoLogApp {
         let mut errors = Vec::new();
         let mut added = Vec::new();
         for (path, result) in loaded {
-            if !matches!(destination, Destination::Tabs) {
-                if let Some(doc) = self.session.docs().iter().find(|doc| doc.path == path) {
-                    docs.push(doc.id);
+            if matches!(destination, Destination::Follow) {
+                if self.closed_paths.contains(&path) {
                     continue;
                 }
+            } else {
+                self.closed_paths.remove(&path);
+            }
+            if let Some(doc) = self
+                .session
+                .docs()
+                .iter()
+                .find(|doc| !doc.retired && !doc.missing && doc.path == path)
+            {
+                docs.push(doc.id);
+                continue;
             }
             match result {
                 Ok(document) => {
                     if !matches!(destination, Destination::Follow) {
                         self.discard_demo_workspace();
                     }
-                    let id = self.session.attach_document(document);
+                    let id = self.session.attach_prepared(document);
                     docs.push(id);
                     added.push((path, id));
                 }
@@ -2385,37 +2507,21 @@ impl NeoLogApp {
         if files.is_empty() {
             return;
         }
-        if files.iter().any(|path| loader::is_bag(path)) {
-            self.loader.enqueue(files, Destination::Tabs);
-            return;
-        }
-        self.discard_demo_workspace();
-        let mut opened = 0;
-        let mut last_view = None;
+        let mut pending = Vec::new();
         for path in files {
-            match self.session.open_path(&path) {
-                Ok(doc) => {
-                    if let Some(view) = self.session.create_doc_view(doc) {
-                        last_view = Some(view);
-                    }
-                    opened += 1;
-                }
-                Err(error) => {
-                    self.status = format!("打开 {} 失败: {error}", path.display());
-                }
+            let doc = self
+                .session
+                .docs()
+                .iter()
+                .find(|doc| !doc.retired && !doc.missing && doc.path == path)
+                .map(|d| d.id);
+            if let Some(doc) = doc {
+                self.activate_doc(doc);
+            } else if !self.loader.pending(&path) && !pending.contains(&path) {
+                pending.push(path);
             }
         }
-        self.merge_selected.resize(self.session.docs().len(), false);
-        if let Some(view) = last_view {
-            self.activate_root(view);
-        }
-        self.arm_watch();
-        if opened > 0 {
-            self.status = format!(
-                "已打开 {opened} 个文件 · 共 {} 行",
-                self.session.total_lines()
-            );
-        }
+        self.loader.enqueue(pending, Destination::Tabs);
     }
 
     fn pick_files(&mut self) {
@@ -2449,14 +2555,7 @@ impl NeoLogApp {
             self.status = "请先在左侧勾选要合并的日志".to_string();
             return;
         }
-        match self.session.create_merged_view(&docs, "") {
-            Ok(view) => {
-                let count = docs.len();
-                self.activate_root(view);
-                self.status = format!("已按时间合并 {count} 个文件");
-            }
-            Err(error) => self.status = error,
-        }
+        self.start_edit(Edit::Merge(docs));
     }
 
     fn close_active_view(&mut self) {
@@ -2560,32 +2659,13 @@ impl NeoLogApp {
     }
 
     fn set_follow(&mut self, on: bool) {
-        self.follow = on;
-        self.tail = Default::default();
         if on {
-            self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
-        }
-        if on {
-            let mut released = 0usize;
-            let ids: Vec<DocId> = self.session.doc_ids().collect();
-            for doc_id in ids {
-                let can = self
-                    .session
-                    .doc(doc_id)
-                    .is_some_and(|doc| !doc.missing && doc.path.is_file() && !doc.unmapped);
-                if can && self.session.unpin_doc(doc_id).is_ok() {
-                    released += 1;
-                }
-            }
-            self.arm_watch();
-            self.ensure_watcher();
-            self.status = if released > 0 {
-                format!("已开启跟随：放开 {released} 个文件的映射，目录有变动会立刻刷新")
-            } else {
-                "已开启跟随：文件追加或等长改写时自动刷新并滚到底部".to_string()
-            };
+            self.start_edit(Edit::Follow);
         } else {
-            self.status = "已关闭跟随".to_string();
+            self.follow = false;
+            self.probe = None;
+            self.tail = Default::default();
+            self.status = "已关闭跟随".into();
         }
     }
 
@@ -2603,25 +2683,7 @@ impl NeoLogApp {
         }
         let title = format!("{key}={}", truncate_chars(value, 18));
         let query = id_query(value);
-        let view = match self.session.create_merged_view(&docs, &title) {
-            Ok(view) => view,
-            Err(error) => {
-                self.status = error;
-                return;
-            }
-        };
-        if let Err(error) = self.session.update_view(view, &query) {
-            self.status = error;
-            return;
-        }
-        let _ = self.session.set_view_meta(
-            view,
-            &title,
-            &format!("跨 {} 个文件的同一 {key}", docs.len()),
-        );
-        self.activate_root(view);
-        let rows = self.session.visible_len(view);
-        self.status = format!("已按 {key} 串起 {rows} 行");
+        self.start_edit(Edit::Correlate(docs, title, query, key.to_string()));
     }
 
     fn export_active(&mut self, format: export::ExportFormat) {
@@ -2821,19 +2883,8 @@ impl NeoLogApp {
             self.watch_directory(dir, patterns, None);
             return;
         }
-        if files.iter().any(|path| loader::is_bag(path)) {
-            self.loader
-                .enqueue(files, Destination::Directory(dir, patterns));
-            return;
-        }
-        self.discard_demo_workspace();
-        let mut docs = Vec::new();
-        for path in files {
-            if let Some(doc) = self.open_one(&path, false) {
-                docs.push(doc);
-            }
-        }
-        self.finish_directory(dir, patterns, docs);
+        self.loader
+            .enqueue(files, Destination::Directory(dir, patterns));
     }
 
     fn finish_directory(&mut self, dir: PathBuf, patterns: Vec<String>, docs: Vec<DocId>) {
@@ -2858,31 +2909,6 @@ impl NeoLogApp {
             docs.len(),
             self.session.total_lines()
         );
-    }
-
-    fn open_one(&mut self, path: &Path, activate: bool) -> Option<DocId> {
-        if self.session.docs().iter().any(|doc| doc.path == path) {
-            return self
-                .session
-                .docs()
-                .iter()
-                .find(|doc| doc.path == path)
-                .map(|doc| doc.id);
-        }
-        match self.session.open_path(path) {
-            Ok(doc) => {
-                if activate {
-                    if let Some(view) = self.session.create_doc_view(doc) {
-                        self.activate_root(view);
-                    }
-                }
-                Some(doc)
-            }
-            Err(error) => {
-                self.status = format!("打开 {} 失败: {error}", path.display());
-                None
-            }
-        }
     }
 
     fn watch_directory(&mut self, path: PathBuf, patterns: Vec<String>, merge: Option<ViewId>) {
@@ -2930,64 +2956,78 @@ impl NeoLogApp {
     }
 
     fn ingest_new_files(&mut self) {
-        let mut found = Vec::new();
-        for root in &self.watched {
-            walk_logs(&root.path, &root.patterns, 4, &mut found);
+        if self.discovery.is_some() {
+            return;
         }
-        let open_names: Vec<(PathBuf, String)> = self
+        let roots: Vec<_> = self
+            .watched
+            .iter()
+            .map(|w| (w.path.clone(), w.patterns.clone()))
+            .collect();
+        let paths: Vec<_> = self
             .session
             .docs()
             .iter()
-            .filter(|doc| doc.path.is_file())
-            .map(|doc| {
-                let stem = doc
-                    .path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                (
-                    doc.path.parent().unwrap_or(Path::new("")).to_path_buf(),
-                    stem,
-                )
-            })
+            .filter(|d| !d.ephemeral)
+            .map(|d| d.path.clone())
             .collect();
-        for (parent, stem) in &open_names {
-            let Ok(entries) = std::fs::read_dir(parent) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                    continue;
-                };
-                if name.starts_with(stem) && path.is_file() {
-                    found.push(path);
+        if paths.is_empty() && roots.is_empty() {
+            return;
+        }
+        self.discovery = Some(crate::jobs::Job::start(move |control| {
+            let mut found = Vec::new();
+            for (root, patterns) in roots {
+                if control.cancelled() {
+                    return vec![];
+                }
+                walk_logs(&root, &patterns, 4, &mut found);
+            }
+            // A service often has many logs under the same directory. Read
+            // that directory once, not once per file on every notification.
+            let mut names: HashMap<&Path, Vec<&str>> = HashMap::new();
+            for path in &paths {
+                if let (Some(dir), Some(name)) =
+                    (path.parent(), path.file_name().and_then(|n| n.to_str()))
+                {
+                    names.entry(dir).or_default().push(name);
                 }
             }
-        }
-        found.sort();
-        found.dedup();
-        let mut opened = Vec::new();
-        let mut bags = Vec::new();
-        for path in found {
-            if self.loader.pending(&path) {
-                continue;
+            for (dir, stems) in names {
+                if control.cancelled() {
+                    return vec![];
+                }
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| stems.iter().any(|stem| name.starts_with(stem)))
+                        && path.is_file()
+                    {
+                        found.push(path);
+                    }
+                }
             }
-            if self.session.docs().iter().any(|doc| doc.path == path) {
-                continue;
-            }
-            if loader::is_bag(&path) {
-                bags.push(path);
-                continue;
-            }
-            if let Some(doc) = self.open_one(&path, false) {
-                opened.push((path, doc));
-            }
-        }
-        if !bags.is_empty() {
-            self.loader.enqueue(bags, Destination::Follow);
-        }
-        self.join_watched(opened);
+            found.sort();
+            found.dedup();
+            found
+        }));
+    }
+
+    fn poll_discovery(&mut self, ctx: &egui::Context) {
+        let Some(result) = self.discovery.as_ref().and_then(|job| job.poll(ctx)) else {
+            return;
+        };
+        self.discovery = None;
+        let Ok(mut found) = result else { return };
+        let open: HashSet<_> = self.session.docs().iter().map(|d| &d.path).collect();
+        found.retain(|p| {
+            !self.closed_paths.contains(p) && !self.loader.pending(p) && !open.contains(p)
+        });
+        self.loader.enqueue(found, Destination::Follow);
     }
 
     fn join_watched(&mut self, opened: Vec<(PathBuf, DocId)>) {
@@ -3150,29 +3190,7 @@ impl NeoLogApp {
         } else {
             typed
         };
-        match self.session.fork_inverted(current, &source) {
-            Ok(child) => {
-                self.query_bar.remember(&source);
-                self.save_user_state();
-                let title = format!("排除 {}", truncate_chars(source.trim(), 18));
-                self.session.set_view_meta(child, &title, "反过滤");
-                let shown = self
-                    .session
-                    .view(child)
-                    .map(|view| view.query.clone())
-                    .unwrap_or_default();
-                self.filter_input = shown;
-                self.filter_error = None;
-                self.selection = None;
-                self.set_active_path(self.session.view_path(child));
-                let rows = self.session.visible_len(child);
-                self.status = format!("已反过滤 · {rows} 行");
-            }
-            Err(error) => {
-                self.filter_error = Some(error.clone());
-                self.status = format!("反过滤失败: {error}");
-            }
-        }
+        self.start_edit(Edit::Invert(current, source));
     }
 
     fn fork_active(&mut self) {
@@ -3181,42 +3199,12 @@ impl NeoLogApp {
             return;
         };
         let query = self.filter_input.clone();
-        match self.session.fork_view(parent, &query) {
-            Ok(child) => {
-                self.query_bar.remember(&query);
-                self.save_user_state();
-                let path = self.session.view_path(child);
-                self.filter_error = None;
-                self.set_active_path(path);
-                self.status = if query.trim().is_empty() {
-                    "已派生一个未过滤的子视图".to_string()
-                } else {
-                    format!("已派生子视图: {query}")
-                };
-            }
-            Err(error) => {
-                self.filter_error = Some(error.clone());
-                self.status = format!("过滤失败: {error}");
-            }
-        }
+        self.start_edit(Edit::Fork(parent, query, false));
     }
 
     fn apply_filter(&mut self) {
-        let Some(view) = self.active.last().copied() else {
-            return;
-        };
-        match self.session.update_view(view, &self.filter_input) {
-            Ok(()) => {
-                self.query_bar.remember(&self.filter_input);
-                self.save_user_state();
-                self.selection = None;
-                self.filter_error = None;
-                self.status = format!("已替换当前过滤: {}", self.filter_input);
-            }
-            Err(error) => {
-                self.filter_error = Some(error.clone());
-                self.status = format!("过滤失败: {error}");
-            }
+        if let Some(&v) = self.active.last() {
+            self.start_edit(Edit::Replace(v, self.filter_input.clone()));
         }
     }
 
@@ -3227,29 +3215,7 @@ impl NeoLogApp {
 
     fn fork_from(&mut self, parent: ViewId, query: String, side: bool) {
         self.filter_input = query.clone();
-        match self.session.fork_view(parent, &query) {
-            Ok(child) => {
-                self.query_bar.remember(&query);
-                self.save_user_state();
-                let path = self.session.view_path(child);
-                self.filter_error = None;
-                if side {
-                    self.place_side(child);
-                    self.status = format!("右侧已过滤: {query}");
-                } else {
-                    self.set_active_path(path);
-                    self.status = if query.trim().is_empty() {
-                        "已派生一个未过滤的子视图".to_string()
-                    } else {
-                        format!("已派生子视图: {query}")
-                    };
-                }
-            }
-            Err(error) => {
-                self.filter_error = Some(error.clone());
-                self.status = format!("过滤失败: {error}");
-            }
-        }
+        self.start_edit(Edit::Fork(parent, query, side));
     }
 
     fn fork_bookmarks(&mut self) {
@@ -4392,7 +4358,7 @@ impl NeoLogApp {
             let width = (ui.available_width() - 440.).clamp(120., 680.);
             let view = self.active.last().copied();
             let levels = view
-                .map(|v| stats::cached_levels(&mut self.stats_cache, &self.session, v))
+                .map(|v| stats::cached_levels(&mut self.stats_cache, &self.session, v, ui.ctx()))
                 .unwrap_or_default();
             let resp = self.query_bar.editor(
                 ui,
@@ -5052,18 +5018,10 @@ impl NeoLogApp {
         }
 
         if let Some((doc, plugin)) = plugin_change {
-            if self.session.set_doc_plugin(doc, &plugin) {
-                self.status = format!("已切换插件: {plugin}（时间轴已重建）");
-            }
+            self.start_edit(Edit::Plugin(doc, plugin));
         }
         if let Some((doc, encoding)) = encoding_change {
-            match self.session.set_doc_encoding(doc, encoding) {
-                Ok(()) => {
-                    self.invalidate_positions(doc);
-                    self.status = format!("已按 {} 重新读取", encoding.label());
-                }
-                Err(error) => self.status = format!("按 {} 重读失败: {error}", encoding.label()),
-            }
+            self.start_edit(Edit::Encoding(doc, encoding));
         }
         if let Some(doc) = open_doc_view {
             self.activate_doc(doc);
@@ -6555,11 +6513,10 @@ impl NeoLogApp {
 
     fn status_bar(&mut self, ui: &mut Ui) {
         theme::hairline(ui);
-        let levels = self
-            .active
-            .last()
-            .copied()
-            .map(|view| stats::cached_levels(&mut self.stats_cache, &self.session, view));
+        let levels =
+            self.active.last().copied().map(|view| {
+                stats::cached_levels(&mut self.stats_cache, &self.session, view, ui.ctx())
+            });
         let mut filter_level = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -6569,7 +6526,13 @@ impl NeoLogApp {
             } else {
                 theme::p().dim
             };
-            if let Some(progress) = self.loader.status() {
+            if let Some(label) = self.task_status() {
+                ui.spinner();
+                ui.small(label);
+                if ui.small_button("取消").clicked() {
+                    self.cancel_task();
+                }
+            } else if let Some(progress) = self.loader.status() {
                 ui.spinner();
                 ui.label(RichText::new(progress).size(10.5));
                 if ui.small_button("取消加载").clicked() {
@@ -6657,6 +6620,7 @@ impl eframe::App for NeoLogApp {
             self.save_user_state();
             self.save_session(true);
         }
+        self.poll_discovery(ctx);
         let kicked = self
             .watcher
             .as_ref()
@@ -6671,6 +6635,7 @@ impl eframe::App for NeoLogApp {
         if structure != self.saved_structure && structure != self.save_failed_rev {
             self.save_session(true);
         }
+        self.poll_tasks(ctx);
         self.handle_drops(ctx);
         self.handle_shortcuts(ctx);
         self.fix_active();
@@ -6763,13 +6728,9 @@ impl eframe::App for NeoLogApp {
                         self.selection = None;
                         self.pending_scroll = Some(log_view::Scroll::Row(row));
                     }
-                    Some(crate::timeline::Action::Range(start, end)) => match self
-                        .session
-                        .derive_range(view, start, end, &[], neolog_core::McapClock::LogTime, None)
-                    {
-                        Ok(child) => self.set_active_path(self.session.view_path(child)),
-                        Err(e) => self.status = e,
-                    },
+                    Some(crate::timeline::Action::Range(start, end)) => {
+                        self.start_edit(Edit::Range(view, start, end))
+                    }
                     None => {}
                 }
             }
@@ -6848,6 +6809,9 @@ impl eframe::App for NeoLogApp {
         if self.open_requested {
             self.open_requested = false;
             self.pick_files();
+        }
+        if self.discovery.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
         if self.loader.needs_start() {
             ctx.request_repaint();
@@ -6951,33 +6915,20 @@ fn sync_row(s: &Session, from: ViewId, row: usize, to: ViewId) -> usize {
     fn through_filters(s: &Session, from: ViewId, mut row: usize, to: ViewId) -> Option<usize> {
         let a = s.view_path(from);
         let b = s.view_path(to);
-        let common = a.iter().zip(&b).take_while(|(l, r)| l == r).count();
-        if common == 0 {
+        if a.first() != b.first()
+            || a.iter().chain(&b).any(|&id| {
+                s.view(id)
+                    .is_none_or(|n| n.parent.is_some() && !matches!(n.base, Base::View(_)))
+            })
+        {
             return None;
         }
-        for &id in a[common..].iter().rev() {
-            let v = s.view(id)?;
-            if !matches!(v.base, Base::View(_)) {
-                return None;
-            }
-            if !v.filters.is_all() {
-                let neolog_core::Rows::Bits(rows) = &v.rows else {
-                    return None;
-                };
-                row = rows.bits.select(row)?;
-            }
+        // All masks are indexed by the same root order, even across sibling filters.
+        if let neolog_core::Rows::Bits(r) = &s.view(from)?.rows {
+            row = r.bits.select(row)?;
         }
-        for &id in &b[common..] {
-            let v = s.view(id)?;
-            if !matches!(v.base, Base::View(_)) {
-                return None;
-            }
-            if !v.filters.is_all() {
-                let neolog_core::Rows::Bits(rows) = &v.rows else {
-                    return None;
-                };
-                row = rows.bits.count_before(row);
-            }
+        if let neolog_core::Rows::Bits(r) = &s.view(to)?.rows {
+            row = r.bits.count_before(row);
         }
         Some(row)
     }

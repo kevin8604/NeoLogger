@@ -3,7 +3,7 @@ use eframe::egui::{self, pos2, vec2, Rect, Ui};
 use neolog_core::{matcher::SearchMatcher, BitsSource, LineRef, Rows, Session, Severity, ViewId};
 use std::collections::{BTreeSet, HashMap};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct ContextRows {
     windows: HashMap<ViewId, HashMap<LineRef, (usize, usize)>>,
     key: Option<(ViewId, u64)>,
@@ -36,7 +36,7 @@ impl ContextRows {
         self.key = None;
     }
     pub fn ensure(&mut self, s: &Session, v: ViewId) {
-        let key = (v, s.revision());
+        let key = (v, s.rows_rev(v));
         if self.key == Some(key) {
             return;
         }
@@ -139,7 +139,7 @@ impl ContextRows {
         (row - lo, None)
     }
     pub fn line(&self, s: &Session, v: ViewId, row: usize) -> Option<LineRef> {
-        if self.key != Some((v, s.revision())) {
+        if self.key != Some((v, s.rows_rev(v))) {
             return s.line_ref(v, row);
         }
         let (base, lr) = self.resolve(row);
@@ -151,7 +151,7 @@ pub const MARKS: [&str; 5] = ["错误", "警告", "书签", "查找", "自定义
 const BINS: usize = 2048;
 #[derive(Default)]
 pub struct Ruler {
-    key: Option<(ViewId, u64, Option<u64>, [bool; 5])>,
+    key: Option<(ViewId, u64, u64, u64, Option<u64>, [bool; 5])>,
     cursor: usize,
     marks: Vec<[Option<usize>; 5]>,
 }
@@ -163,8 +163,33 @@ impl Ruler {
         find: Option<&SearchMatcher>,
         enabled: [bool; 5],
     ) -> bool {
-        let key = (v, s.revision(), find.map(SearchMatcher::key), enabled);
+        let key = (
+            v,
+            s.rows_rev(v),
+            s.bookmark_rev(),
+            s.highlight_rev(),
+            find.map(SearchMatcher::key),
+            enabled,
+        );
         let len = s.visible_len(v);
+        if self.key != Some(key)
+            && self.key.is_some_and(|mut k| {
+                k.2 = key.2;
+                k == key
+            })
+            && s.view_docs(v).len() == 1
+        {
+            self.key = Some(key);
+            let bins = self.marks.len();
+            for bin in &mut self.marks {
+                bin[2] = None;
+            }
+            if enabled[2] {
+                for row in s.bookmarked_rows(v) {
+                    self.marks[row * bins / len][2].get_or_insert(row);
+                }
+            }
+        }
         if self.key != Some(key) {
             self.key = Some(key);
             self.cursor = 0;

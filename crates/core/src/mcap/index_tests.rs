@@ -24,7 +24,7 @@ impl Fixture {
         let file = File::open(&self.source).unwrap();
         let len = file.metadata().unwrap().len();
         McapBag::empty(Storage::File {
-            reader: RefCell::new((BufReader::with_capacity(16 * 1024, file), 0)),
+            reader: Mutex::new((BufReader::with_capacity(16 * 1024, file), 0)),
             len,
         })
     }

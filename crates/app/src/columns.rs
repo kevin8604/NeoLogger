@@ -210,9 +210,9 @@ impl State {
                     }
                 });
             }
-            if self.sampled != Some((v, s.revision())) {
+            if self.sampled != Some((v, s.rows_rev(v))) {
                 self.fields = crate::query_bar::sample_fields(s, v);
-                self.sampled = Some((v, s.revision()));
+                self.sampled = Some((v, s.rows_rev(v)));
             }
             ui.horizontal(|ui| {
                 ui.add(

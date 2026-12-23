@@ -154,7 +154,7 @@ impl Bar {
     }
     fn estimate(&mut self, s: &Session, v: ViewId) -> String {
         if let Some((id, rev, label)) = &self.preview {
-            if *id == v && *rev == s.revision() {
+            if *id == v && *rev == s.rows_rev(v).max(s.highlight_rev()).max(s.bookmark_rev()) {
                 return label.clone();
             }
         }
@@ -183,7 +183,11 @@ impl Bar {
             "采样 {total} 行，预计直接命中约 {} 行（不计上下文与堆栈扩展）",
             hits * n / total.max(1)
         );
-        self.preview = Some((v, s.revision(), label.clone()));
+        self.preview = Some((
+            v,
+            s.rows_rev(v).max(s.highlight_rev()).max(s.bookmark_rev()),
+            label.clone(),
+        ));
         label
     }
     #[allow(clippy::too_many_arguments)]
@@ -280,9 +284,9 @@ impl Bar {
                     .strip_prefix("field:")
                     .filter(|t| !t.contains(['=', '>', '<']))
                 {
-                    if self.sampled != Some((v, s.revision())) {
+                    if self.sampled != Some((v, s.rows_rev(v))) {
                         self.fields = sample_fields(s, v);
-                        self.sampled = Some((v, s.revision()));
+                        self.sampled = Some((v, s.rows_rev(v)));
                     }
                     for k in self
                         .fields

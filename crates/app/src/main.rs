@@ -8,6 +8,7 @@ mod config;
 mod demo;
 mod details;
 mod export;
+mod jobs;
 mod loader;
 mod log_fields;
 mod log_view;

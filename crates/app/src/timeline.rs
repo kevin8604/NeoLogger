@@ -20,6 +20,7 @@ struct Bin {
 pub struct Timeline {
     pub open: bool,
     key: Option<(ViewId, u64)>,
+    marks_rev: u64,
     bounds: Option<Span>,
     window: Option<Span>,
     selection: Option<Span>,
@@ -84,7 +85,23 @@ impl Timeline {
         };
     }
     fn build(&mut self, s: &Session, v: ViewId) -> bool {
-        let key = Some((v, s.revision()));
+        let key = Some((v, s.rows_rev(v)));
+        if self.key == key && self.marks_rev != s.bookmark_rev() {
+            if let Some(w) = self.window.filter(|_| !self.bins.is_empty()) {
+                for b in &mut self.bins {
+                    b.marks = 0;
+                }
+                for i in s.bookmarked_rows(v) {
+                    if i >= self.cursor {
+                        break;
+                    }
+                    if let Some(t) = stamp(s, v, i).filter(|&t| t >= w.0 && t <= w.1) {
+                        self.bins[((fraction(w, t) * N as f32) as usize).min(N - 1)].marks += 1;
+                    }
+                }
+            }
+            self.marks_rev = s.bookmark_rev();
+        }
         if key != self.key {
             let keep = self.key.is_some_and(|(id, _)| id == v);
             let window = if keep && self.window != self.bounds {
@@ -95,6 +112,7 @@ impl Timeline {
             let selection = if keep { self.selection } else { None };
             *self = Self {
                 key,
+                marks_rev: s.bookmark_rev(),
                 open: true,
                 sorted: true,
                 stop: s.visible_len(v),
@@ -118,7 +136,7 @@ impl Timeline {
                         let bin = &mut self.bins[((fraction(w, t) * N as f32) as usize).min(N - 1)];
                         bin.total += 1;
                         bin.first.get_or_insert(i);
-                        bin.marks += usize::from(s.is_bookmarked(lr));
+                        bin.marks += usize::from(s.is_bookmarked(lr) && s.event_head(lr) == lr);
                         let level = if let Some(bag) = s.doc(lr.doc).and_then(|d| d.bag()) {
                             Some(bag.severity(lr.line as usize))
                         } else {

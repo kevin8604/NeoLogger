@@ -236,7 +236,7 @@ impl Session {
         let mut missing = 0usize;
         for saved in &snapshot.docs {
             let encoding = TextEncoding::parse(&saved.encoding);
-            match self.open_path_with(&saved.path, encoding) {
+            match self.open_distinct(&saved.path, encoding) {
                 Ok(id) => {
                     if let Some(slot) = self.docs.get_mut(id as usize) {
                         slot.day_base = saved.day_base;
@@ -339,10 +339,10 @@ impl Session {
             } else {
                 None
             };
-            let set = self.bookmarks.entry(entry.doc).or_default();
+            let mut set = std::collections::BTreeSet::new();
             for (line, note) in &entry.notes {
                 if (*line as usize) < length || doc_missing {
-                    self.notes.insert(
+                    std::sync::Arc::make_mut(&mut self.notes).insert(
                         crate::LineRef {
                             doc: entry.doc,
                             line: *line,
@@ -353,9 +353,22 @@ impl Session {
             }
             for line in &entry.lines {
                 if (*line as usize) < length || doc_missing {
-                    set.insert(legacy.as_ref().map_or(*line, |order| order[*line as usize]));
+                    let line = legacy.as_ref().map_or(*line, |order| order[*line as usize]);
+                    set.insert(if doc_missing {
+                        line
+                    } else {
+                        self.event_head(crate::LineRef {
+                            doc: entry.doc,
+                            line,
+                        })
+                        .line
+                    });
                 }
             }
+            std::sync::Arc::make_mut(&mut self.bookmarks)
+                .entry(entry.doc)
+                .or_default()
+                .extend(set);
         }
     }
 

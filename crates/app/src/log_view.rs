@@ -245,12 +245,83 @@ pub enum RowAction {
 /// when the view, session revision or wrap width changes.
 #[derive(Default)]
 pub struct WrapCache {
+    pending: Option<(
+        (ViewId, u64, usize, bool),
+        crate::jobs::Job<(Vec<u32>, Vec<u64>)>,
+    )>,
+    cancelled: Option<(ViewId, u64, usize, bool)>,
+    generation: Option<u64>,
     key: Option<(ViewId, u64, usize, bool)>,
     counts: Vec<u32>,
     prefix: Vec<u64>,
 }
 
 impl WrapCache {
+    fn ready(
+        &mut self,
+        ui: &mut egui::Ui,
+        s: &Session,
+        v: ViewId,
+        cols: usize,
+        context: &ContextRows,
+        message: bool,
+    ) -> bool {
+        let key = (v, context.generation, cols, message);
+        if self.key == Some(key) {
+            self.pending = None;
+            return true;
+        }
+        if self.cancelled == Some(key) {
+            return false;
+        }
+        let len = context.len(s, v);
+        if self
+            .key
+            .is_some_and(|(id, _, c, m)| id == v && c == cols && m == message)
+            && self
+                .generation
+                .is_some_and(|old| s.appended_after(v) == Some((old, self.counts.len())))
+            && len == s.visible_len(v)
+            && len.saturating_sub(self.counts.len()) < 4096
+        {
+            self.extend(s, v, cols, context, message);
+            self.key = Some(key);
+        } else if len < crate::jobs::LARGE {
+            self.pending = None;
+            self.ensure(s, v, cols, context, message);
+        } else {
+            if self.pending.as_ref().is_none_or(|(k, _)| *k != key) {
+                let mut snapshot = s.clone();
+                let cx = context.clone();
+                self.pending = Some((
+                    key,
+                    crate::jobs::Job::start(move |token| {
+                        snapshot.set_scan_control(Some(token));
+                        let mut cache = WrapCache::default();
+                        cache.ensure(&snapshot, v, cols, &cx, message);
+                        (cache.counts, cache.prefix)
+                    }),
+                ));
+            }
+            match self.pending.as_ref().unwrap().1.poll(ui.ctx()) {
+                Some(Ok((counts, prefix))) => {
+                    self.pending = None;
+                    self.counts = counts;
+                    self.prefix = prefix;
+                    self.key = Some(key);
+                }
+                res => {
+                    if res.is_some() || ui.small_button("正在计算换行 · 取消").clicked() {
+                        self.pending = None;
+                        self.cancelled = Some(key);
+                    }
+                    return false;
+                }
+            }
+        }
+        self.generation = Some(s.rows_rev(v));
+        true
+    }
     fn ensure(
         &mut self,
         session: &Session,
@@ -269,7 +340,22 @@ impl WrapCache {
         self.prefix.clear();
         self.prefix.reserve(rows + 1);
         self.prefix.push(0);
-        for idx in 0..rows {
+        self.extend(session, view, cols, context, message);
+        self.key = Some(key);
+    }
+
+    fn extend(
+        &mut self,
+        session: &Session,
+        view: ViewId,
+        cols: usize,
+        context: &ContextRows,
+        message: bool,
+    ) {
+        for idx in self.counts.len()..context.len(session, view) {
+            if idx % 1024 == 0 && session.scan_cancelled() {
+                break;
+            }
             let count = context
                 .line(session, view, idx)
                 .map(|lr| {
@@ -286,7 +372,6 @@ impl WrapCache {
             let total = self.prefix.last().copied().unwrap_or(0) + count as u64;
             self.prefix.push(total);
         }
-        self.key = Some(key);
     }
 
     fn visual_offset(&self, row: usize, row_h: f32) -> f32 {
@@ -337,6 +422,8 @@ struct FoldEntry {
 /// one row with a `×N` badge. Only rebuilt when the view or its rows change.
 #[derive(Default)]
 pub struct FoldCache {
+    pending: Option<((ViewId, u64, [bool; 3]), crate::jobs::Job<Vec<FoldGroup>>)>,
+    cancelled: Option<(ViewId, u64, [bool; 3])>,
     pub context: ContextRows,
     ruler: Ruler,
     key: Option<(ViewId, u64, [bool; 3])>,
@@ -348,6 +435,58 @@ pub struct FoldCache {
 }
 
 impl FoldCache {
+    fn ready(&mut self, ui: &mut egui::Ui, s: &Session, v: ViewId, p: &Preferences) -> bool {
+        let key = (
+            v,
+            self.context.generation,
+            [p.stacks, p.repeats, p.templates],
+        );
+        if self.key == Some(key) || self.context.len(s, v) < crate::jobs::LARGE {
+            self.pending = None;
+            self.ensure(s, v, p);
+            return true;
+        }
+        if self.cancelled == Some(key) {
+            return false;
+        }
+        if self.pending.as_ref().is_none_or(|(k, _)| *k != key) {
+            let mut snapshot = s.clone();
+            let context = self.context.clone();
+            let prefs = p.clone();
+            self.pending = Some((
+                key,
+                crate::jobs::Job::start(move |token| {
+                    snapshot.set_scan_control(Some(token));
+                    let mut cache = FoldCache {
+                        context,
+                        ..Default::default()
+                    };
+                    cache.ensure(&snapshot, v, &prefs);
+                    cache.groups
+                }),
+            ));
+        }
+        match self.pending.as_ref().unwrap().1.poll(ui.ctx()) {
+            Some(Ok(groups)) => {
+                self.pending = None;
+                if self.key.is_none_or(|k| k.0 != v || k.2 != key.2) {
+                    self.expanded.clear();
+                }
+                self.groups = groups;
+                self.key = Some(key);
+                self.total = self.context.len(s, v);
+                self.rebuild_entries();
+                true
+            }
+            result => {
+                if result.is_some() || ui.small_button("正在计算折叠 · 取消").clicked() {
+                    self.pending = None;
+                    self.cancelled = Some(key);
+                }
+                false
+            }
+        }
+    }
     pub fn all(&mut self, expanded: bool) {
         self.expand_next = Some(expanded);
     }
@@ -376,6 +515,9 @@ impl FoldCache {
         let mut cur = String::new();
         let mut last = None;
         while row < rows {
+            if s.scan_cancelled() {
+                return;
+            }
             let Some(lr) = self.context.line(s, v, row) else {
                 break;
             };
@@ -533,7 +675,7 @@ pub struct ColumnsCache {
 
 impl ColumnsCache {
     fn ensure(&mut self, session: &Session, view: ViewId) {
-        let key = (view, session.revision());
+        let key = (view, session.rows_rev(view));
         if self.key == Some(key) {
             return;
         }
@@ -571,6 +713,7 @@ impl ColumnsCache {
 /// cache is dropped when the session, font size or find query changes.
 #[derive(Default)]
 pub struct RowCache {
+    rows_key: Option<(ViewId, u64)>,
     key: Option<(u64, u32, Option<u64>)>,
     frame: u64,
     rows: HashMap<LineRef, RowPaint>,
@@ -599,7 +742,7 @@ impl RowCache {
     fn begin(&mut self, session: &Session, font_size: f32, find: Option<&SearchMatcher>) {
         self.frame = self.frame.wrapping_add(1);
         let key = (
-            session.revision(),
+            session.highlight_rev(),
             font_size.to_bits(),
             find.map(SearchMatcher::key),
         );
@@ -773,6 +916,11 @@ pub fn show(
     let gutter_w =
         if context.filtered { 14. } else { 0. } + 6.0 + 16.0 + char_w * digits as f32 + 10.0;
     let find = opts.find;
+    let rows_key = Some((view, session.rows_rev(view)));
+    if row_cache.rows_key != rows_key {
+        row_cache.rows_key = rows_key;
+        row_cache.key = None;
+    }
     row_cache.begin(session, font_size, find);
 
     let mut out = Response {
@@ -783,8 +931,25 @@ pub fn show(
     };
 
     ui.spacing_mut().item_spacing.y = 0.0;
+    if !opts.fold {
+        fold_cache.pending = None;
+        fold_cache.cancelled = None;
+    }
+    if !opts.wrap && !opts.columns {
+        wrap_cache.pending = None;
+        wrap_cache.cancelled = None;
+    }
+    if opts.wrap {
+        let cols = (((ui.available_width() - gutter_w - 24.).max(char_w * 8.) / char_w).floor()
+            as usize)
+            .max(8);
+        opts.wrap = wrap_cache.ready(ui, session, view, cols, context, false);
+    }
     if opts.fold {
-        fold_cache.ensure(session, view, opts.prefs);
+        opts.fold = fold_cache.ready(ui, session, view, opts.prefs);
+    }
+    let context = &fold_cache.context;
+    if opts.fold {
         if let Some(Scroll::Row(row)) = opts.scroll {
             if row < total {
                 let e = fold_cache.entry(fold_cache.entry_of_row(row));
@@ -833,7 +998,7 @@ pub fn show(
     } else if opts.wrap {
         let wrap_width = (ui.available_width() - gutter_w - 24.0).max(char_w * 8.0);
         let cols = ((wrap_width / char_w).floor() as usize).max(8);
-        wrap_cache.ensure(session, view, cols, context, false);
+
         let offset = match opts.scroll {
             Some(Scroll::Offset(offset)) => Some(offset),
             Some(Scroll::Row(row)) => Some(wrap_cache.visual_offset(row, row_h)),
@@ -861,7 +1026,7 @@ pub fn show(
         out.bottom = out.scroll_offset + out.viewport_height + 2. >= output.content_size.y;
     } else if opts.columns {
         columns_cache.ensure(session, view);
-        let layout = columns_cache.state.header(
+        let mut layout = columns_cache.state.header(
             ui,
             session,
             view,
@@ -873,7 +1038,9 @@ pub fn show(
             columns_cache.span_days,
         );
         if let Some(cols) = layout.wrap_cols {
-            wrap_cache.ensure(session, view, cols, context, true);
+            if !wrap_cache.ready(ui, session, view, cols, context, true) {
+                layout.wrap_cols = None;
+            }
         }
         let offset = |i: usize| {
             if layout.wrap_cols.is_some() {
@@ -2427,6 +2594,46 @@ mod tests {
         let view = session.create_doc_view(doc).unwrap();
         let lr = session.line_ref(view, 0).unwrap();
         (session, lr)
+    }
+
+    #[test]
+    fn large_layout_uses_latest_width_and_stats_survive_unrelated_marks() {
+        let n = crate::jobs::LARGE + 5;
+        let (mut s, lr) = session_with(&"ERROR example message\n".repeat(n));
+        let v = s.roots()[0];
+        let mut wrap = WrapCache::default();
+        let mut fold = FoldCache::default();
+        fold.context.ensure(&s, v);
+        let ctx = egui::Context::default();
+        let mut stats = crate::stats::StatsCache::default();
+        let mut ready = false;
+        let start = std::time::Instant::now();
+        let mut first = true;
+        while !ready {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if first {
+                        wrap.ready(ui, &s, v, 5, &fold.context, false);
+                        first = false;
+                    }
+                    let w = wrap.ready(ui, &s, v, 80, &fold.context, false);
+                    let f = fold.ready(ui, &s, v, &Preferences::default());
+                    let levels = crate::stats::cached_levels(&mut stats, &s, v, ctx);
+                    ready = w && f && levels.iter().sum::<usize>() == n;
+                });
+            });
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+        assert_eq!(wrap.counts, vec![1; n]);
+        assert_eq!(fold.total, n);
+        s.toggle_bookmark(lr);
+        assert_eq!(
+            crate::stats::cached_levels(&mut stats, &s, v, &ctx)
+                .iter()
+                .sum::<usize>(),
+            n
+        );
     }
 
     #[test]

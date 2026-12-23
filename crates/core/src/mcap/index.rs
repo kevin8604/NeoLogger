@@ -38,7 +38,7 @@ impl McapBag {
         let Storage::File { reader, len } = &self.storage else {
             return None;
         };
-        let stat = reader.borrow().0.get_ref().metadata().ok()?;
+        let stat = reader.lock().unwrap().0.get_ref().metadata().ok()?;
         if stat.len() != *len {
             return None;
         }

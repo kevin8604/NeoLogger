@@ -11,9 +11,9 @@
 | 多级过滤 | 不可变视图树，子视图物化父视图的行引用 |
 | 书签跨视图稳定 | 书签以物理位置 `(DocId, line)` 为键，而非视图行号 |
 | 模块差异可扩展 | `LogPlugin` trait + 注册表自动探测 + JSON 声明式插件 |
-| 大结果集过滤省内存 | 过滤结果存为位图（1 bit/父行）+ 秩索引 |
+| 大结果集过滤省内存 | 根坐标位图或稀疏行号，子视图完全命中时共享父掩码 |
 | 工作现场可恢复 | 视图树/书签/规则/当前标签序列化为 JSON |
-| 日志实时增长与轮转 | 轮询长度 / mtime / 创建时间 / 4 KB 前缀，区分追加与重写后重载并重建视图；F5 手动重载 |
+| 日志实时增长与轮转 | 文件通知与定时检查，后台读取增量，重写时重建受影响视图 |
 | 纯 Rust、单进程 | eframe/egui 立即模式 GUI，无 Node/WebView 依赖 |
 
 非目标（当前版本）：写入/编辑日志、跨进程二进制插件（dylib 热加载）、嵌入式脚本、全文索引与搜索替换。
@@ -61,9 +61,9 @@ neo_log/
 ## 3. 核心数据模型
 
 ### 3.1 物理层：`LogDoc`（[source.rs](crates/core/src/source.rs)）
-
-- `LogDoc::open`（source.rs:50）用 `memmap2` 映射文件；若整个文件不是合法 UTF-8，退化为一次性有损转码 `String`，避免逐行校验的不可预测性。
-- 打开时构建 `line_starts: Vec<usize>`：`line_text(line)`（source.rs:97）用二分定位切片，`O(log n)` 取行且零拷贝。
+- LogDoc 优先映射合法 UTF-8 文本，按 BOM 或指定编码处理 UTF-16 和 GB18030。跟随开始后改用可增长的 UTF-8 缓冲。
+- 普通文本按字节偏移数组直接取行，正文、偏移、时间和事件索引通过 Arc 供后台任务共享。
+- 打开或更换插件时逐行解析时间并记录事件起点。有时间戳时，续行继承上一个时间，文件头缺失时间的行归入首个事件。整个文件没有时间戳时按单行处理。
 - 每行的时间戳在打开/切换插件时预计算为 `Vec<i64>`（纳秒），无时间戳的行向前填充（多行堆栈/异常归入同一条事件）；文件头无时间戳的行向后填充。
 - `LineRef { doc: DocId, line: u32 }`（source.rs:11）是全局稳定的物理行引用。
 
@@ -74,14 +74,14 @@ pub enum Base { Doc(DocId), Merged(Vec<DocId>), View(ViewId) }
 pub enum Rows {
     Doc(DocId),                        // 整篇文档，零物化
     List(Arc<Vec<LineRef>>),           // 合并结果
-    Bits(BitRows),                     // 过滤结果：父行位图
+    Bits(BitRows),                     // 文档或时间轴坐标中的命中位置
 }
 pub struct BitRows { source: BitsSource, bits: Arc<Bitmap> }
 pub enum BitsSource { Doc(DocId), List(Arc<Vec<LineRef>>), Parent(Arc<Rows>) }
 pub struct ViewNode {
     id, title, query,
     base: Base,
-    filters: Vec<Filter>,
+    filters: Query,
     rows: Rows,
     parent: Option<ViewId>,
     children: Vec<ViewId>,
@@ -91,10 +91,10 @@ pub struct ViewNode {
 - 顶层视图有两种：文档视图 `Base::Doc`、合并视图 `Base::Merged`。
 - 任意视图都可以 `fork_view` 派生 `Base::View(parent)` 的子视图，层级不限。
 - `Rows::Doc` 指向整篇文档，完全不物化；合并视图物化为 `Arc<Vec<LineRef>>`。
-- 过滤结果统一为 `Rows::Bits`（session.rs:742）：对父视图的每个候选行置 1 bit，再 `finish()` 建立累计秩表；`select(k)`（bits.rs:62）二分秩表 + 清除低位即得第 k 个命中行，`count_before`（bits.rs:78）用于渲染时定位。
+- session/scan.rs 按父结果的有效位置顺序扫描。新掩码直接引用原文档或共享的合并列表。Bitmap::positions 顺序迭代，select 与 count_before 负责跳转。稀疏结果直接保存有序行号，密集结果保存位图与秩表。
 - `Rows::len` 对位图返回 `count_ones()`（session.rs:78），而不是候选行数。
 - 子视图的空过滤直接克隆父视图的 `Rows`（含 `Arc`），零分配。
-- `Session::revision`（session.rs:150）在行集合、插件、规则、重载等任何可能改变渲染的变化时自增，UI 缓存（换行布局、折叠分组、列宽采样）以 `(ViewId, revision …)` 为键失效。
+- 后台编辑以 Session::revision() 验证快照是否过期。界面分别跟踪 rows_rev、content_rev、bookmark_rev、highlight_rev。appended_after 记录上次行版本和可复用的前缀长度。普通追加不触发结构快照写盘。
 
 每个标签页对应一个根视图，派生过滤只在标签页内部形成层级：
 
@@ -113,7 +113,7 @@ pub struct ViewNode {
 | --- | --- | --- | --- |
 | 插件行样式 | `RowStyle` | 文档（随插件） | 级别着色、错误行背景、粗体 |
 | 高亮规则 | `HighlightRule` | Global / Doc / Plugin | 关键词行背景、文字着色/加粗 |
-| 书签 | `BTreeMap<DocId, BTreeSet<u32>>` | 文档 | 不随过滤/合并改变 |
+| 书签 | 共享的文档到事件首行集合 | 文档 | 恢复时将同一事件的多行标记合并 |
 | 选中行 | `Option<LineRef>` | 应用 | 状态栏显示文件/行号/时间 |
 | 文本选区 | `Selection { anchor_row, anchor_byte, focus_row, focus_byte }` | 应用 + 当前视图 | 跨行时为多个字节区间；视图/过滤切换即清空 |
 
@@ -125,11 +125,11 @@ pub struct ViewNode {
 
 ```
 rfd 选择 / 拖拽 / Ctrl+O
-  → Session::open_path
-      → LogDoc::open (mmap + line_starts)
+  → loader.rs 后台按选择顺序打开，支持进度与取消
+      → LogDoc::open_progress（编码识别、行索引）
       → PluginRegistry::detect(path, sample)   // sniff 分数最高且 > 0
-      → plugin.timestamp 逐行解析，forward-fill
-  → Session::create_doc_view (Rows::Doc，零物化)
+      → Session::prepare_document（时间填充、事件边界位图）
+  → Session::attach_prepared → Session::create_doc_view（Rows::Doc）
   → App 切换到该视图
 ```
 
@@ -142,21 +142,21 @@ rfd 选择 / 拖拽 / Ctrl+O
       → Rows::List(merged)
 ```
 
-归并是稳定的：时间相同先按文档传入顺序，再按行号，因此每个文件内部顺序不会被打乱（merge.rs:8）。
+合并时以时间、文档传入顺序和物理行号稳定排序。内部时间倒序的文本文件先生成按时间排列的索引，单文件阅读仍保持原始顺序。
 
 ### 4.3 派生 / 更新子视图（过滤）
 
 ```
 过滤框输入 / 右键筛选 / 标签条 ＋ → 派生子视图
-  → parse_query → Vec<Filter>
+  → parse_query → Query
   → compute_rows(Base::View(parent), filters)
       → 从 parent.rows 逐行构造 MatchCtx { text, plugin, time, bookmarked }
-      → filters.iter().all(matches)（AND 语义）
-      → 命中的候选下标写入 Bitmap，finish() 建秩表
-      → Rows::Bits { source: Parent(父行), bits }
+      → 求值布尔表达式，展开上下文与命中事件
+      → 在根坐标设置命中位，finish() 建立秩表或稀疏行号
+      → Rows::Bits { source: Doc 或 List, bits }
 ```
 
-`update_view`（session.rs:407）原地替换过滤条件后调用 `recompute_subtree`（session.rs:660），递归重算该节点及其所有后代。文档插件切换也会触发 `rebuild_all`，因为时间/级别语义可能改变。合并视图的过滤使用 `BitsSource::List`，文档视图的过滤使用 `BitsSource::Doc`，位图长度始终等于候选行数。
+替换过滤条件会重算该节点及后代。切换插件重建对应文档的时间与事件索引，以及依赖该文档的视图树。大视图派生、替换、反过滤、查找、折叠、换行和统计使用后台工作队列，切换条件后取消旧任务。后台使用共享只读快照，界面按请求与版本校验结果。详见 [P0 性能报告](PERFORMANCE.md)。
 
 标签条（app.rs:2267）只渲染根视图，并位于唯一一行外壳里：左侧是 `☰` 菜单（app.rs:1942）与侧栏开关 `◧`，中间标签区放在横向 `ScrollArea` 中，标签再多也只横向滚动、不换行；每个标签显示标题、根类型标记（`▤` 文档 / `⇄` 合并）与关闭 `×`，活动标签额外显示派生层级的路径 chip。点击标签调用 `activate_root`（app.rs:1544）恢复该标签上次停留的叶子；关闭标签调用 `close_tab`（app.rs:1565），`Session::remove_view` 会一并删除它的整棵子树。
 
@@ -217,30 +217,24 @@ revision/视图/列宽变化
 ### 4.7 tail 跟随、轮转检测与手动重载
 
 ```
-勾选“跟随” → follow = true，WatchFile 记录 FileStamp{len, modified, created, head}
-每 600ms（F5 / 文件菜单“重新加载全部”走同一套分类）：
-  → file_stamp：metadata + 读取前 4 KB 做 DefaultHasher 指纹
-  → 与上次比较：
-      文件消失             → 只提示一次“已消失”，保留内容；重新出现按重写处理
-      created 变化 / 变短 / 同长但前缀变化 → ChangeKind::Rewrite
-      变长且旧前缀不变     → ChangeKind::Append
-      完全相同             → 跳过（手动重载仍会强制重读）
-  → Session::reload_doc(doc, mode)（session.rs:246）
-      → 重新 mmap / 重建行索引 / 重算时间轴
-      → 重建全部视图（位图按新行数重建）
-      → Append：裁剪越界书签；Rewrite：丢弃该文档全部书签
-      → revision += 1
-  → Rewrite 时同时清空指向该文档的选中行；跟随模式滚到底部
+开启跟随 → 后台释放文本映射，复用行、时间、事件索引，保留可增长的 UTF-8 缓冲
+  → 文件变化通知或约 600 ms 定时检查，比较长度、修改时间、创建时间与首尾样本
+  → 普通追加从最后一个完整换行后读取，重新解码未结束的行并解析时间
+      → publish_append 更新文本、行偏移、时间及事件边界
+      → refresh_tail 更新受影响的根视图、后代掩码与秩表
+      → 顺序追加可延长合并列表，迟到、同时间冲突或旧行变化时重建受影响的合并树
+  → 截断或重写从磁盘重新加载，清除失效的书签、选区和导航位置
+  → F5 在后台检查全部文件
 ```
 
-轮询而非平台 inotify/ReadDirectoryChangesW，是为了零额外依赖、跨平台一致；代价是 600ms 延迟。`created` 提供 rename+新建式轮转的身份判据（文件系统不支持创建时间时为 `None`），4 KB 前缀负责发现等长的就地重写。重载失败（文件被占用）只更新状态栏，不中断跟随。
+关闭普通文档的最后一个视图时检查其他根视图（包括合并视图）。无引用文档释放正文与索引，保留空槽以保持其他 ID 稳定。已取消的读任务退出后释放其持有的共享引用。会话快照排除空槽。
 
-书签策略：追加不移动行号，保留；轮转/截断后物理行号指向不同内容，必须丢弃并在状态栏报告数量。注意 Windows 上映射中的文件仍可被其他进程追加，但截断会被拒绝（`ERROR_USER_MAPPED_FILE`），因此 `copytruncate` 式轮转需要先关闭 NeoLogger 中的该文件。
+跟随中的文本使用自有缓冲，避免 Windows 文件映射阻止 copytruncate。未开启跟随时，合法 UTF-8 文件仍优先使用只读映射。
 
 ### 4.8 会话持久化
 
 ```
-关闭窗口 / 点击“保存会话”
+视图结构变化 / 关闭窗口 / 点击“保存会话”
   → App::snapshot：Session::snapshot + active 标签路径
   → config::save_session → %APPDATA%/neo-log/session.json（pretty JSON）
 启动
@@ -248,11 +242,11 @@ revision/视图/列宽变化
       → 按 id 重建文档（open_path，恢复 plugin_id/day_base）
       → 按 id 升序重建视图（解析 query、compute_rows、挂回父子关系）
       → 恢复书签（过滤越界行）、规则（重建 Matcher，保留 id/next_rule）
-      → 全部成功才替换原 Session；任一文件缺失则整体回退示例
+      → 缺失文件保留不可用占位，其他文档正常恢复
   → active 取快照中最后一个仍存在的视图路径，否则最后一个根视图
 ```
 
-快照带 `version`；读到更高版本直接报错，避免新旧字段误解。示例/内存文档不落盘，避免下次启动指向虚构路径；打开真实文件时若当前全是示例文件，会先丢弃示例工作区，保证“示例 → 打开文件 → 关闭”这条常见路径可以正常保存。写文件为直接覆盖（非临时文件 rename），崩溃窗口极小但未做原子写。
+快照带版本号，示例文档与已释放的槽位不落盘。保存使用临时文件替换并保留备份。
 
 ### 4.9 非破坏性查找（Ctrl+F / F3）与全局搜索
 
@@ -323,7 +317,7 @@ compute：单次遍历可见行
   → Session::set_view_meta → ViewNode.title / note
 ```
 
-备注是纯展示元数据：标签页与视图栈层级的悬停提示追加“备注: …”，视图栈面板中该级标题下方显示备注。它不参与过滤/查找，也不增加 `revision`，因此改名写字不会重建位图或让换行缓存失效。持久化时 `ViewSnapshot.note` 带 `#[serde(default)]`，旧会话文件可直接读取；恢复后标题与备注原样回到标签页与视图栈。
+修改标签标题或备注会更新会话版本以便保存，行版本保持不变，已有换行和过滤结果仍可使用。
 
 ### 4.13 列对齐视图
 
@@ -484,7 +478,7 @@ pub trait LogPlugin: Send + Sync {
 - `columns` 供列对齐视图使用，默认 `None`（整行按普通文本渲染）；返回 `ColumnCell` 时可携带源行字节区间，使选区、装饰与查找仍以原始字节为准。
 - `field_contains` 与 `field` 语义一致但无字符串分配，供 `field:` 过滤逐行调用；覆盖了 `field` 的插件必须同时覆盖它（JSON Lines 已覆盖）。
 - `detect_severity` / `decorate_severity` 用字节 token 扫描实现原 `\b` 语义，不再逐行跑正则；ROS 2 插件的 `[级别] [秒.纳秒] [模块]` 前缀由一次手动解析同时供 sniff / 时间戳 / 级别 / 模块 / 列视图 / 装饰使用。
-- 用户可在侧栏为单个文档改选插件，触发 `Session::set_doc_plugin` 重算该文档时间轴与所有视图。
+- 用户可在侧栏为单个文档改选插件，后台重建该文档及其相关视图。
 - 内置插件位于 [crates/plugins/src](crates/plugins/src)：MCAP（制表符行，`topic` / `node` / `series` / 标量字段）、ROS 2（`[INFO] [sec.nanos] [node]`）、Python logging（`asctime - name - LEVEL - msg`）、JSON Lines（`timestamp`/`level`/`module` 等字段，epoch 自动换算秒/毫秒/微秒/纳秒）、通用文本。`McapPlugin` 的 sniff 分数是 0.99，高于 ROS 2 的 0.95，只匹配 `MCAP\t` 开头的行。
 
 ### 6.1 声明式 JSON 插件
@@ -514,16 +508,16 @@ pub trait LogPlugin: Send + Sync {
 | 时间戳解析 | `O(行长)` | 数字扫描快速路径（含小数位），非标准空白/格式回落正则 |
 | 大小写不敏感匹配 | `O(行长)` | ASCII 查询用 `memchr2` 定位首字节，再比较剩余字节 |
 | 正则过滤 / 正则查找 | `O(N)` | 从 HIR 提取“必须出现”的字面量先做 `memchr` 预筛，仅候选行进入正则引擎；交替与可选段不预筛 |
-| 取一行文本 | `O(log n)` | 行索引二分 + 切片 |
+| 取一行普通文本 | O(1) 定位 | 偏移数组直接切片，另计行尾清理 |
 | 合并 k 个文件 | `O(N log k)` | 堆大小 k；输出 N 个 `LineRef` |
-| 过滤一层 | `O(N_p)` | N_p 为父视图行数；结果位图为 `N_p/8` 字节 + 秩表 `N_p/64×4` 字节 |
-| 位图取第 k 行 | `O(log(N_p/64))` | 二分秩表 + 64 位内清低位 |
+| 过滤一层 | 顺序扫描父结果及掩码，另计事件和上下文展开 | N 为根行数，密集结果约 N/8 + N/16 字节，稀疏结果按命中行号存储 |
+| 位图取第 k 行 | 密集结果 O(log(N/64))，全命中或稀疏结果 O(1) | 不随视图深度增加 |
 | 重算子树 | `O(Σ N_i)` | 自顶向下；未变化的父行不重新匹配 |
 | 每帧渲染 | `O(可视行)` | `show_rows` 只构建约 50 行；样式/装饰/查找 span 与 galley 命中 `RowCache`，首帧后才解析 |
-| 查找扫描 | `O(N_v)` | 仅 `(视图, revision, 查询, 选项)` 变化时；滚动与导航为 `O(1)` |
+| 查找扫描 | `O(N_v)` | 仅 `(视图, rows_rev, 查询, 选项)` 变化时；滚动与导航为 `O(1)` |
 | 全局搜索 | `O(N_全部)` | 仅显式搜索时扫描全部文档，单个结果集上限 5000 条 |
-| 折叠分组 | `O(N_v)` | 仅 `(视图, revision)` 变化时；滚动为 `O(可视条目)` |
-| 列宽采样 | `O(min(N_v, 1500))` | 仅 `(视图, revision)` 变化时；滚动为 `O(可视行 × 4 格)` |
+| 折叠分组 | `O(N_v)` | 仅 `(视图, rows_rev)` 变化时；滚动为 `O(可视条目)` |
+| 列宽采样 | `O(min(N_v, 1500))` | 仅 `(视图, rows_rev)` 变化时；滚动为 `O(可视行 × 4 格)` |
 | 统计计算 | `O(N_v)` | 仅在面板打开且 key 变化时；直方图桶数 ≤ 240 |
 | MCAP 分析重算 | `O(Σ 字段消息数 + 诊断 Topic 消息数)` | 仅在 MCAP 数据代次或对应页面的字段、Topic、时钟、规则 key 变化时 |
 | MCAP 曲线绘制 | 数据变化 `O(Σ 曲线点数)`，视图变化 `O(可见点数 + 像素桶数)` | 稳定帧复用降采样结果；hover/点击按时间索引二分，不逐帧线性扫描 |
@@ -553,20 +547,20 @@ pub trait LogPlugin: Send + Sync {
 | `field:level=INFO` 全量扫描（logfmt 行，80 万命中） | — | 65 ms |
 | `field:frame=999999` 全量扫描（logfmt 行，1 命中） | — | 71 ms |
 
-优化手段：级别关键字改为字节 token 扫描（保留 `\b` 语义）；ROS 2 前缀由多次正则捕获改为一次手写解析；时间戳增加纯数字快路径并保留正则兜底；ASCII 大小写不敏感查找用 `memchr2` 找首字节；正则过滤与正则查找先用 `regex-syntax` HIR 提取“必须出现”的字面量做预筛（交替与可选段放弃预筛，非 ASCII 行直接交给引擎，避免破坏 Unicode 大小写折叠语义）；`plugin_for` / `rules_for` 改为借用返回、`field:` 走 `field_contains`、书签仅在过滤器需要时查询，去掉每行的临时字符串、`Arc` 克隆与哈希查找；行索引用 `memchr_iter` 扫换行；渲染层用 `RowCache` 缓存每行的样式、span 与 galley，滚动帧不再重复装饰与排版；`field:key=value` 先用 `memchr` 找 `=`（没有 `=` 的行直接判否），纯 ASCII 且无引号的行只在 `=` 之间跳跃并取名字/值，引号或非 ASCII 行回退到原分词器，并在分词前用 ASCII 大小写不敏感查找确认 key 出现。剩余的单项成本主要是统计面板的首帧全量扫描（约 120 ms），只在显式打开面板时触发。
+优化手段：级别关键字改为字节 token 扫描（保留 `\b` 语义）；ROS 2 前缀由多次正则捕获改为一次手写解析；时间戳增加纯数字快路径并保留正则兜底；ASCII 大小写不敏感查找用 `memchr2` 找首字节；正则过滤与正则查找先用 `regex-syntax` HIR 提取“必须出现”的字面量做预筛（交替与可选段放弃预筛，非 ASCII 行直接交给引擎，避免破坏 Unicode 大小写折叠语义）；`plugin_for` / `rules_for` 改为借用返回、`field:` 走 `field_contains`、书签仅在过滤器需要时查询，去掉每行的临时字符串、`Arc` 克隆与哈希查找；行索引用 `memchr_iter` 扫换行；渲染层用 `RowCache` 缓存每行的样式、span 与 galley，滚动帧不再重复装饰与排版；`field:key=value` 先用 `memchr` 找 `=`（没有 `=` 的行直接判否），纯 ASCII 且无引号的行只在 `=` 之间跳跃并取名字/值，引号或非 ASCII 行回退到原分词器，并在分词前用 ASCII 大小写不敏感查找确认 key 出现。大视图的统计计算已移入后台。
 
-进一步优化空间：把 `line_text` 所需的时间解析按需惰性化、为统计窗口缓存上次结果。会话写入已经采用临时文件 + rename，并保留 `.bak` 回退路径。
+普通文本跟随、深层过滤、关闭文档与状态栏的最新测量见 [普通日志性能对比](PERFORMANCE.md)。
 
 ## 8. 设计取舍
 
 1. **不可变视图树 vs 可变管线**：子视图引用父结果，天然支持多层过滤与一致的书签；代价是父视图更新需重算整棵子树（当前规模可接受）。
-2. **位图 vs 物化行引用**：过滤结果保留父行位图，内存约 1/64，且父行下标本就是稳定锚点；代价是取行需 `select` 二分，合并视图仍需物化 `Vec<LineRef>`。
+2. **过滤结果存储** 子视图与根共享坐标，付出密集位图按根行数分配的空间。低命中率结果转为稀疏行号。
 3. **物理行键 vs 视图行号**：书签、选中、规则都锚定 `(DocId, line)`，切换标签/过滤后仍然有效。
 4. **egui vs Web 前端**：无 Node 依赖、单可执行文件、虚拟化简单；文本排版能力有限，软换行采用等宽列估算而非完整字形测量以保持百万行可滚动。
 5. **插件在进程内 vs 动态库**：进程内零序列化开销、可直接返回借用切片；动态加载选择 JSON 声明式而非 dylib，因为 Rust 无稳定 ABI、且不希望在日志分析器里执行第三方代码。表达力不足的部分仍可编译内置插件。
-6. **轮询跟随 vs 平台事件**：轮询零依赖、跨平台一致，600ms 延迟可接受；代价是仅凭长度、mtime、创建时间和 4 KB 前缀判断变化，等长且只改前缀之后内容的就地改写会漏检。
-7. **会话恢复全有或全无**：任一文件缺失就回退示例，避免“半个工作区”造成误解；代价是移动/删除一个文件就会丢弃整次恢复（快照本身仍在磁盘上）。
-8. **查找与折叠是渲染层能力**：命中行与折叠组都不修改视图树，因此不改变书签/规则锚点，也不产生多余标签；代价是查找/折叠缓存需要监听 `revision` 并重建，且折叠只合并相邻同模板行。
+6. **跟随检测** 文件通知配合定时轮询。若长度、时间和首尾样本均未变化，中间的原地改写仍可能漏检。
+7. **会话恢复** 缺文件保留路径和占位，其他文件与视图可以继续使用。
+8. **查找与折叠是渲染层能力**：命中行与折叠组都不修改视图树，因此不改变书签/规则锚点，也不产生多余标签；代价是查找/折叠缓存需要监听 `rows_rev` 并重建，且折叠只合并相邻同模板行。
 9. **`time:` 默认按时刻**：直方图点击与不带日期的 `time:` 过滤共用「一天中的时刻」，起点晚于终点表示跨午夜；带日期的区间按绝对时间匹配。
 10. **全局搜索扫文档而非视图**：结果是物理文件中的命中，不受当前过滤影响，点击后切到该文件的未过滤视图；代价是结果按文件顺序而非时间排列，且单次上限 5000 条。
 11. **列视图由插件切分而非固定正则**：每种格式的前缀规则本就写在插件里，列视图复用同一份解析，避免 UI 与插件对“模块从哪开始”给出两种答案；代价是无前缀的续行只能落在消息列，声明式插件对字段顺序有要求。

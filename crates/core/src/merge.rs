@@ -7,13 +7,19 @@ use crate::source::{LineRef, LogDoc};
 /// then by line number, so equal timestamps keep each file's internal order.
 pub fn merge_docs(docs: &[&LogDoc]) -> Vec<LineRef> {
     let total: usize = docs.iter().map(|d| d.len()).sum();
-    let mut out = Vec::with_capacity(total);
+    let mut out = Vec::with_capacity(total + 4096.min(total / 64));
+    let orders = docs.iter().map(|d| d.merge_order()).collect::<Vec<_>>();
+    let physical = |i: usize, line: usize| {
+        orders[i]
+            .as_ref()
+            .map_or_else(|| docs[i].ordered_line(line), |order| order[line] as usize)
+    };
     let mut heap: BinaryHeap<Reverse<(i64, usize, u32)>> = BinaryHeap::new();
 
     for (idx, doc) in docs.iter().enumerate() {
         if doc.len() > 0 {
             heap.push(Reverse((
-                doc.time_at(doc.ordered_line(0)).unwrap_or(0),
+                doc.time_at(physical(idx, 0)).unwrap_or(0),
                 idx,
                 0,
             )));
@@ -24,12 +30,12 @@ pub fn merge_docs(docs: &[&LogDoc]) -> Vec<LineRef> {
         let doc = docs[idx];
         out.push(LineRef {
             doc: doc.id,
-            line: doc.ordered_line(line as usize) as u32,
+            line: physical(idx, line as usize) as u32,
         });
         let next = line as usize + 1;
         if next < doc.len() {
             heap.push(Reverse((
-                doc.time_at(doc.ordered_line(next)).unwrap_or(0),
+                doc.time_at(physical(idx, next)).unwrap_or(0),
                 idx,
                 next as u32,
             )));

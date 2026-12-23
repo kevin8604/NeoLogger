@@ -53,7 +53,7 @@ pub enum RuleScope {
     Plugin(String),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Matcher {
     Plain(Needle),
     Regex(Regex),
@@ -75,7 +75,7 @@ impl Matcher {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HighlightRule {
     pub disabled: bool,
     pub id: u64,

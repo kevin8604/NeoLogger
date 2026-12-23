@@ -47,9 +47,9 @@ impl Workbench {
         if self
             .key
             .as_ref()
-            .is_none_or(|(id, rev, k)| *id != v || *rev != s.revision() || k != &self.field)
+            .is_none_or(|(id, rev, k)| *id != v || *rev != s.rows_rev(v) || k != &self.field)
         {
-            self.key = Some((v, s.revision(), self.field.clone()));
+            self.key = Some((v, s.rows_rev(v), self.field.clone()));
             self.next = 0;
             self.rows.clear();
             self.points.clear();
@@ -132,7 +132,7 @@ impl Workbench {
                         .desired_width(136.),
                 );
                 ui.menu_button("字段 ▾", |ui| {
-                    let key = Some((v, s.revision()));
+                    let key = Some((v, s.rows_rev(v)));
                     if self.sampled != key {
                         self.fields = crate::query_bar::sample_fields(s, v);
                         self.sampled = key;

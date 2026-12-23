@@ -141,7 +141,7 @@ fn add(values: &mut BTreeMap<String, usize>, val: String, limit: usize) -> bool 
 }
 impl Browser {
     fn scan(&mut self, s: &Session, v: ViewId) -> bool {
-        let key = Some((v, s.revision()));
+        let key = Some((v, s.rows_rev(v)));
         if self.key != key {
             let same = self.key.is_some_and(|k| k.0 == v);
             if !same {
@@ -435,9 +435,9 @@ impl Inspector {
     fn load(cache: &mut Option<(LineRef, u64, Fields)>, s: &Session, l: LineRef) {
         if cache
             .as_ref()
-            .is_none_or(|r| r.0 != l || r.1 != s.revision())
+            .is_none_or(|r| r.0 != l || r.1 != s.content_rev(l.doc))
         {
-            *cache = Some((l, s.revision(), fields(s, l, true)));
+            *cache = Some((l, s.content_rev(l.doc), fields(s, l, true)));
         }
     }
     pub fn show(

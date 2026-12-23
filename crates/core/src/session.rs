@@ -11,7 +11,6 @@ use crate::plugin::Severity;
 use crate::plugin::{LogPlugin, PluginRegistry};
 use crate::source::{DocId, LineRef, LogDoc, TextEncoding};
 use crate::style::{HighlightRule, RowStyle};
-use crate::time;
 
 pub type ViewId = u32;
 
@@ -106,6 +105,7 @@ impl Rows {
     }
 }
 
+#[derive(Clone)]
 pub struct ViewNode {
     pub id: ViewId,
     pub title: String,
@@ -118,18 +118,30 @@ pub struct ViewNode {
     pub children: Vec<ViewId>,
 }
 
+#[cfg(test)]
+mod ordinary_tests;
+mod scan;
+pub use scan::ScanControl;
+
+#[derive(Clone)]
 pub struct Session {
     pub(crate) plugins: PluginRegistry,
     pub(crate) docs: Vec<LogDoc>,
     pub(crate) views: Vec<Option<ViewNode>>,
     pub(crate) roots: Vec<ViewId>,
-    pub(crate) notes: BTreeMap<LineRef, crate::persist::BookmarkNote>,
-    pub(crate) bookmarks: BTreeMap<DocId, BTreeSet<u32>>,
+    pub(crate) notes: Arc<BTreeMap<LineRef, crate::persist::BookmarkNote>>,
+    pub(crate) bookmarks: Arc<BTreeMap<DocId, BTreeSet<u32>>>,
     pub(crate) rules: Vec<HighlightRule>,
     pub(crate) next_view: ViewId,
     pub(crate) next_rule: u64,
     revision: u64,
     structure_rev: u64,
+    row_epochs: BTreeMap<ViewId, u64>,
+    appends: BTreeMap<ViewId, (u64, usize)>,
+    doc_epochs: BTreeMap<DocId, u64>,
+    marks_rev: u64,
+    rules_rev: u64,
+    scan_control: Option<Arc<ScanControl>>,
 }
 
 impl Session {
@@ -139,13 +151,19 @@ impl Session {
             docs: Vec::new(),
             views: Vec::new(),
             roots: Vec::new(),
-            notes: BTreeMap::new(),
-            bookmarks: BTreeMap::new(),
+            notes: Arc::default(),
+            bookmarks: Arc::default(),
             rules: Vec::new(),
             next_view: 0,
             next_rule: 0,
             revision: 0,
             structure_rev: 0,
+            row_epochs: Default::default(),
+            appends: Default::default(),
+            doc_epochs: Default::default(),
+            marks_rev: 0,
+            rules_rev: 0,
+            scan_control: None,
         }
     }
 
@@ -166,6 +184,37 @@ impl Session {
         self.structure_rev = self.structure_rev.wrapping_add(1);
     }
 
+    pub fn scan_cancelled(&self) -> bool {
+        self.scan_control.as_ref().is_some_and(|c| c.cancelled())
+    }
+    /// The previous generation and the number of unchanged visible rows.
+    pub fn appended_after(&self, v: ViewId) -> Option<(u64, usize)> {
+        self.appends.get(&v).copied()
+    }
+    pub fn rows_rev(&self, id: ViewId) -> u64 {
+        self.row_epochs.get(&id).copied().unwrap_or(0)
+    }
+    pub fn content_rev(&self, id: DocId) -> u64 {
+        self.doc_epochs.get(&id).copied().unwrap_or(0)
+    }
+    pub fn bookmark_rev(&self) -> u64 {
+        self.marks_rev
+    }
+    pub fn highlight_rev(&self) -> u64 {
+        self.rules_rev
+    }
+
+    fn rebuild_doc(&mut self, doc: DocId) {
+        self.doc_epochs.insert(doc, self.revision + 1);
+        self.normalize_marks(doc);
+        let roots = self.roots.clone();
+        for id in roots {
+            if self.view_docs(id).contains(&doc) {
+                self.recompute_subtree(id);
+            }
+        }
+    }
+
     pub fn plugins(&self) -> &PluginRegistry {
         &self.plugins
     }
@@ -175,7 +224,7 @@ impl Session {
     }
 
     pub fn doc(&self, id: DocId) -> Option<&LogDoc> {
-        self.docs.get(id as usize)
+        self.docs.get(id as usize).filter(|d| !d.retired)
     }
 
     pub fn view(&self, id: ViewId) -> Option<&ViewNode> {
@@ -190,8 +239,8 @@ impl Session {
         self.views.iter().flatten()
     }
 
-    pub fn doc_ids(&self) -> impl Iterator<Item = DocId> {
-        0..self.docs.len() as DocId
+    pub fn doc_ids(&self) -> impl Iterator<Item = DocId> + '_ {
+        self.docs.iter().filter(|d| !d.retired).map(|d| d.id)
     }
 
     pub fn view_path(&self, id: ViewId) -> Vec<ViewId> {
@@ -233,8 +282,25 @@ impl Session {
         path: impl AsRef<Path>,
         encoding: Option<TextEncoding>,
     ) -> io::Result<DocId> {
+        if let Some(doc) = self.docs.iter().find(|d| {
+            !d.retired
+                && !d.missing
+                && !d.ephemeral
+                && d.path == path.as_ref()
+                && encoding.is_none_or(|e| d.encoding == e)
+        }) {
+            return Ok(doc.id);
+        }
+        self.open_distinct(path.as_ref(), encoding)
+    }
+    // Legacy sessions may have two independent documents for the same path.
+    pub(crate) fn open_distinct(
+        &mut self,
+        path: &Path,
+        encoding: Option<TextEncoding>,
+    ) -> io::Result<DocId> {
         let id = self.docs.len() as DocId;
-        let doc = LogDoc::open_with(id, path.as_ref(), encoding)?;
+        let doc = LogDoc::open_with(id, path, encoding)?;
         Ok(self.attach_document(doc))
     }
 
@@ -242,12 +308,26 @@ impl Session {
     pub fn attach_document(&mut self, mut doc: LogDoc) -> DocId {
         let id = self.docs.len() as DocId;
         doc.id = id;
-        let plugin = if doc.bag().is_some() {
-            self.plugins.by_id("mcap")
-        } else {
-            self.plugins.detect(&doc.path, &doc.sample_lines(200))
-        };
-        apply_plugin(&mut doc, plugin.as_ref());
+        Self::prepare_document(&mut doc, &self.plugins, |_, _| true);
+        self.attach_prepared(doc)
+    }
+
+    pub fn prepare_document(
+        doc: &mut LogDoc,
+        plugins: &PluginRegistry,
+        progress: impl FnMut(usize, usize) -> bool,
+    ) -> bool {
+        if doc.bag().is_some() {
+            doc.plugin_id = "mcap".into();
+            return true;
+        }
+        let plugin = plugins.detect(&doc.path, &doc.sample_lines(200));
+        doc.index_times(plugin.as_ref(), progress)
+    }
+
+    pub fn attach_prepared(&mut self, mut doc: LogDoc) -> DocId {
+        let id = self.docs.len() as DocId;
+        doc.id = id;
         self.docs.push(doc);
         self.touch();
         id
@@ -266,12 +346,78 @@ impl Session {
         id
     }
 
+    /// Avoid a large synchronous remerge for late messages, partial rows or
+    /// an event that now spans a large part of the old document.
+    pub fn expensive_append(&self, patch: &crate::source::AppendPatch, limit: usize) -> bool {
+        let Some(doc) = self.doc(patch.doc) else {
+            return true;
+        };
+        if doc.len().saturating_sub(doc.append_from(patch)) >= limit {
+            return true;
+        }
+        self.roots
+            .iter()
+            .filter_map(|id| self.view(*id))
+            .any(|root| {
+                let Base::Merged(ids) = &root.base else {
+                    return false;
+                };
+                if !ids.contains(&patch.doc) {
+                    return false;
+                }
+                let list = match &root.rows {
+                    Rows::List(list)
+                    | Rows::Bits(BitRows {
+                        source: BitsSource::List(list),
+                        ..
+                    }) => list,
+                    _ => return true,
+                };
+                list.len() >= limit
+                    && list.last().is_some_and(|&lr| {
+                        !doc.strictly_after(patch, self.line_time(lr).unwrap_or(0))
+                    })
+            })
+    }
+
+    pub fn publish_append(
+        &mut self,
+        patch: crate::source::AppendPatch,
+    ) -> io::Result<ReloadReport> {
+        let id = patch.doc;
+        if !self.doc(id).is_some_and(|d| {
+            d.indexed_bytes() == patch.old_len
+                && d.path == patch.path
+                && d.plugin_id == patch.plugin
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "追加期间文档已变化",
+            ));
+        }
+        let start = self.docs[id as usize].install_append(patch);
+        let lines = self.docs[id as usize].len();
+        if start < lines {
+            if start == 0 {
+                self.normalize_marks(id);
+            }
+            self.refresh_tail(id, start);
+            // The file already persists its own tail. Appending alone must not
+            // serialize the entire session (including every bookmark).
+            self.revision = self.revision.wrapping_add(1);
+        }
+        Ok(ReloadReport {
+            lines,
+            dropped_bookmarks: 0,
+        })
+    }
+
     /// Re-maps a document from disk, keeping its id, plugin and day base.
     /// Callers classify the on-disk change from file metadata: an append keeps
     /// line numbers meaningful, while a rewrite (truncation or rotation) drops
     /// every bookmark for that document. Views are rebuilt afterwards.
     pub fn reload_doc(&mut self, doc_id: DocId, mode: ReloadMode) -> io::Result<ReloadReport> {
-        let Some(old) = self.docs.get(doc_id as usize) else {
+        let Some(old) = self.doc(doc_id) else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "文档不存在"));
         };
         let path = old.path.clone();
@@ -280,8 +426,23 @@ impl Session {
         let encoding = old.encoding;
         let unmapped = old.unmapped;
         if matches!(mode, ReloadMode::Append) {
-            if let Some(report) = self.append_mcap_file(doc_id)? {
-                return Ok(report);
+            if self.docs[doc_id as usize].bag().is_none() {
+                let plugin = self.plugins.by_id(&plugin_id);
+                if !self.docs[doc_id as usize].missing
+                    && path.metadata()?.len() == self.docs[doc_id as usize].indexed_bytes()
+                {
+                    return Ok(ReloadReport {
+                        lines: self.docs[doc_id as usize].len(),
+                        dropped_bookmarks: 0,
+                    });
+                }
+                if let Some(patch) = self.docs[doc_id as usize].read_append(plugin.as_ref())? {
+                    return self.publish_append(patch);
+                }
+            } else if !self.docs[doc_id as usize].bag_shared() {
+                if let Some(report) = self.append_mcap_file(doc_id)? {
+                    return Ok(report);
+                }
             }
         }
         let mut doc = if unmapped {
@@ -300,22 +461,28 @@ impl Session {
         apply_plugin(&mut doc, plugin.as_ref());
         let lines = doc.len();
         self.docs[doc_id as usize] = doc;
-        self.notes.retain(|lr, _| {
+        std::sync::Arc::make_mut(&mut self.notes).retain(|lr, _| {
             lr.doc != doc_id || (mode == ReloadMode::Append && (lr.line as usize) < lines)
         });
         let dropped_bookmarks = match mode {
-            ReloadMode::Rewrite => self.bookmarks.remove(&doc_id).map_or(0, |set| set.len()),
-            ReloadMode::Append => match self.bookmarks.get_mut(&doc_id) {
-                Some(set) => {
-                    let before = set.len();
-                    set.retain(|line| (*line as usize) < lines);
-                    before - set.len()
+            ReloadMode::Rewrite => std::sync::Arc::make_mut(&mut self.bookmarks)
+                .remove(&doc_id)
+                .map_or(0, |set| set.len()),
+            ReloadMode::Append => {
+                match std::sync::Arc::make_mut(&mut self.bookmarks).get_mut(&doc_id) {
+                    Some(set) => {
+                        let before = set.len();
+                        set.retain(|line| (*line as usize) < lines);
+                        before - set.len()
+                    }
+                    None => 0,
                 }
-                None => 0,
-            },
+            }
         };
-        self.rebuild_all();
-        self.rebuild_mcap_series();
+        self.rebuild_doc(doc_id);
+        if self.docs[doc_id as usize].bag().is_some() {
+            self.rebuild_mcap_series();
+        }
         self.touch();
         Ok(ReloadReport {
             lines,
@@ -325,7 +492,7 @@ impl Session {
 
     /// Re-decodes one file with an explicit encoding and rebuilds its timeline.
     pub fn set_doc_encoding(&mut self, doc_id: DocId, encoding: TextEncoding) -> io::Result<()> {
-        let Some(old) = self.docs.get(doc_id as usize) else {
+        let Some(old) = self.doc(doc_id) else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "文档不存在"));
         };
         if old.bag().is_some() {
@@ -360,13 +527,13 @@ impl Session {
         apply_plugin(&mut doc, plugin.as_ref());
         let lines = doc.len();
         self.docs[doc_id as usize] = doc;
-        if let Some(set) = self.bookmarks.get_mut(&doc_id) {
+        if let Some(set) = std::sync::Arc::make_mut(&mut self.bookmarks).get_mut(&doc_id) {
             set.retain(|line| (*line as usize) < lines);
             if set.is_empty() {
-                self.bookmarks.remove(&doc_id);
+                std::sync::Arc::make_mut(&mut self.bookmarks).remove(&doc_id);
             }
         }
-        self.rebuild_all();
+        self.rebuild_doc(doc_id);
         self.touch();
         Ok(())
     }
@@ -401,13 +568,21 @@ impl Session {
                 dropped_bookmarks: 0,
             });
         }
-        doc.unmapped = true;
+        if doc.bag().is_none() {
+            doc.unpin();
+            if doc.path.metadata()?.len() == doc.indexed_bytes() {
+                return Ok(ReloadReport {
+                    lines: doc.len(),
+                    dropped_bookmarks: 0,
+                });
+            }
+        }
         self.reload_doc(doc_id, ReloadMode::Append)
     }
 
     /// Adds a document to an existing time-merged view and rebuilds it.
     pub fn append_merged_doc(&mut self, view: ViewId, doc: DocId) -> bool {
-        if self.docs.get(doc as usize).is_none() {
+        if self.doc(doc).is_none() {
             return false;
         }
         let added = {
@@ -446,7 +621,7 @@ impl Session {
         if let Some(doc) = self.docs.get_mut(doc_id as usize) {
             apply_plugin(doc, plugin.as_ref());
         }
-        self.rebuild_all();
+        self.rebuild_doc(doc_id);
         self.touch();
     }
 
@@ -481,7 +656,7 @@ impl Session {
             return false;
         }
         apply_plugin(doc, plugin.as_ref());
-        self.rebuild_all();
+        self.rebuild_doc(doc_id);
         self.touch();
         true
     }
@@ -502,7 +677,7 @@ impl Session {
     }
 
     pub fn create_doc_view(&mut self, doc: DocId) -> Option<ViewId> {
-        let doc_ref = self.docs.get(doc as usize)?;
+        let doc_ref = self.doc(doc)?;
         let id = self.next_view;
         let node = ViewNode {
             id,
@@ -835,7 +1010,8 @@ impl Session {
         self.docs[doc_id as usize].extend_mcap(file, len);
         self.docs[doc_id as usize].missing = false;
         let lines = self.docs[doc_id as usize].len();
-        let dropped_bookmarks = match self.bookmarks.get_mut(&doc_id) {
+        let dropped_bookmarks = match std::sync::Arc::make_mut(&mut self.bookmarks).get_mut(&doc_id)
+        {
             Some(set) => {
                 let before = set.len();
                 set.retain(|line| (*line as usize) < lines);
@@ -843,7 +1019,7 @@ impl Session {
             }
             None => 0,
         };
-        self.rebuild_all();
+        self.rebuild_doc(doc_id);
         self.rebuild_mcap_series();
         self.touch();
         Ok(Some(ReloadReport {
@@ -863,7 +1039,7 @@ impl Session {
         let mut seen = BTreeSet::new();
         let mut ordered = Vec::new();
         for id in docs {
-            if self.docs.get(*id as usize).is_none() {
+            if self.doc(*id).is_none() {
                 return Err(format!("文档 {id} 不存在"));
             }
             if seen.insert(*id) {
@@ -1103,8 +1279,47 @@ impl Session {
         } else {
             self.roots.retain(|root| *root != id);
         }
+        let mut released = BTreeSet::new();
         for view in removed {
-            self.views[view as usize] = None;
+            self.row_epochs.remove(&view);
+            self.appends.remove(&view);
+            if let Some(node) = self.views[view as usize].take() {
+                match node.base {
+                    Base::Doc(doc) => {
+                        released.insert(doc);
+                    }
+                    Base::Merged(ids) => released.extend(ids),
+                    _ => {}
+                }
+            }
+        }
+        for node in self.views.iter().flatten() {
+            match &node.base {
+                Base::Doc(d) => {
+                    released.remove(d);
+                }
+                Base::Merged(ids) => {
+                    for d in ids {
+                        released.remove(d);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for d in released {
+            if self.docs[d as usize].bag().is_some() {
+                continue;
+            }
+            // Keep ID slots stable for other views, navigation and pending jobs.
+            let mut slot = LogDoc::missing(d, std::path::PathBuf::new());
+            slot.ephemeral = true;
+            slot.retired = true;
+            self.docs[d as usize] = slot;
+            self.doc_epochs.remove(&d);
+            std::sync::Arc::make_mut(&mut self.bookmarks).remove(&d);
+            std::sync::Arc::make_mut(&mut self.notes).retain(|l, _| l.doc != d);
+            self.rules
+                .retain(|r| !matches!(r.scope,crate::RuleScope::Doc(id) if id==d));
         }
         self.touch();
     }
@@ -1159,6 +1374,26 @@ impl Session {
         Some((self.line_time(first)?, self.line_time(last)?))
     }
 
+    fn normalize_marks(&mut self, doc: DocId) {
+        let Some(lines) = std::sync::Arc::make_mut(&mut self.bookmarks).remove(&doc) else {
+            return;
+        };
+        let mut normalized = BTreeSet::new();
+        for line in lines {
+            let lr = LineRef { doc, line };
+            let head = self.event_head(lr);
+            normalized.insert(head.line);
+            if lr != head {
+                if let Some(note) = std::sync::Arc::make_mut(&mut self.notes).remove(&lr) {
+                    std::sync::Arc::make_mut(&mut self.notes)
+                        .entry(head)
+                        .or_insert(note);
+                }
+            }
+        }
+        std::sync::Arc::make_mut(&mut self.bookmarks).insert(doc, normalized);
+    }
+
     pub fn toggle_bookmark(&mut self, lr: LineRef) -> bool {
         let Some(doc) = self.docs.get(lr.doc as usize) else {
             return false;
@@ -1166,24 +1401,16 @@ impl Session {
         if doc.is_empty() || lr.line as usize >= doc.len() {
             return false;
         }
-        let (start, end) = doc.event_bounds(lr.line as usize);
-        let on = self.is_bookmarked(lr);
+        let head = self.event_head(lr);
+        let set = std::sync::Arc::make_mut(&mut self.bookmarks)
+            .entry(lr.doc)
+            .or_default();
+        let on = !set.insert(head.line);
         if on {
-            self.notes.remove(&LineRef::new(lr.doc, start));
-        }
-        {
-            let set = self.bookmarks.entry(lr.doc).or_default();
-            if on {
-                for line in start..end {
-                    set.remove(&(line as u32));
-                }
-            } else {
-                for line in start..end {
-                    set.insert(line as u32);
-                }
-            }
+            set.remove(&head.line);
+            std::sync::Arc::make_mut(&mut self.notes).remove(&head);
             if set.is_empty() {
-                self.bookmarks.remove(&lr.doc);
+                std::sync::Arc::make_mut(&mut self.bookmarks).remove(&lr.doc);
             }
         }
         self.recompute_bookmark_views();
@@ -1194,11 +1421,18 @@ impl Session {
     pub fn is_bookmarked(&self, lr: LineRef) -> bool {
         self.bookmarks
             .get(&lr.doc)
-            .is_some_and(|set| set.contains(&lr.line))
+            .is_some_and(|set| set.contains(&self.event_head(lr).line))
     }
 
     pub fn bookmark_count(&self, doc: DocId) -> usize {
-        self.bookmarks.get(&doc).map_or(0, |set| set.len())
+        self.bookmarks.get(&doc).map_or(0, |set| {
+            if !self.doc(doc).is_some_and(LogDoc::has_continuations) {
+                return set.len();
+            }
+            set.iter()
+                .map(|&line| self.event_len(LineRef { doc, line }))
+                .sum()
+        })
     }
 
     pub fn bookmark_list(&self, doc: DocId) -> Vec<u32> {
@@ -1224,7 +1458,8 @@ impl Session {
         if !self.is_bookmarked(lr) && !self.toggle_bookmark(lr) {
             return;
         }
-        self.notes.insert(lr, note);
+        std::sync::Arc::make_mut(&mut self.notes).insert(lr, note);
+        self.marks_rev = self.revision + 1;
         self.touch();
     }
     pub fn mark_many(&mut self, view: ViewId, rows: &[usize]) -> usize {
@@ -1236,11 +1471,11 @@ impl Session {
             if self.is_bookmarked(lr) {
                 continue;
             }
-            let (a, b) = self.docs[lr.doc as usize].event_bounds(lr.line as usize);
-            self.bookmarks
+            let head = self.event_head(lr);
+            std::sync::Arc::make_mut(&mut self.bookmarks)
                 .entry(lr.doc)
                 .or_default()
-                .extend((a..b).map(|n| n as u32));
+                .insert(head.line);
             count += 1;
         }
         if count > 0 {
@@ -1257,6 +1492,22 @@ impl Session {
         if self.bookmarks.is_empty() {
             return Vec::new();
         }
+        if let Rows::Bits(BitRows {
+            source: BitsSource::Doc(doc),
+            ref bits,
+        }) = node.rows
+        {
+            return self
+                .bookmarks
+                .get(&doc)
+                .into_iter()
+                .flatten()
+                .filter_map(|&line| {
+                    let row = line as usize;
+                    bits.get(row).then(|| bits.count_before(row))
+                })
+                .collect();
+        }
         if let Rows::Doc(doc) = node.rows {
             return self
                 .bookmarks
@@ -1269,7 +1520,12 @@ impl Session {
         }
         let mut rows = Vec::new();
         for idx in 0..node.rows.len(&self.docs) {
-            if self.is_bookmarked(node.rows.get(idx, &self.docs)) {
+            let lr = node.rows.get(idx, &self.docs);
+            if self
+                .bookmarks
+                .get(&lr.doc)
+                .is_some_and(|set| set.contains(&lr.line))
+            {
                 rows.push(idx);
             }
         }
@@ -1286,7 +1542,13 @@ impl Session {
             }
             Rows::Doc(_) => None,
             Rows::List(list) => list.iter().position(|r| *r == lr),
-            Rows::Bits(rows) => (0..len).find(|idx| rows.get(*idx) == Some(lr)),
+            Rows::Bits(rows) => match &rows.source {
+                BitsSource::Doc(d) if *d == lr.doc && rows.bits.get(lr.line as usize) => {
+                    Some(rows.bits.count_before(lr.line as usize))
+                }
+                BitsSource::Doc(_) => None,
+                _ => (0..len).find(|idx| rows.get(*idx) == Some(lr)),
+            },
         }
     }
 
@@ -1318,6 +1580,7 @@ impl Session {
         self.rules_changed();
     }
     fn rules_changed(&mut self) {
+        self.rules_rev = self.revision + 1;
         let ids: Vec<_> = self
             .views
             .iter()
@@ -1356,19 +1619,14 @@ impl Session {
         self.next_view = self.views.len() as ViewId;
     }
 
-    fn rebuild_all(&mut self) {
-        let roots = self.roots.clone();
-        for root in roots {
-            self.recompute_subtree(root);
-        }
-    }
-
     fn recompute_subtree(&mut self, id: ViewId) {
         let Some(node) = self.view(id) else { return };
         let base = node.base.clone();
         let filters = node.filters.clone();
         let children = node.children.clone();
         let rows = self.compute_rows(&base, &filters);
+        self.appends.remove(&id);
+        self.row_epochs.insert(id, self.revision + 1);
         if let Some(node) = self.views[id as usize].as_mut() {
             node.rows = rows;
         }
@@ -1378,6 +1636,7 @@ impl Session {
     }
 
     pub(crate) fn recompute_bookmark_views(&mut self) {
+        self.marks_rev = self.revision + 1;
         let ids: Vec<ViewId> = self.views.iter().flatten().map(|view| view.id).collect();
         for id in ids {
             let Some(node) = self.view(id) else {
@@ -1401,160 +1660,6 @@ impl Session {
             .iter()
             .map(|doc| self.plugins.by_id(&doc.plugin_id))
             .collect()
-    }
-
-    pub(crate) fn compute_rows(&self, base: &Base, query: &Query) -> Rows {
-        match base {
-            Base::Doc(doc) => {
-                if let Some(bag) = self
-                    .doc(*doc)
-                    .and_then(LogDoc::bag)
-                    .filter(|b| b.has_log_permutation())
-                {
-                    let list: Arc<Vec<_>> = Arc::new(
-                        (0..bag.len())
-                            .map(|i| LineRef::new(*doc, bag.log_line(i)))
-                            .collect(),
-                    );
-                    if query.is_all() {
-                        return Rows::List(list);
-                    }
-                    let bits =
-                        self.filter_bitmap(list.len(), |i| list[i], query, &self.plugin_table());
-                    return Rows::Bits(BitRows {
-                        source: BitsSource::List(list),
-                        bits: Arc::new(bits),
-                    });
-                }
-                if query.is_all() {
-                    return Rows::Doc(*doc);
-                }
-                let Some(d) = self.docs.get(*doc as usize) else {
-                    return Rows::List(Arc::new(Vec::new()));
-                };
-                let plugins = self.plugin_table();
-                let bits = self.filter_bitmap(d.len(), |i| LineRef::new(*doc, i), query, &plugins);
-                Rows::Bits(BitRows {
-                    source: BitsSource::Doc(*doc),
-                    bits: Arc::new(bits),
-                })
-            }
-            Base::Merged(docs) => {
-                let refs: Vec<&LogDoc> = docs
-                    .iter()
-                    .filter_map(|id| self.docs.get(*id as usize))
-                    .collect();
-                let merged = Arc::new(merge_docs(&refs));
-                if query.is_all() {
-                    return Rows::List(merged);
-                }
-                let plugins = self.plugin_table();
-                let bits = self.filter_bitmap(merged.len(), |i| merged[i], query, &plugins);
-                Rows::Bits(BitRows {
-                    source: BitsSource::List(merged),
-                    bits: Arc::new(bits),
-                })
-            }
-            Base::View(parent) => {
-                let Some(parent_node) = self.view(*parent) else {
-                    return Rows::List(Arc::new(Vec::new()));
-                };
-                if query.is_all() {
-                    return parent_node.rows.clone();
-                }
-                let parent_rows = Arc::new(parent_node.rows.clone());
-                let total = parent_rows.len(&self.docs);
-                let plugins = self.plugin_table();
-                let bits =
-                    self.filter_bitmap(total, |i| parent_rows.get(i, &self.docs), query, &plugins);
-                Rows::Bits(BitRows {
-                    source: BitsSource::Parent(parent_rows),
-                    bits: Arc::new(bits),
-                })
-            }
-        }
-    }
-
-    fn filter_bitmap(
-        &self,
-        total: usize,
-        mut lr_at: impl FnMut(usize) -> LineRef,
-        query: &Query,
-        plugins: &[Arc<dyn LogPlugin>],
-    ) -> Bitmap {
-        let needs_bookmarks = query.uses_bookmarks();
-        let needs_highlights = query.uses_highlights();
-        let scans_text = query.scans_text();
-        let mut bits = Bitmap::new(total);
-        let mut filled = 0;
-        let mut has_text = false;
-        for idx in 0..total {
-            let lr = lr_at(idx);
-            let doc = &self.docs[lr.doc as usize];
-            let line = lr.line as usize;
-            has_text |= doc.bag().is_none();
-            let row = BagRow { doc, line };
-            let matched = if doc.bag().is_some() && !scans_text {
-                query.matches_index(&row)
-            } else {
-                let text = doc.line_text(line);
-                let ctx = MatchCtx {
-                    highlighted: needs_highlights && self.rules_for(lr).any(|r| r.is_match(&text)),
-                    text: &text,
-                    plugin: plugins[lr.doc as usize].as_ref(),
-                    time: doc.time_at(line).unwrap_or(0),
-                    bookmarked: needs_bookmarks && self.is_bookmarked(lr),
-                };
-                if doc.bag().is_some() {
-                    query.matches_bag(&row, &ctx)
-                } else {
-                    query.matches(&ctx)
-                }
-            };
-            if matched {
-                let end = idx
-                    .saturating_add(query.around)
-                    .saturating_add(1)
-                    .min(total);
-                for pos in idx.saturating_sub(query.around).max(filled)..end {
-                    bits.set(pos);
-                }
-                filled = end;
-            }
-        }
-        // MCAP records are single events. Only text continuations need expansion.
-        if has_text {
-            let mut events = BTreeSet::new();
-            for idx in 0..total {
-                if !bits.get(idx) {
-                    continue;
-                }
-                let lr = lr_at(idx);
-                let doc = &self.docs[lr.doc as usize];
-                if doc.bag().is_none() {
-                    let (start, end) = doc.event_bounds(lr.line as usize);
-                    if end - start > 1 {
-                        events.insert((lr.doc, start));
-                    }
-                }
-            }
-            if !events.is_empty() {
-                for idx in 0..total {
-                    if bits.get(idx) {
-                        continue;
-                    }
-                    let lr = lr_at(idx);
-                    let doc = &self.docs[lr.doc as usize];
-                    if doc.bag().is_none()
-                        && events.contains(&(lr.doc, doc.event_bounds(lr.line as usize).0))
-                    {
-                        bits.set(idx);
-                    }
-                }
-            }
-        }
-        bits.finish();
-        bits
     }
 }
 
@@ -1612,11 +1717,7 @@ fn apply_plugin(doc: &mut LogDoc, plugin: &dyn LogPlugin) {
     if doc.bag().is_some() {
         return;
     }
-    let day_base = doc.day_base;
-    let timeline =
-        time::build_timeline(doc.len(), |i| plugin.timestamp(&doc.line_text(i), day_base));
-    doc.set_times(timeline.times);
-    doc.set_owned(timeline.owned);
+    doc.index_times(plugin, |_, _| true);
 }
 
 fn split_series(key: &str) -> Option<(String, String, bool)> {
