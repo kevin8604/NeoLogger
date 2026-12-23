@@ -44,34 +44,14 @@ pub fn series(bag: &McapBag, topic: &str, field: &str, clock: McapClock) -> Mcap
             points,
         };
     };
-    for line in 0..bag.len() {
-        if bag.topic(line) != topic {
-            continue;
-        }
+    for line in bag.topic_lines(topic) {
         let Some(value) = bag
             .number_by_id(line, field_id)
             .filter(|value| value.is_finite())
         else {
             continue;
         };
-        let (log, publish, stamp) = bag.timestamps(line);
-        let time_ns = match clock {
-            McapClock::HeaderStamp => {
-                if stamp > 0 {
-                    stamp
-                } else {
-                    log
-                }
-            }
-            McapClock::LogTime => log,
-            McapClock::PublishTime => {
-                if publish > 0 {
-                    publish
-                } else {
-                    log
-                }
-            }
-        };
+        let time_ns = bag.clock_time(line, clock);
         if time_ns > 0 {
             points.push(McapPoint {
                 time_ns,
@@ -113,12 +93,8 @@ pub struct McapTiming {
 
 pub fn topic_timing(bag: &McapBag, topic: &str, clock: McapClock, late_factor: f64) -> McapTiming {
     let mut samples = Vec::new();
-    for line in 0..bag.len() {
-        if bag.topic(line) != topic {
-            continue;
-        }
-        let (log, publish, stamp) = bag.timestamps(line);
-        let time_ns = clock_time(clock, log, publish, stamp);
+    for line in bag.topic_lines(topic) {
+        let time_ns = bag.clock_time(line, clock);
         if time_ns > 0 {
             samples.push((time_ns, line));
         }
@@ -286,8 +262,7 @@ pub fn events(bag: &McapBag, topics: &[String], clock: McapClock) -> Vec<McapEve
         if topic.is_empty() || !topics.iter().any(|selected| selected == topic) {
             continue;
         }
-        let (log, publish, stamp) = bag.timestamps(line);
-        let time_ns = clock_time(clock, log, publish, stamp);
+        let time_ns = bag.clock_time(line, clock);
         if time_ns <= 0 {
             continue;
         }

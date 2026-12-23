@@ -48,6 +48,8 @@ pub struct RestoreReport {
 pub struct DocBookmarks {
     pub doc: DocId,
     pub lines: Vec<u32>,
+    #[serde(default)]
+    pub physical_order: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -155,7 +157,11 @@ impl Session {
                     if lines.is_empty() {
                         None
                     } else {
-                        Some(DocBookmarks { doc: mapped, lines })
+                        Some(DocBookmarks {
+                            doc: mapped,
+                            lines,
+                            physical_order: true,
+                        })
                     }
                 })
                 .collect(),
@@ -291,10 +297,15 @@ impl Session {
                 continue;
             };
             let length = doc.len();
+            let legacy = if !entry.physical_order {
+                doc.bag().map(|bag| bag.legacy_order())
+            } else {
+                None
+            };
             let set = self.bookmarks.entry(entry.doc).or_default();
             for line in &entry.lines {
                 if (*line as usize) < length {
-                    set.insert(*line);
+                    set.insert(legacy.as_ref().map_or(*line, |order| order[*line as usize]));
                 }
             }
         }

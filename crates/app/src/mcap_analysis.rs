@@ -361,24 +361,7 @@ impl AnalysisState {
         if line.line as usize >= bag.len() {
             return;
         }
-        let (log, publish, stamp) = bag.timestamps(line.line as usize);
-        let time = match self.clock {
-            McapClock::HeaderStamp => {
-                if stamp > 0 {
-                    stamp
-                } else {
-                    log
-                }
-            }
-            McapClock::LogTime => log,
-            McapClock::PublishTime => {
-                if publish > 0 {
-                    publish
-                } else {
-                    log
-                }
-            }
-        };
+        let time = bag.clock_time(line.line as usize, self.clock);
         self.curve.set_cursor(time, line.line as usize);
         self.frequency.set_cursor(time, line.line as usize);
         self.bias.set_cursor(time, line.line as usize);

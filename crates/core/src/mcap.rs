@@ -1,11 +1,25 @@
 //! MCAP (Foxglove / rosbag2) reader.
 //!
-//! The bag stays a line document: each message becomes one short line, and the
-//! payload bytes are dropped after the line and the field index are built.
-//! Chunks are decompressed one at a time. A broken chunk keeps everything
-//! decoded before it.
+//! Files are indexed one record at a time. Slots keep physical record order,
+//! independent of recording time and publisher clocks. Display strings and
+//! decompressed chunks are shared across readers and evicted under byte limits.
 
+mod index;
+#[cfg(test)]
+mod index_tests;
+mod native;
+
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::sync::Arc;
+
+const MAX_RECORD: usize = 512 * 1024 * 1024;
+const CHUNK_BUDGET: usize = 128 * 1024 * 1024;
+const LINE_BUDGET: usize = 8 * 1024 * 1024;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,7 +28,7 @@ const BODY_LIMIT: usize = 4096;
 const RAW_LIMIT: usize = 10_000;
 static NEXT_BAG_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct McapProp {
     pub path: String,
     pub numeric: bool,
@@ -27,6 +41,9 @@ pub struct McapProp {
 
 #[derive(Clone, Debug, Default)]
 pub struct McapHealth {
+    pub index_status: &'static str,
+    pub deferred_chunks: usize,
+    pub decompressions: u64,
     pub file_bytes: u64,
     pub indexed_bytes: u64,
     pub messages: u64,
@@ -56,7 +73,7 @@ pub struct McapPayload {
     pub data: Vec<u8>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct McapTopic {
     pub name: String,
     pub schema: String,
@@ -74,7 +91,7 @@ impl McapTopic {
         if self.count < 2 || self.last_ns <= self.first_ns {
             return 0.0;
         }
-        self.count as f64 / ((self.last_ns - self.first_ns) as f64 / 1_000_000_000.0)
+        (self.count - 1) as f64 / ((self.last_ns - self.first_ns) as f64 / 1_000_000_000.0)
     }
 }
 
@@ -106,7 +123,7 @@ pub fn sorted_topics(topics: &[McapTopic], query: &str, sort: McapTopicSort) -> 
     visible
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct McapNode {
     pub name: String,
     pub count: u64,
@@ -165,7 +182,7 @@ impl HistoryKind {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct McapCatalog {
     pub topics: Vec<McapTopic>,
     pub nodes: Vec<McapNode>,
@@ -177,13 +194,13 @@ pub struct McapCatalog {
     pub series: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct SchemaRec {
     name: String,
     encoding: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ChannelRec {
     schema_id: u16,
     topic: String,
@@ -193,7 +210,6 @@ struct ChannelRec {
 
 struct Built {
     order: i64,
-    seq: u64,
     log_ns: i64,
     stamp_ns: i64,
     level: String,
@@ -209,15 +225,33 @@ struct Built {
 /// Where a message payload lives. The index keeps this instead of a text line.
 #[derive(Clone, Copy)]
 enum Loc {
-    MessageFile { at: u64, len: u32 },
-    MessageChunk { chunk: u32, at: u32, len: u32 },
-    Attachment { at: u64, len: u32 },
-    Metadata { at: u64, len: u32 },
+    MessageFile {
+        at: u64,
+        len: u32,
+    },
+    MessageChunk {
+        chunk: u32,
+        at: u32,
+        len: u32,
+    },
+    Attachment {
+        at: u64,
+        len: u32,
+    },
+    Metadata {
+        at: u64,
+        len: u32,
+    },
+    // Native Message Index points to the record prefix, not the message body.
+    Indexed {
+        chunk: u32,
+        at: u32,
+        channel_id: u16,
+    },
     Note(u32),
 }
 
 struct Slot {
-    seq: u64,
     log_ns: i64,
     stamp_ns: i64,
     publish_ns: i64,
@@ -226,7 +260,7 @@ struct Slot {
     level: u8,
     log_like: bool,
     loc: Loc,
-    nums: Vec<(u16, f64)>,
+    nums: Box<[(u16, f64)]>,
 }
 
 impl Slot {
@@ -239,30 +273,97 @@ impl Slot {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 struct Chan {
     topic: String,
     schema: String,
     node: String,
 }
 
+#[derive(Serialize, Deserialize)]
 struct ChunkMeta {
     at: u64,
     len: u32,
     compression: String,
 }
 
+#[derive(Default)]
 struct Cache {
-    lines: Vec<Option<Box<str>>>,
-    chunk: Option<u32>,
-    raw: Vec<u8>,
+    chunks: VecDeque<(u32, Arc<Vec<u8>>)>,
+    chunk_bytes: usize,
+    health: Option<McapHealth>,
+    decompressions: u64,
+    read_error: Option<String>,
+    lines: HashMap<usize, Arc<str>>,
+    fifo: VecDeque<usize>,
+    line_bytes: usize,
 }
 
-/// Chunk index for one bag. Payloads stay in `bytes`; a line is formatted
-/// only when something asks for it. Follow appends new records at the end
-/// and does not renumber existing slots.
+impl Cache {
+    fn insert_line(&mut self, index: usize, text: Arc<str>) {
+        if text.len() <= LINE_BUDGET {
+            while self.line_bytes + text.len() > LINE_BUDGET || self.lines.len() >= 32768 {
+                let Some(old) = self.fifo.pop_front() else {
+                    break;
+                };
+                if let Some(evicted) = self.lines.remove(&old) {
+                    self.line_bytes -= evicted.len();
+                }
+            }
+            self.line_bytes += text.len();
+            self.fifo.push_back(index);
+            self.lines.insert(index, text);
+        }
+    }
+}
+
+// A seekable handle keeps rotation by rename independent of subsequent reads.
+// Do not map live files: on Windows that would block truncation.
+enum Storage {
+    Memory(Vec<u8>),
+    File {
+        reader: RefCell<(BufReader<File>, u64)>,
+        len: u64,
+    },
+}
+
+impl Storage {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Memory(bytes) => bytes.len() as u64,
+            Self::File { len, .. } => *len,
+        }
+    }
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .filter(|end| *end <= self.len())
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        match self {
+            Self::Memory(bytes) => buf.copy_from_slice(&bytes[offset as usize..end as usize]),
+            Self::File { reader, .. } => {
+                let (reader, pos) = &mut *reader.borrow_mut();
+                if *pos != offset {
+                    reader.seek(SeekFrom::Start(offset))?;
+                }
+                *pos = u64::MAX;
+                reader.read_exact(buf)?;
+                *pos = end;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct McapBag {
     generation: u64,
-    bytes: Vec<u8>,
+    index_status: &'static str,
+    deferred_chunks: usize,
+    storage: Storage,
+    pending: Option<String>,
+    topic_lines: HashMap<String, Vec<u32>>,
+    log_order: Vec<u32>,
     consumed: u64,
     slots: Vec<Slot>,
     channels: Vec<Chan>,
@@ -273,7 +374,6 @@ pub struct McapBag {
     field_names: Vec<String>,
     nodes: Vec<String>,
     notes: Vec<String>,
-    seq: u64,
     catalog: McapCatalog,
     cache: RefCell<Cache>,
 }
@@ -300,8 +400,9 @@ pub fn decode(bytes: &[u8]) -> Decoded {
 
 impl McapBag {
     pub fn open(bytes: Vec<u8>) -> Self {
-        let mut bag = Self::empty(bytes);
-        if !is_mcap(&bag.bytes) {
+        let valid = is_mcap(&bytes);
+        let mut bag = Self::empty(Storage::Memory(bytes));
+        if !valid {
             bag.catalog.error = Some("不是 MCAP 文件".to_string());
             bag.push_note(
                 bag.catalog
@@ -311,40 +412,78 @@ impl McapBag {
             );
             return bag;
         }
-        bag.parse_from(MAGIC.len());
-        bag.slots
-            .sort_by(|a, b| a.order().cmp(&b.order()).then(a.seq.cmp(&b.seq)));
-        bag.finish_stats();
-        if bag.slots.is_empty() {
-            let reason = bag
-                .catalog
-                .error
-                .clone()
-                .unwrap_or_else(|| "文件里没有消息".to_string());
-            bag.push_note(reason);
-        }
-        bag.catalog.message_lines = bag.slots.len();
-        bag.cache.borrow_mut().lines.resize(bag.slots.len(), None);
+        bag.index_more(MAGIC.len() as u64, &mut |_, _| true)
+            .unwrap();
         bag
     }
 
-    /// Parses bytes that were appended after the prefix this bag already holds.
-    /// Existing slots keep their indexes.
+    pub(crate) fn from_file(
+        path: &std::path::Path,
+        file: File,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<Self> {
+        let len = file.metadata()?.len();
+        let reader = RefCell::new((BufReader::with_capacity(16 * 1024, file), 0));
+        Self::empty(Storage::File { reader, len }).open_indexed(path, progress)
+    }
+
+    /// Slots keep physical record order. Display and analysis sort references only.
+    fn index_more(
+        &mut self,
+        from: u64,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<usize> {
+        self.cache.get_mut().health = None;
+        let before = self.slots.len();
+        if self.pending.take().is_some() {
+            self.catalog.error = None;
+        }
+        let summary = if from == MAGIC.len() as u64 && matches!(self.storage, Storage::File { .. })
+        {
+            native::Summary::load(self)
+        } else {
+            None
+        };
+        self.parse_from(from, progress, summary.as_ref())?;
+        let expected = summary.and_then(|s| s.messages);
+        if self.deferred_chunks > 0 && expected.is_some_and(|count| count != self.message_count()) {
+            // Inconsistent statistics can mean an incomplete message index.
+            let storage = std::mem::replace(&mut self.storage, Storage::Memory(Vec::new()));
+            *self = Self::empty(storage);
+            self.parse_from(from, progress, None)?;
+        }
+        if self.catalog.error.is_none() {
+            self.catalog.error = self.pending.clone();
+        } else {
+            self.pending = None;
+        }
+        if self.slots.len() > before {
+            self.finish_stats();
+        }
+        self.catalog.message_lines = self.slots.len();
+        Ok(self.slots.len() - before)
+    }
+
     pub fn append(&mut self, extra: &[u8]) -> usize {
         if extra.is_empty() {
             return 0;
         }
-        self.generation = self.generation.wrapping_add(1);
-        let before = self.slots.len();
-        self.bytes.extend_from_slice(extra);
-        self.parse_from(self.consumed as usize);
-        let added = self.slots.len() - before;
-        if added > 0 {
-            self.finish_stats();
-        }
-        self.catalog.message_lines = self.slots.len();
-        self.cache.borrow_mut().lines.resize(self.slots.len(), None);
-        added
+        let Storage::Memory(bytes) = &mut self.storage else {
+            return 0;
+        };
+        bytes.extend_from_slice(extra);
+        self.generation = NEXT_BAG_GENERATION.fetch_add(1, Ordering::Relaxed);
+        self.index_more(self.consumed, &mut |_, _| true).unwrap()
+    }
+
+    pub(crate) fn extend_file(&mut self, file: File, size: u64) {
+        self.storage = Storage::File {
+            reader: RefCell::new((BufReader::with_capacity(16 * 1024, file), 0)),
+            len: size,
+        };
+        self.generation = NEXT_BAG_GENERATION.fetch_add(1, Ordering::Relaxed);
+        self.index_status = "已追加 · 内存索引";
+        self.index_more(self.consumed, &mut |_, _| true).unwrap();
     }
 
     pub fn generation(&self) -> u64 {
@@ -354,24 +493,60 @@ impl McapBag {
     pub fn len(&self) -> usize {
         self.slots.len()
     }
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
 
     pub fn catalog(&self) -> &McapCatalog {
         &self.catalog
     }
 
+    fn message_count(&self) -> u64 {
+        self.slots
+            .iter()
+            .filter(|slot| {
+                matches!(
+                    slot.loc,
+                    Loc::MessageFile { .. } | Loc::MessageChunk { .. } | Loc::Indexed { .. }
+                )
+            })
+            .count() as u64
+    }
+
     pub fn health(&self) -> McapHealth {
+        let mut result = self.index_health();
+        let cache = self.cache.borrow();
+        result.decompressions = cache.decompressions;
+        if let Some(error) = &cache.read_error {
+            result.error = Some(error.clone());
+            result.complete = false;
+        }
+        result
+    }
+
+    fn index_health(&self) -> McapHealth {
+        if let Some(health) = &self.cache.borrow().health {
+            return health.clone();
+        }
         let mut health = McapHealth {
-            file_bytes: self.bytes.len() as u64,
+            index_status: self.index_status,
+            deferred_chunks: self.deferred_chunks,
+            file_bytes: self.storage.len(),
             indexed_bytes: self.consumed,
-            complete: self.consumed == self.bytes.len() as u64,
-            error: self.catalog.error.clone(),
+            complete: self.consumed == self.storage.len() && self.catalog.error.is_none(),
+            error: self.catalog.error.clone().or_else(|| self.pending.clone()),
             ..McapHealth::default()
         };
         let mut topics = BTreeSet::new();
         let mut nodes = BTreeSet::new();
-        for slot in &self.slots {
+        for (index, slot) in self.slots.iter().enumerate() {
             match slot.loc {
-                Loc::MessageFile { .. } | Loc::MessageChunk { .. } => {
+                Loc::MessageFile { .. } | Loc::MessageChunk { .. } | Loc::Indexed { .. } => {
+                    topics.insert(self.topic(index));
+                    let node = self.node(index);
+                    if !node.is_empty() {
+                        nodes.insert(node);
+                    }
                     health.messages += 1;
                     let stamp = slot.order();
                     if health.messages == 1 {
@@ -387,16 +562,6 @@ impl McapBag {
                 Loc::Note(_) => {}
             }
         }
-        for (index, slot) in self.slots.iter().enumerate() {
-            if !matches!(slot.loc, Loc::MessageFile { .. } | Loc::MessageChunk { .. }) {
-                continue;
-            }
-            topics.insert(self.topic(index).to_string());
-            let node = self.node(index);
-            if !node.is_empty() {
-                nodes.insert(node.to_string());
-            }
-        }
         health.topics = topics.len();
         health.nodes = nodes.len();
         for chunk in &self.chunks {
@@ -405,12 +570,15 @@ impl McapBag {
                 .entry(chunk.compression.clone())
                 .or_default() += 1;
         }
+        self.cache.borrow_mut().health = Some(health.clone());
         health
     }
 
     pub fn payload_kind(&self, index: usize) -> Option<McapPayloadKind> {
         match self.slots.get(index)?.loc {
-            Loc::MessageFile { .. } | Loc::MessageChunk { .. } => Some(McapPayloadKind::Message),
+            Loc::MessageFile { .. } | Loc::MessageChunk { .. } | Loc::Indexed { .. } => {
+                Some(McapPayloadKind::Message)
+            }
             Loc::Attachment { .. } => Some(McapPayloadKind::Attachment),
             Loc::Metadata { .. } => Some(McapPayloadKind::Metadata),
             Loc::Note(_) => None,
@@ -422,23 +590,9 @@ impl McapBag {
             .slots
             .get(index)
             .ok_or_else(|| "消息行不存在".to_string())?;
-        let record = match slot.loc {
-            Loc::MessageFile { at, len }
-            | Loc::Attachment { at, len }
-            | Loc::Metadata { at, len } => self.slice_file(at, len),
-            Loc::MessageChunk { chunk, at, len } => {
-                let raw = self.chunk_bytes(chunk);
-                let start = at as usize;
-                let end = start.checked_add(len as usize).ok_or("载荷偏移无效")?;
-                raw.get(start..end)
-                    .ok_or("Chunk 记录超出解压结果")?
-                    .to_vec()
-            }
-            Loc::Note(_) => return Err("这一行没有原始载荷".to_string()),
-        };
-        match slot.loc {
-            Loc::MessageFile { .. } | Loc::MessageChunk { .. } => {
-                let payload = message_payload(&record).ok_or_else(|| "消息头不完整".to_string())?;
+        self.with_record(index, |record| match slot.loc {
+            Loc::MessageFile { .. } | Loc::MessageChunk { .. } | Loc::Indexed { .. } => {
+                let payload = message_payload(record).ok_or_else(|| "消息头不完整".to_string())?;
                 Ok(McapPayload {
                     kind: McapPayloadKind::Message,
                     name: self.topic(index).to_string(),
@@ -448,22 +602,22 @@ impl McapBag {
             }
             Loc::Attachment { .. } => {
                 let (_, name, media_type, data) =
-                    attachment_parts(&record).ok_or_else(|| "附件记录不完整".to_string())?;
+                    attachment_parts(record).ok_or_else(|| "附件记录不完整".to_string())?;
                 Ok(McapPayload {
                     kind: McapPayloadKind::Attachment,
                     name,
                     media_type,
-                    data,
+                    data: data.to_vec(),
                 })
             }
             Loc::Metadata { .. } => Ok(McapPayload {
                 kind: McapPayloadKind::Metadata,
                 name: self.topic(index).to_string(),
                 media_type: "application/x-mcap-metadata".to_string(),
-                data: record,
+                data: record.to_vec(),
             }),
             Loc::Note(_) => unreachable!(),
-        }
+        })?
     }
 
     pub fn catalog_mut(&mut self) -> &mut McapCatalog {
@@ -472,7 +626,7 @@ impl McapBag {
 
     /// How many file bytes are already in the index. Follow reads past this.
     pub fn stored_len(&self) -> u64 {
-        self.bytes.len() as u64
+        self.storage.len()
     }
 
     pub fn clock(&self, index: usize) -> i64 {
@@ -481,7 +635,28 @@ impl McapBag {
 
     pub fn timestamps(&self, index: usize) -> (i64, i64, i64) {
         let slot = &self.slots[index];
-        (slot.log_ns, slot.publish_ns, slot.stamp_ns)
+        let publish = if matches!(slot.loc, Loc::Indexed { .. }) {
+            self.with_record(index, |data| {
+                u64_ns(u64::from_le_bytes(data[14..22].try_into().unwrap()))
+            })
+            .unwrap_or(0)
+        } else {
+            slot.publish_ns
+        };
+        (slot.log_ns, publish, slot.stamp_ns)
+    }
+
+    /// Accessing log or header time never triggers payload reads.
+    pub fn clock_time(&self, index: usize, clock: crate::McapClock) -> i64 {
+        let slot = &self.slots[index];
+        match clock {
+            crate::McapClock::HeaderStamp => slot.order(),
+            crate::McapClock::LogTime => slot.log_ns,
+            crate::McapClock::PublishTime => {
+                let (log, publish, stamp) = self.timestamps(index);
+                crate::mcap_analysis::clock_time(clock, log, publish, stamp)
+            }
+        }
     }
 
     pub fn topic(&self, index: usize) -> &str {
@@ -529,51 +704,45 @@ impl McapBag {
             .map(|(_, value)| *value)
     }
 
-    pub fn line(&self, index: usize) -> &str {
-        self.ensure_line(index);
-        let cache = self.cache.borrow();
-        let ptr = cache.lines[index].as_ref().unwrap().as_ref() as *const str;
-        // The boxed line is only filled once and is never moved off the heap.
-        unsafe { &*ptr }
+    pub fn line(&self, index: usize) -> Arc<str> {
+        if let Some(text) = self.cache.borrow().lines.get(&index) {
+            return text.clone();
+        }
+        let text: Arc<str> = self.render(index).into();
+        let mut cache = self.cache.borrow_mut();
+        cache.insert_line(index, text.clone());
+        text
     }
 
     /// Change-only or raw history for one property. Points use `header.stamp`
     /// when the message has one. The text is a separate document, not new
     /// rows of this bag.
     pub fn project(&self, topic: &str, field: &str, raw: bool) -> (String, bool) {
-        let mut points = Vec::new();
-        for index in 0..self.slots.len() {
-            if self.topic(index) != topic {
-                continue;
-            }
-            let value = if let Some(number) = self.number(index, field) {
+        let field_id = self.field_id(field);
+        let points = self.topic_lines(topic).filter_map(|index| {
+            let value = if let Some(number) = field_id.and_then(|id| self.number_by_id(index, id)) {
                 format_number(number)
             } else {
-                let parsed = parse_line(self.line(index));
-                let Some(parsed) = parsed else { continue };
-                let Some(value) = field_of(&parsed, field).filter(|value| !value.is_empty()) else {
-                    continue;
-                };
-                value.to_string()
+                let text = self.line(index);
+                let parsed = parse_line(&text)?;
+                field_of(&parsed, field)
+                    .filter(|v| !v.is_empty())?
+                    .to_string()
             };
-            if value.is_empty() {
-                continue;
-            }
-            let slot = &self.slots[index];
-            let stamp = if slot.stamp_ns > 0 {
-                slot.stamp_ns
-            } else {
-                slot.log_ns
-            };
-            points.push((stamp, value, self.node(index).to_string()));
-        }
+            Some((self.slots[index].order(), value, self.node(index)))
+        });
         render_points(points, topic, field, raw)
     }
 
-    fn empty(bytes: Vec<u8>) -> Self {
+    fn empty(storage: Storage) -> Self {
         Self {
+            index_status: "内存索引",
+            deferred_chunks: 0,
             generation: NEXT_BAG_GENERATION.fetch_add(1, Ordering::Relaxed),
-            bytes,
+            storage,
+            pending: None,
+            topic_lines: HashMap::new(),
+            log_order: Vec::new(),
             consumed: 0,
             slots: Vec::new(),
             channels: Vec::new(),
@@ -584,54 +753,89 @@ impl McapBag {
             field_names: Vec::new(),
             nodes: vec![String::new()],
             notes: Vec::new(),
-            seq: 0,
             catalog: McapCatalog::default(),
-            cache: RefCell::new(Cache {
-                lines: Vec::new(),
-                chunk: None,
-                raw: Vec::new(),
-            }),
+            cache: RefCell::new(Cache::default()),
         }
     }
 
-    fn parse_from(&mut self, mut offset: usize) {
-        while offset + 9 <= self.bytes.len() {
-            let op = self.bytes[offset];
-            let len =
-                u64::from_le_bytes(self.bytes[offset + 1..offset + 9].try_into().unwrap()) as usize;
+    fn parse_from(
+        &mut self,
+        mut offset: u64,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+        summary: Option<&native::Summary>,
+    ) -> io::Result<()> {
+        let size = self.storage.len();
+        let mut data = Vec::new();
+        let mut past_data_end = false;
+        while offset < size {
+            if !progress(offset, size) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let mut header = [0u8; 9];
+            if size - offset < 9 {
+                if size - offset == 8
+                    && self.storage.read(offset, &mut header[..8]).is_ok()
+                    && is_mcap(&header[..8])
+                {
+                    offset = size;
+                } else {
+                    self.pending = Some(format!("停在偏移 {offset}: 记录头不完整"));
+                }
+                break;
+            }
+            if let Err(err) = self.storage.read(offset, &mut header) {
+                self.pending = Some(format!("读取偏移 {offset} 失败: {err}"));
+                break;
+            }
+            let op = header[0];
+            let len = u64::from_le_bytes(header[1..].try_into().unwrap());
             let start = offset + 9;
-            let Some(end) = start.checked_add(len) else {
-                self.catalog.error = Some(format!("停在偏移 {offset}: 记录长度无效"));
+            let Some(end) = start.checked_add(len).filter(|end| *end <= size) else {
+                self.pending = Some(format!("停在偏移 {offset}: 记录不完整"));
                 break;
             };
-            if end > self.bytes.len() {
-                self.catalog.error = Some(format!("停在偏移 {offset}: 记录不完整"));
+            // The summary only repeats declarations. In particular, never let
+            // a damaged summary overwrite schemas from the data section.
+            past_data_end |= op == 0x0f;
+            if past_data_end || !matches!(op, 0x03..=0x06 | 0x09 | 0x0c) {
+                offset = end;
+                continue;
+            }
+            if len > MAX_RECORD as u64 {
+                self.catalog.error = Some(format!("偏移 {offset}: 单条记录超过 512 MiB，已跳过"));
+                offset = end;
+                continue;
+            }
+            if op == 0x06 {
+                if let Some(next) = summary.and_then(|s| s.defer(self, start, end)) {
+                    offset = next;
+                    continue;
+                }
+            }
+            data.resize(len as usize, 0);
+            if let Err(err) = self.storage.read(start, &mut data) {
+                self.pending = Some(format!("读取偏移 {start} 失败: {err}"));
                 break;
             }
             match op {
                 0x03 => {
-                    if let Some((id, rec)) = parse_schema(&self.bytes[start..end]) {
+                    if let Some((id, rec)) = parse_schema(&data) {
                         self.schemas.insert(id, rec);
                     }
                 }
                 0x04 => {
-                    if let Some((id, rec)) = parse_channel(&self.bytes[start..end]) {
+                    if let Some((id, rec)) = parse_channel(&data) {
                         self.remember_channel(id, rec);
                     }
                 }
                 0x05 => {
-                    self.seq += 1;
-                    let seq = self.seq;
-                    if let Some(message) = parse_message(
-                        &self.bytes[start..end],
-                        &self.schemas,
-                        &self.schema_channels,
-                        seq,
-                    ) {
+                    if let Some(message) =
+                        parse_message(&data, &self.schemas, &self.schema_channels)
+                    {
                         self.push_built(
                             &message,
                             Loc::MessageFile {
-                                at: start as u64,
+                                at: start,
                                 len: len as u32,
                             },
                         );
@@ -640,40 +844,45 @@ impl McapBag {
                 0x06 => {
                     let chunk = self.chunks.len() as u32;
                     self.chunks.push(ChunkMeta {
-                        at: start as u64,
+                        at: start,
                         len: len as u32,
-                        compression: chunk_compression(&self.bytes[start..end]),
+                        compression: chunk_compression(&data),
                     });
-                    match inflate_chunk(&self.bytes[start..end]) {
-                        Ok(raw) => {
-                            if let Err(message) = self.walk_uncompressed(&raw, chunk) {
-                                self.catalog.error = Some(message);
-                            }
+                    let parsed = inflate_chunk(&data).and_then(|raw| {
+                        if matches!(raw, std::borrow::Cow::Owned(_)) {
+                            self.cache.get_mut().decompressions += 1;
                         }
-                        Err(message) => self.catalog.error = Some(message),
+                        // Uncompressed chunks can address the message directly in the file.
+                        let base = match &raw {
+                            std::borrow::Cow::Borrowed(slice) => {
+                                Some(start + (data.len() - slice.len()) as u64)
+                            }
+                            _ => None,
+                        };
+                        self.walk_uncompressed(&raw, chunk, base)
+                    });
+                    if let Err(message) = parsed {
+                        self.catalog.error =
+                            Some(format!("Chunk {chunk} 偏移 {offset}: {message}"));
                     }
                 }
                 0x09 => {
-                    self.seq += 1;
-                    let seq = self.seq;
-                    if let Some(message) = parse_attachment(&self.bytes[start..end], seq) {
+                    if let Some(message) = parse_attachment(&data) {
                         self.push_built(
                             &message,
                             Loc::Attachment {
-                                at: start as u64,
+                                at: start,
                                 len: len as u32,
                             },
                         );
                     }
                 }
                 0x0C => {
-                    self.seq += 1;
-                    let seq = self.seq;
-                    if let Some(message) = parse_metadata(&self.bytes[start..end], seq) {
+                    if let Some(message) = parse_metadata(&data) {
                         self.push_built(
                             &message,
                             Loc::Metadata {
-                                at: start as u64,
+                                at: start,
                                 len: len as u32,
                             },
                         );
@@ -683,11 +892,17 @@ impl McapBag {
             }
             offset = end;
         }
-        self.consumed = offset as u64;
+        self.consumed = offset;
         self.catalog.consumed = self.consumed;
+        Ok(())
     }
 
-    fn walk_uncompressed(&mut self, raw: &[u8], chunk: u32) -> Result<(), String> {
+    fn walk_uncompressed(
+        &mut self,
+        raw: &[u8],
+        chunk: u32,
+        base: Option<u64>,
+    ) -> Result<(), String> {
         let mut offset = 0;
         while offset + 9 <= raw.len() {
             let op = raw[offset];
@@ -712,17 +927,20 @@ impl McapBag {
                     }
                 }
                 0x05 => {
-                    self.seq += 1;
-                    let seq = self.seq;
-                    if let Some(message) =
-                        parse_message(data, &self.schemas, &self.schema_channels, seq)
+                    if let Some(message) = parse_message(data, &self.schemas, &self.schema_channels)
                     {
                         self.push_built(
                             &message,
-                            Loc::MessageChunk {
-                                chunk,
-                                at: start as u32,
-                                len: len as u32,
+                            match base {
+                                Some(base) => Loc::MessageFile {
+                                    at: base + start as u64,
+                                    len: len as u32,
+                                },
+                                None => Loc::MessageChunk {
+                                    chunk,
+                                    at: start as u32,
+                                    len: len as u32,
+                                },
                             },
                         );
                     }
@@ -765,6 +983,12 @@ impl McapBag {
 
     fn push_built(&mut self, message: &Built, loc: Loc) {
         fold_catalog(&mut self.catalog, message);
+        let id = self.slots.len() as u32;
+        if let Some(ids) = self.topic_lines.get_mut(&message.topic) {
+            ids.push(id)
+        } else {
+            self.topic_lines.insert(message.topic.clone(), vec![id]);
+        }
         let channel = self.channel_for(message);
         let node = self.intern_node(&message.node);
         let mut nums = Vec::new();
@@ -779,7 +1003,6 @@ impl McapBag {
             }
         }
         self.slots.push(Slot {
-            seq: message.seq,
             log_ns: message.log_ns,
             stamp_ns: message.stamp_ns,
             publish_ns: message.publish_ns,
@@ -788,7 +1011,7 @@ impl McapBag {
             level: level_code(&message.level),
             log_like: message.log_like,
             loc,
-            nums,
+            nums: nums.into_boxed_slice(),
         });
     }
 
@@ -848,7 +1071,6 @@ impl McapBag {
             node: String::new(),
         });
         self.slots.push(Slot {
-            seq: 0,
             log_ns: 1,
             stamp_ns: 0,
             publish_ns: 0,
@@ -857,7 +1079,7 @@ impl McapBag {
             level: level_code("ERROR"),
             log_like: true,
             loc: Loc::Note(note),
-            nums: Vec::new(),
+            nums: Box::default(),
         });
         self.catalog.topics.push(McapTopic {
             name: "/".into(),
@@ -871,123 +1093,150 @@ impl McapBag {
         });
     }
 
+    /// Only allocate a permutation for files whose recording times are out of order.
+    pub fn log_line(&self, row: usize) -> usize {
+        self.log_order.get(row).map_or(row, |line| *line as usize)
+    }
+    /// Pre-physical-ID snapshots used header time as their bookmark index.
+    pub(crate) fn legacy_order(&self) -> Vec<u32> {
+        let mut ids: Vec<_> = (0..self.len() as u32).collect();
+        ids.sort_unstable_by_key(|id| (self.slots[*id as usize].order(), *id));
+        ids
+    }
+
+    pub fn has_log_permutation(&self) -> bool {
+        !self.log_order.is_empty()
+    }
+
+    pub fn topic_lines(&self, topic: &str) -> impl Iterator<Item = usize> + '_ {
+        self.topic_lines
+            .get(topic)
+            .into_iter()
+            .flatten()
+            .map(|id| *id as usize)
+    }
+
     fn finish_stats(&mut self) {
-        let mut seen: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-        let mut nodes: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-        let mut gap_last: BTreeMap<String, i64> = BTreeMap::new();
-        let mut gap: BTreeMap<String, i64> = BTreeMap::new();
-        let mut latest: Vec<(String, String, String)> = Vec::new();
-        for index in 0..self.slots.len() {
-            let topic = self.topic(index).to_string();
-            let stamp = self.slots[index].order();
-            let entry = seen.entry(topic.clone()).or_insert((stamp, stamp));
-            entry.0 = entry.0.min(stamp);
-            entry.1 = entry.1.max(stamp);
-            if let Some(prev) = gap_last.insert(topic.clone(), stamp) {
-                let delta = stamp.saturating_sub(prev);
-                let slot = gap.entry(topic.clone()).or_insert(0);
-                if delta > *slot {
-                    *slot = delta;
-                }
-            }
-            let node = self.node(index);
+        let slots = &self.slots;
+        let recording = |i: &u32| (slots[*i as usize].log_ns, *i);
+        if !slots
+            .windows(2)
+            .all(|pair| pair[0].log_ns <= pair[1].log_ns)
+        {
+            self.log_order = (0..slots.len() as u32).collect();
+            self.log_order.sort_unstable_by_key(recording);
+        }
+        let mut nodes: HashMap<&str, (i64, i64)> = HashMap::new();
+        for slot in slots {
+            let stamp = slot.order();
+            let node = &self.nodes[slot.node as usize];
             if !node.is_empty() {
-                let entry = nodes.entry(node.to_string()).or_insert((stamp, stamp));
+                let entry = nodes.entry(node).or_insert((stamp, stamp));
                 entry.0 = entry.0.min(stamp);
                 entry.1 = entry.1.max(stamp);
             }
-            for (id, value) in &self.slots[index].nums {
-                latest.push((
-                    topic.clone(),
-                    self.field_names[*id as usize].clone(),
-                    format_number(*value),
-                ));
-            }
         }
-        for (topic_name, name, value) in latest {
-            if let Some(topic) = self
-                .catalog
-                .topics
-                .iter_mut()
-                .find(|topic| topic.name == topic_name)
-            {
-                if let Some(prop) = topic.props.iter_mut().find(|prop| prop.path == name) {
-                    prop.last = value;
-                }
+        for node in &mut self.catalog.nodes {
+            if let Some(&(first, last)) = nodes.get(node.name.as_str()) {
+                node.first_ns = first;
+                node.last_ns = last;
             }
         }
         for topic in &mut self.catalog.topics {
-            if let Some((first, last)) = seen.get(&topic.name) {
-                topic.first_ns = *first;
-                topic.last_ns = *last;
+            let Some(ids) = self.topic_lines.get_mut(&topic.name) else {
+                continue;
+            };
+            let stamp = |id: u32| slots[id as usize].order();
+            if !ids.is_sorted_by_key(|id| stamp(*id)) {
+                ids.sort_unstable_by_key(|id| (stamp(*id), *id));
             }
-            topic.max_gap_ns = gap.get(&topic.name).copied().unwrap_or(0);
-        }
-        for node in &mut self.catalog.nodes {
-            if let Some((first, last)) = nodes.get(&node.name) {
-                node.first_ns = *first;
-                node.last_ns = *last;
+            topic.first_ns = stamp(ids[0]);
+            topic.last_ns = stamp(*ids.last().unwrap());
+            topic.max_gap_ns = ids
+                .windows(2)
+                .map(|pair| stamp(pair[1]) - stamp(pair[0]))
+                .max()
+                .unwrap_or(0);
+            let mut latest = HashMap::new();
+            for &id in ids.iter().rev() {
+                for &(key, value) in &slots[id as usize].nums {
+                    latest.entry(key).or_insert(value);
+                }
+                if latest.len() == topic.props.len() {
+                    break;
+                }
             }
-        }
-    }
-
-    fn ensure_line(&self, index: usize) {
-        if self
-            .cache
-            .borrow()
-            .lines
-            .get(index)
-            .and_then(|line| line.as_ref())
-            .is_some()
-        {
-            return;
-        }
-        let text = self.render(index);
-        let mut cache = self.cache.borrow_mut();
-        if cache.lines.len() < self.slots.len() {
-            cache.lines.resize(self.slots.len(), None);
-        }
-        if cache.lines[index].is_none() {
-            cache.lines[index] = Some(text.into_boxed_str());
+            for (key, value) in latest {
+                if let Some(prop) = topic
+                    .props
+                    .iter_mut()
+                    .find(|p| p.path == self.field_names[key as usize])
+                {
+                    prop.last = format_number(value);
+                }
+            }
         }
     }
 
     fn render(&self, index: usize) -> String {
-        let slot = &self.slots[index];
-        let loc = slot.loc;
-        match loc {
-            Loc::Note(note) => self.notes[note as usize].clone(),
-            Loc::MessageFile { at, len }
-            | Loc::Attachment { at, len }
-            | Loc::Metadata { at, len } => {
-                let data = self.slice_file(at, len);
-                self.render_record(loc, &data)
-            }
-            Loc::MessageChunk { chunk, at, len } => {
-                let raw = self.chunk_bytes(chunk);
-                let start = at as usize;
-                let end = start + len as usize;
-                if end > raw.len() {
-                    return self.fallback_line(index, "Chunk 记录超出解压结果");
-                }
-                self.render_record(loc, &raw[start..end])
-            }
+        let loc = self.slots[index].loc;
+        if let Loc::Note(note) = loc {
+            return self.notes[note as usize].clone();
         }
+        self.with_record(index, |data| self.render_record(loc, data))
+            .unwrap_or_else(|err| self.fallback_line(index, &err))
+    }
+
+    fn with_record<T>(&self, index: usize, read: impl FnOnce(&[u8]) -> T) -> Result<T, String> {
+        let slot = &self.slots[index];
+        let result = (|| {
+            let data;
+            let raw;
+            let record = match slot.loc {
+                Loc::MessageFile { at, len }
+                | Loc::Attachment { at, len }
+                | Loc::Metadata { at, len } => {
+                    data = self.slice_file(at, len)?;
+                    data.as_slice()
+                }
+                Loc::MessageChunk { chunk, at, len } => {
+                    raw = self.chunk_bytes(chunk)?;
+                    let start = at as usize;
+                    raw.get(start..start + len as usize)
+                        .ok_or("Chunk 记录超出解压结果")?
+                }
+                Loc::Indexed {
+                    chunk,
+                    at,
+                    channel_id,
+                } => {
+                    raw = self.chunk_bytes(chunk)?;
+                    native::message_at(&raw, at, channel_id, slot.log_ns)
+                        .ok_or("消息索引与 Chunk 内容不符")?
+                }
+                Loc::Note(_) => return Err(String::from("这一行没有原始载荷")),
+            };
+            Ok(read(record))
+        })();
+        if let Err(message) = &result {
+            self.cache.borrow_mut().read_error = Some(format!("记录 {} · {message}", index + 1));
+        }
+        result
     }
 
     fn render_record(&self, loc: Loc, data: &[u8]) -> String {
         match loc {
-            Loc::Attachment { .. } => parse_attachment(data, 0)
+            Loc::Attachment { .. } => parse_attachment(data)
                 .map(|message| format_message(&message))
                 .unwrap_or_else(|| {
                     "MCAP\t0\tERROR\t/\tmcap\t1\t-\t0\t0\tseries:-\t附件无法读取".into()
                 }),
-            Loc::Metadata { .. } => parse_metadata(data, 0)
+            Loc::Metadata { .. } => parse_metadata(data)
                 .map(|message| format_message(&message))
                 .unwrap_or_else(|| {
                     "MCAP\t0\tERROR\t/\tmcap\t1\t-\t0\t0\tseries:-\t元数据无法读取".into()
                 }),
-            _ => parse_message(data, &self.schemas, &self.schema_channels, 0)
+            _ => parse_message(data, &self.schemas, &self.schema_channels)
                 .map(|message| format_message(&message))
                 .unwrap_or_else(|| {
                     "MCAP\t0\tERROR\t/\tmcap\t1\t-\t0\t0\tseries:-\t消息无法读取".into()
@@ -1017,26 +1266,37 @@ impl McapBag {
         })
     }
 
-    fn slice_file(&self, at: u64, len: u32) -> Vec<u8> {
-        let start = at as usize;
-        let end = start + len as usize;
-        if end > self.bytes.len() {
-            return Vec::new();
-        }
-        self.bytes[start..end].to_vec()
+    fn slice_file(&self, at: u64, len: u32) -> Result<Vec<u8>, String> {
+        let mut data = vec![0; len as usize];
+        self.storage
+            .read(at, &mut data)
+            .map_err(|err| format!("偏移 {at}: {err}"))?;
+        Ok(data)
     }
 
-    fn chunk_bytes(&self, chunk: u32) -> Vec<u8> {
-        if self.cache.borrow().chunk == Some(chunk) {
-            return self.cache.borrow().raw.clone();
+    fn chunk_bytes(&self, chunk: u32) -> Result<Arc<Vec<u8>>, String> {
+        let mut cache = self.cache.borrow_mut();
+        if let Some(pos) = cache.chunks.iter().position(|(id, _)| *id == chunk) {
+            let entry = cache.chunks.remove(pos).unwrap();
+            let raw = entry.1.clone();
+            cache.chunks.push_front(entry);
+            return Ok(raw);
         }
         let meta = &self.chunks[chunk as usize];
-        let data = self.slice_file(meta.at, meta.len);
-        let raw = inflate_chunk(&data).unwrap_or_default();
-        let mut cache = self.cache.borrow_mut();
-        cache.chunk = Some(chunk);
-        cache.raw = raw.clone();
-        raw
+        let data = self.slice_file(meta.at, meta.len)?;
+        let raw = Arc::new(inflate_chunk(&data)?.into_owned());
+        cache.decompressions += 1;
+        if raw.capacity() <= CHUNK_BUDGET {
+            while cache.chunk_bytes + raw.capacity() > CHUNK_BUDGET || cache.chunks.len() >= 64 {
+                let Some((_, old)) = cache.chunks.pop_back() else {
+                    break;
+                };
+                cache.chunk_bytes -= old.capacity();
+            }
+            cache.chunk_bytes += raw.capacity();
+            cache.chunks.push_front((chunk, raw.clone()));
+        }
+        Ok(raw)
     }
 }
 
@@ -1203,32 +1463,30 @@ pub fn project_history(messages: &[&str], topic: &str, field: &str, raw: bool) -
         } else {
             parsed.log_ns
         };
-        points.push((stamp, value.to_string(), parsed.node.to_string()));
+        points.push((stamp, value.to_string(), parsed.node));
     }
     render_points(points, topic, field, raw)
 }
 
-fn render_points(
-    mut points: Vec<(i64, String, String)>,
+fn render_points<'a>(
+    points: impl IntoIterator<Item = (i64, String, &'a str)>,
     topic: &str,
     field: &str,
     raw: bool,
 ) -> (String, bool) {
-    let truncated = raw && points.len() > RAW_LIMIT;
-    if truncated {
-        points.truncate(RAW_LIMIT);
-    }
     let mut text = String::new();
     if raw {
-        for (stamp, value, node) in points {
-            text.push_str(&history_line(stamp, topic, field, &node, &value, 1, true));
+        for (index, (stamp, value, node)) in points.into_iter().enumerate() {
+            if index == RAW_LIMIT {
+                return (text, true);
+            }
+            text.push_str(&history_line(stamp, topic, field, node, &value, 1, true));
             text.push('\n');
         }
     } else {
-        let mut last: Option<String> = None;
         let mut run_stamp = 0i64;
         let mut run_value = String::new();
-        let mut run_node = String::new();
+        let mut run_node = "";
         let mut run_count = 0u64;
         let flush = |text: &mut String, stamp, value: &str, node: &str, count| {
             if count == 0 {
@@ -1240,20 +1498,19 @@ fn render_points(
             text.push('\n');
         };
         for (stamp, value, node) in points {
-            if last.as_ref() == Some(&value) {
+            if run_count > 0 && run_value == value && run_node == node {
                 run_count += 1;
             } else {
-                flush(&mut text, run_stamp, &run_value, &run_node, run_count);
+                flush(&mut text, run_stamp, &run_value, run_node, run_count);
                 run_stamp = stamp;
-                run_node = node.to_string();
-                run_value = value.clone();
+                run_node = node;
+                run_value = value;
                 run_count = 1;
-                last = Some(value);
             }
         }
-        flush(&mut text, run_stamp, &run_value, &run_node, run_count);
+        flush(&mut text, run_stamp, &run_value, run_node, run_count);
     }
-    (text, truncated)
+    (text, false)
 }
 
 struct LineParts {
@@ -1505,9 +1762,21 @@ fn note_prop(props: &mut Vec<McapProp>, path: &str, value: &str) {
     }
 }
 
-fn inflate_chunk(data: &[u8]) -> Result<Vec<u8>, String> {
+fn inflate_chunk(data: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
     let (compression, records, size) = chunk_parts(data)?;
-    inflate(&compression, records, size)
+    let raw = if compression.is_empty() {
+        std::borrow::Cow::Borrowed(records)
+    } else {
+        std::borrow::Cow::Owned(inflate(&compression, records, size)?)
+    };
+    if raw.len() != size {
+        return Err("Chunk 解压长度不匹配".into());
+    }
+    let crc = u32::from_le_bytes(data[24..28].try_into().unwrap());
+    if crc != 0 && crc32fast::hash(&raw) != crc {
+        return Err("Chunk CRC 校验失败".into());
+    }
+    Ok(raw)
 }
 
 fn chunk_compression(data: &[u8]) -> String {
@@ -1521,12 +1790,18 @@ fn chunk_parts(data: &[u8]) -> Result<(String, &[u8], usize), String> {
     let mut rest = data;
     let _start = take_u64(&mut rest).unwrap();
     let _end = take_u64(&mut rest).unwrap();
-    let size = take_u64(&mut rest).unwrap() as usize;
+    let size = usize::try_from(take_u64(&mut rest).unwrap()).map_err(|_| "Chunk 长度无效")?;
+    if size > MAX_RECORD {
+        return Err("Chunk 解压后超过 512 MiB".into());
+    }
     let _crc = take_u32(&mut rest).unwrap();
     let compression = take_string(&mut rest)
         .ok_or("Chunk 压缩字段无效")?
         .to_string();
     let records = take_bytes_u64(&mut rest).ok_or("Chunk 数据无效")?;
+    if !rest.is_empty() {
+        return Err("Chunk 长度无效".into());
+    }
     Ok((compression, records, size))
 }
 
@@ -1541,7 +1816,14 @@ fn message_payload(data: &[u8]) -> Option<&[u8]> {
 
 fn inflate(compression: &str, data: &[u8], size: usize) -> Result<Vec<u8>, String> {
     match compression {
-        "" => Ok(data.to_vec()),
+        "lz4" if data.starts_with(&[4, 34, 77, 24]) => {
+            let mut raw = Vec::new();
+            lz4_flex::frame::FrameDecoder::new(data)
+                .take(size as u64 + 1)
+                .read_to_end(&mut raw)
+                .map_err(|err| format!("lz4 frame: {err}"))?;
+            Ok(raw)
+        }
         "lz4" => lz4_flex::block::decompress(data, size).map_err(|error| format!("lz4: {error}")),
         "zstd" => {
             zstd::bulk::decompress(data, size.max(1)).map_err(|error| format!("zstd: {error}"))
@@ -1585,7 +1867,6 @@ fn parse_message(
     data: &[u8],
     schemas: &BTreeMap<u16, SchemaRec>,
     channels: &BTreeMap<u16, ChannelRec>,
-    seq: u64,
 ) -> Option<Built> {
     let mut rest = data;
     let channel_id = take_u16(&mut rest)?;
@@ -1610,7 +1891,6 @@ fn parse_message(
     let order = if stamp_ns > 0 { stamp_ns } else { log_ns };
     Some(Built {
         order,
-        seq,
         log_ns,
         stamp_ns,
         level: decoded.level,
@@ -1936,11 +2216,10 @@ impl<'a> Cdr<'a> {
     }
 }
 
-fn parse_attachment(data: &[u8], seq: u64) -> Option<Built> {
+fn parse_attachment(data: &[u8]) -> Option<Built> {
     let (log_time, name, media, bytes) = attachment_parts(data)?;
     Some(Built {
         order: u64_ns(log_time),
-        seq,
         log_ns: u64_ns(log_time),
         stamp_ns: 0,
         level: "INFO".into(),
@@ -1954,17 +2233,17 @@ fn parse_attachment(data: &[u8], seq: u64) -> Option<Built> {
     })
 }
 
-fn attachment_parts(data: &[u8]) -> Option<(u64, String, String, Vec<u8>)> {
+fn attachment_parts(data: &[u8]) -> Option<(u64, String, String, &[u8])> {
     let mut rest = data;
     let log_time = take_u64(&mut rest)?;
     let _create = take_u64(&mut rest)?;
     let name = take_string(&mut rest)?.to_string();
     let media = take_string(&mut rest)?.to_string();
-    let bytes = take_bytes_u64(&mut rest)?.to_vec();
+    let bytes = take_bytes_u64(&mut rest)?;
     Some((log_time, name, media, bytes))
 }
 
-fn parse_metadata(data: &[u8], seq: u64) -> Option<Built> {
+fn parse_metadata(data: &[u8]) -> Option<Built> {
     let mut rest = data;
     let name = take_string(&mut rest)?;
     let map = take_map(&mut rest).unwrap_or_default();
@@ -1975,7 +2254,6 @@ fn parse_metadata(data: &[u8], seq: u64) -> Option<Built> {
         .join(" ");
     Some(Built {
         order: 1,
-        seq,
         log_ns: 1,
         stamp_ns: 0,
         level: "INFO".into(),
@@ -2022,7 +2300,7 @@ fn take_string(data: &mut &[u8]) -> Option<String> {
 }
 
 fn take_bytes_u64<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let len = take_u64(data)? as usize;
+    let len = usize::try_from(take_u64(data)?).ok()?;
     if data.len() < len {
         return None;
     }
@@ -2051,13 +2329,13 @@ fn take_map(data: &mut &[u8]) -> Option<Vec<(String, String)>> {
 mod tests {
     use super::*;
 
-    fn push_record(buf: &mut Vec<u8>, op: u8, payload: &[u8]) {
+    pub(super) fn push_record(buf: &mut Vec<u8>, op: u8, payload: &[u8]) {
         buf.push(op);
         buf.extend_from_slice(&(payload.len() as u64).to_le_bytes());
         buf.extend_from_slice(payload);
     }
 
-    fn push_string(buf: &mut Vec<u8>, text: &str) {
+    pub(super) fn push_string(buf: &mut Vec<u8>, text: &str) {
         buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
         buf.extend_from_slice(text.as_bytes());
     }
@@ -2096,7 +2374,7 @@ mod tests {
             message.extend_from_slice(&1u32.to_le_bytes());
             message.extend_from_slice(&(log * 1_000_000_000).to_le_bytes());
             message.extend_from_slice(&(publish * 1_000_000_000).to_le_bytes());
-            message.extend_from_slice(&payload.as_bytes());
+            message.extend_from_slice(payload.as_bytes());
             push_record(&mut buf, 0x05, &message);
         }
         buf
@@ -2113,8 +2391,8 @@ mod tests {
         assert_eq!(points.points.len(), 3);
         assert_eq!(points.points[0].time_ns, 8_000_000_000);
         assert_eq!(points.points[0].line, 0);
-        assert_eq!(points.points[1].line, 2);
-        assert_eq!(points.points[2].line, 3);
+        assert_eq!(points.points[1].line, 1);
+        assert_eq!(points.points[2].line, 2);
         assert_eq!(points.points[2].value, 3.0);
     }
 
@@ -2200,7 +2478,7 @@ mod tests {
             );
             assert_eq!(
                 all.iter().map(|event| event.line).collect::<Vec<_>>(),
-                vec![0, 2, 3]
+                vec![0, 1, 2]
             );
         }
     }
@@ -2307,7 +2585,7 @@ mod tests {
             .any(|item| item.kind == McapAnomalyKind::FieldStuck));
     }
 
-    fn sample_bag() -> Vec<u8> {
+    pub(super) fn sample_bag() -> Vec<u8> {
         let mut buf = Vec::from(MAGIC);
         let mut schema = Vec::new();
         schema.extend_from_slice(&1u16.to_le_bytes());
@@ -2385,7 +2663,7 @@ mod tests {
         assert_eq!(error.log_flag, "1");
         assert_eq!(field_of(&error, "temp"), Some("1"));
         assert_eq!(error.node, "lidar");
-        let image = parse_line(&lines[1]).unwrap();
+        let image = parse_line(&lines[3]).unwrap();
         assert_eq!(image.topic, "/camera/image");
         assert_eq!(image.log_flag, "0");
         assert!(image.body.contains("binary"));
@@ -2438,6 +2716,101 @@ mod tests {
         assert!(parse_line(rows[1]).unwrap().body.starts_with('2'));
     }
 
+    pub(super) fn wrapped_chunk(raw: &[u8], compression: &str, encoded: &[u8]) -> Vec<u8> {
+        let mut data = vec![0; 16];
+        data.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+        data.extend_from_slice(&crc32fast::hash(raw).to_le_bytes());
+        push_string(&mut data, compression);
+        data.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+        data.extend_from_slice(encoded);
+        data
+    }
+
+    #[test]
+    fn standard_frames_crc_trailing_magic_and_cache_reuse() {
+        use std::io::Write;
+        let bytes = sample_bag();
+        let inner = &bytes[MAGIC.len()..];
+        let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        encoder.write_all(inner).unwrap();
+        for (compression, encoded) in [
+            ("lz4", encoder.finish().unwrap()),
+            ("zstd", zstd::bulk::compress(inner, 1).unwrap()),
+            ("", inner.to_vec()),
+        ] {
+            let mut chunk = wrapped_chunk(inner, compression, &encoded);
+            let mut buf = MAGIC.to_vec();
+            push_record(&mut buf, 6, &chunk);
+            buf.extend_from_slice(MAGIC);
+            let bag = McapBag::open(buf);
+            assert!(bag.health().complete, "{:?}", bag.health());
+            assert_eq!(bag.len(), 4);
+            assert!(bag.cache.borrow().lines.is_empty());
+            let first = bag.line(0);
+            assert!(Arc::ptr_eq(&first, &bag.line(0)));
+            assert!(first.contains("ERROR"));
+            if !compression.is_empty() {
+                let raw = bag.chunk_bytes(0).unwrap();
+                assert!(Arc::ptr_eq(&raw, &bag.chunk_bytes(0).unwrap()));
+            }
+            chunk[24] ^= 1;
+            assert!(inflate_chunk(&chunk).unwrap_err().contains("CRC"));
+            chunk[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+            assert!(inflate_chunk(&chunk).is_err());
+        }
+    }
+
+    #[test]
+    fn caches_evict_without_invalidating_held_references() {
+        let data = sample_bag();
+        let inner = &data[MAGIC.len()..];
+        let chunk = wrapped_chunk(inner, "lz4", &lz4_flex::block::compress(inner));
+        let mut buf = MAGIC.to_vec();
+        for _ in 0..65 {
+            push_record(&mut buf, 6, &chunk);
+        }
+        let bag = McapBag::open(buf);
+        let first = bag.chunk_bytes(0).unwrap();
+        for i in 1..65 {
+            bag.chunk_bytes(i).unwrap();
+        }
+        assert_eq!(bag.cache.borrow().chunks.len(), 64);
+        assert!(!Arc::ptr_eq(&first, &bag.chunk_bytes(0).unwrap()));
+        assert_eq!(first.as_slice(), inner);
+        let held = bag.line(0);
+        // Exercise the real byte limit with one large cached line.
+        bag.cache
+            .borrow_mut()
+            .insert_line(usize::MAX, Arc::from("x".repeat(LINE_BUDGET)));
+        assert_eq!(bag.cache.borrow().line_bytes, LINE_BUDGET);
+        bag.line(1);
+        assert!(bag.cache.borrow().line_bytes < LINE_BUDGET);
+        assert!(!bag.cache.borrow().lines.contains_key(&0));
+        assert!(held.contains("ERROR"));
+    }
+
+    #[test]
+    fn partial_record_is_retried_without_duplicating_rows() {
+        let data = sample_bag();
+        let cut = data.len() - 2;
+        let mut bag = McapBag::open(data[..cut].to_vec());
+        assert_eq!(bag.len(), 3);
+        assert!(bag.health().error.is_some());
+        assert_eq!(bag.append(&data[cut..]), 1);
+        assert!(bag.health().complete);
+        assert_eq!(bag.topic(3), "/camera/image");
+        assert_eq!(bag.log_line(1), 3);
+        assert_eq!(
+            bag.catalog()
+                .topics
+                .iter()
+                .find(|t| t.name == "/rosout")
+                .unwrap()
+                .hz(),
+            1.0
+        );
+    }
+
     #[test]
     fn lz4_chunk_roundtrip() {
         let mut inner = Vec::new();
@@ -2481,7 +2854,8 @@ mod tests {
             "{:?}",
             decoded.catalog().error
         );
-        let line = parse_line(decoded.bag.line(0)).unwrap();
+        let rendered = decoded.bag.line(0);
+        let line = parse_line(&rendered).unwrap();
         assert_eq!(line.level, "WARN");
         assert_eq!(line.topic, "/rosout");
         assert_eq!(line.body, "dark");
@@ -2507,7 +2881,7 @@ mod tests {
         let before = bag.len();
         let added = bag.append(&[]);
         assert_eq!(added, 0);
-        assert_eq!(bag.line(0), first);
+        assert_eq!(&*bag.line(0), first);
         assert_eq!(bag.len(), before);
         assert_eq!(bag.number(0, "temp"), Some(1.0));
         let ros = bag

@@ -103,7 +103,7 @@ fn main() {
         for row in 0..session.visible_len(base) {
             let lr = session.line_ref(base, row).unwrap();
             buf.clear();
-            matcher.find_all(session.line_text(lr), &mut buf);
+            matcher.find_all(&session.line_text(lr), &mut buf);
             hits += buf.len();
         }
     });
@@ -123,7 +123,7 @@ fn main() {
         for row in 0..session.visible_len(base) {
             let lr = session.line_ref(base, row).unwrap();
             buf.clear();
-            regex_matcher.find_all(session.line_text(lr), &mut buf);
+            regex_matcher.find_all(&session.line_text(lr), &mut buf);
             hits += buf.len();
         }
     });
@@ -147,7 +147,7 @@ fn regex_ceiling(session: &Session, view: ViewId) {
             let Some(lr) = session.line_ref(view, row) else {
                 continue;
             };
-            if re.is_match(session.line_text(lr)) {
+            if re.is_match(&session.line_text(lr)) {
                 hits += 1;
             }
         }
@@ -161,7 +161,7 @@ fn regex_ceiling(session: &Session, view: ViewId) {
             let Some(lr) = session.line_ref(view, row) else {
                 continue;
             };
-            let text = session.line_text(lr);
+            let text: &str = &session.line_text(lr);
             if needle.contains(text) && re.is_match(text) {
                 hits += 1;
             }
@@ -176,18 +176,22 @@ fn stats_scan(session: &Session, view: ViewId) {
     let start = Instant::now();
     let rows = session.visible_len(view);
     let mut severities = [0usize; 6];
-    let mut modules: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut modules: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for row in 0..rows {
         let Some(lr) = session.line_ref(view, row) else {
             continue;
         };
-        let text = session.line_text(lr);
+        let text: &str = &session.line_text(lr);
         let plugin = session.plugin_for(lr.doc);
         if let Some(level) = plugin.severity(text) {
             severities[level as usize] += 1;
         }
         if let Some(module) = plugin.module(text) {
-            *modules.entry(module).or_default() += 1;
+            if let Some(count) = modules.get_mut(module) {
+                *count += 1;
+            } else {
+                modules.insert(module.to_owned(), 1);
+            }
         }
     }
     report("stats scan (severity+module)", start.elapsed());
@@ -210,7 +214,7 @@ fn per_row_cost(session: &Session, view: ViewId) {
     for _ in 0..rounds {
         for row in &rows {
             let lr = session.line_ref(view, *row).unwrap();
-            let text = session.line_text(lr);
+            let text: &str = &session.line_text(lr);
             let plugin = session.plugin_for(lr.doc);
             sink += plugin.severity(text).is_some() as usize;
             sink += plugin.module(text).is_some() as usize;

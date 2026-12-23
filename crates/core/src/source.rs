@@ -6,6 +6,26 @@ use memmap2::Mmap;
 
 use crate::mcap::{self, McapCatalog};
 
+/// A plain log borrows its buffer. An MCAP line can outlive cache eviction.
+pub enum LineText<'a> {
+    Plain(&'a str),
+    Cached(std::sync::Arc<str>),
+}
+impl std::ops::Deref for LineText<'_> {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Self::Plain(text) => text,
+            Self::Cached(text) => text,
+        }
+    }
+}
+impl std::fmt::Display for LineText<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
 pub type DocId = u32;
 pub type LineNo = u32;
 
@@ -103,15 +123,24 @@ impl LogDoc {
         path: impl Into<PathBuf>,
         forced: Option<TextEncoding>,
     ) -> io::Result<Self> {
+        Self::open_progress(id, path, forced, &mut |_, _| true)
+    }
+
+    /// The callback runs at MCAP record or index block boundaries. False cancels before publishing.
+    pub fn open_progress(
+        id: DocId,
+        path: impl Into<PathBuf>,
+        forced: Option<TextEncoding>,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<Self> {
         let path = path.into();
         let mut file = File::open(&path)?;
-        if forced.is_none() {
+        if file.metadata()?.len() >= 8 {
             let mut magic = [0u8; 8];
-            let read = file.read(&mut magic)?;
+            file.read_exact(&mut magic)?;
             file.seek(SeekFrom::Start(0))?;
-            if read == 8 && mcap::is_mcap(&magic) {
-                let bytes = std::fs::read(&path)?;
-                return Ok(doc_from_mcap(id, path, &bytes));
+            if mcap::is_mcap(&magic) {
+                return doc_from_mcap(id, path, file, progress);
             }
         }
         if file.metadata()?.len() == 0 {
@@ -197,15 +226,16 @@ impl LogDoc {
         self.bag.as_ref().map(|bag| bag.clock(line)).unwrap_or(0)
     }
 
-    /// Reads only the bytes past the indexed prefix and appends new records.
-    pub fn append_mcap(&mut self, extra: &[u8]) -> usize {
-        let Some(bag) = self.bag.as_mut() else {
-            return 0;
-        };
-        bag.append(extra)
+    pub(crate) fn extend_mcap(&mut self, file: File, len: u64) {
+        if let Some(bag) = &mut self.bag {
+            bag.extend_file(file, len);
+        }
     }
 
-    /// Drops generated history lines so message lines stay at their old indexes.
+    pub fn ordered_line(&self, row: usize) -> usize {
+        self.bag.as_ref().map_or(row, |bag| bag.log_line(row))
+    }
+
     pub fn retain_message_prefix(&mut self) {
         let Some(count) = self.mcap().map(|catalog| catalog.message_lines) else {
             return;
@@ -244,18 +274,24 @@ impl LogDoc {
         self.unmapped = true;
     }
 
-    /// Reads the whole file into memory and closes it. Used while following so
-    /// the log can be rotated out from under the viewer.
+    /// Following text uses owned bytes. MCAP always uses a seekable, unmapped handle.
     pub fn open_owned(
         id: DocId,
         path: impl Into<PathBuf>,
         forced: Option<TextEncoding>,
     ) -> io::Result<Self> {
         let path = path.into();
-        let bytes = std::fs::read(&path)?;
-        if forced.is_none() && mcap::is_mcap(&bytes) {
-            return Ok(doc_from_mcap(id, path, &bytes));
+        let mut file = File::open(&path)?;
+        if file.metadata()?.len() >= 8 {
+            let mut magic = [0; 8];
+            file.read_exact(&mut magic)?;
+            file.rewind()?;
+            if mcap::is_mcap(&magic) {
+                return doc_from_mcap(id, path, file, &mut |_, _| true);
+            }
         }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
         let (text, encoding) = if bytes.is_empty() {
             (
                 Text::Owned(Box::from("")),
@@ -281,17 +317,16 @@ impl LogDoc {
         self.len() == 0
     }
 
-    pub fn line_text(&self, line: usize) -> &str {
+    pub fn line_text(&self, line: usize) -> LineText<'_> {
         if let Some(bag) = &self.bag {
-            return bag.line(line);
+            return LineText::Cached(bag.line(line));
         }
+        LineText::Plain(self.plain_line(line))
+    }
+    fn plain_line(&self, line: usize) -> &str {
         let bytes = self.text.bytes();
         let start = self.starts[line];
-        let mut end = self
-            .starts
-            .get(line + 1)
-            .copied()
-            .unwrap_or_else(|| bytes.len());
+        let mut end = self.starts.get(line + 1).copied().unwrap_or(bytes.len());
         while end > start && matches!(bytes[end - 1], b'\n' | b'\r') {
             end -= 1;
         }
@@ -300,9 +335,10 @@ impl LogDoc {
         unsafe { std::str::from_utf8_unchecked(&bytes[start..end]) }
     }
 
+    /// Samples the plain-text buffer only. Binary formats are detected before sniffing.
     pub fn sample_lines(&self, max: usize) -> Vec<&str> {
-        (0..self.len().min(max))
-            .map(|i| self.line_text(i))
+        (0..self.starts.len().min(max))
+            .map(|i| self.plain_line(i))
             .collect()
     }
 
@@ -329,7 +365,7 @@ impl LogDoc {
     /// A file with no timestamps keeps one line per event.
     pub fn event_bounds(&self, line: usize) -> (usize, usize) {
         let len = self.len();
-        if len == 0 || line >= len || self.owned.len() != len {
+        if self.bag.is_some() || len == 0 || line >= len || self.owned.len() != len {
             let start = line.min(len);
             return (start, (start + 1).min(len.max(start)));
         }
@@ -356,6 +392,9 @@ impl LogDoc {
     }
 
     pub fn time_at(&self, line: usize) -> Option<i64> {
+        if let Some(bag) = &self.bag {
+            return (line < bag.len()).then(|| bag.clock(line));
+        }
         self.times
             .get(line)
             .copied()
@@ -363,11 +402,16 @@ impl LogDoc {
     }
 
     pub fn has_times(&self) -> bool {
-        self.times.iter().any(|t| *t != crate::time::UNKNOWN)
+        self.bag.is_some() || self.times.iter().any(|t| *t != crate::time::UNKNOWN)
     }
 }
 
-fn doc_from_mcap(id: DocId, path: PathBuf, bytes: &[u8]) -> LogDoc {
+fn doc_from_mcap(
+    id: DocId,
+    path: PathBuf,
+    file: File,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> io::Result<LogDoc> {
     let mut doc = LogDoc::from_text(
         id,
         path,
@@ -375,9 +419,9 @@ fn doc_from_mcap(id: DocId, path: PathBuf, bytes: &[u8]) -> LogDoc {
         TextEncoding::Utf8,
         false,
     );
-    doc.bag = Some(mcap::McapBag::open(bytes.to_vec()));
+    doc.bag = Some(mcap::McapBag::from_file(&doc.path, file, progress)?);
     doc.unmapped = true;
-    doc
+    Ok(doc)
 }
 
 fn keep_mapped(bytes: &[u8], forced: Option<TextEncoding>) -> bool {
@@ -492,17 +536,17 @@ mod tests {
     fn indexes_unix_and_crlf_lines() {
         let d = doc("alpha\r\nbeta\n\ngamma");
         assert_eq!(d.len(), 4);
-        assert_eq!(d.line_text(0), "alpha");
-        assert_eq!(d.line_text(1), "beta");
-        assert_eq!(d.line_text(2), "");
-        assert_eq!(d.line_text(3), "gamma");
+        assert_eq!(&*d.line_text(0), "alpha");
+        assert_eq!(&*d.line_text(1), "beta");
+        assert_eq!(&*d.line_text(2), "");
+        assert_eq!(&*d.line_text(3), "gamma");
     }
 
     #[test]
     fn trailing_newline_does_not_add_line() {
         let d = doc("a\nb\n");
         assert_eq!(d.len(), 2);
-        assert_eq!(d.line_text(1), "b");
+        assert_eq!(&*d.line_text(1), "b");
     }
 
     #[test]
@@ -526,17 +570,17 @@ mod tests {
         std::fs::write(&gbk, [0xD6, 0xD0, 0xCE, 0xC4, b'\n']).unwrap();
         let decoded = LogDoc::open(0, &gbk).unwrap();
         assert_eq!(decoded.encoding, TextEncoding::Gb18030);
-        assert_eq!(decoded.line_text(0), "中文");
+        assert_eq!(&*decoded.line_text(0), "中文");
 
         let utf = dir.join("utf.log");
         std::fs::write(&utf, "中文\n").unwrap();
         let mapped = LogDoc::open(1, &utf).unwrap();
         assert_eq!(mapped.encoding, TextEncoding::Utf8);
-        assert_eq!(mapped.line_text(0), "中文");
+        assert_eq!(&*mapped.line_text(0), "中文");
 
         let forced = LogDoc::open_with(2, &gbk, Some(TextEncoding::Utf8)).unwrap();
         assert_eq!(forced.encoding, TextEncoding::Utf8);
-        assert_ne!(forced.line_text(0), "中文");
+        assert_ne!(&*forced.line_text(0), "中文");
 
         let _ = std::fs::remove_file(&gbk);
         let _ = std::fs::remove_file(&utf);

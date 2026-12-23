@@ -248,7 +248,7 @@ impl WrapCache {
         for idx in 0..rows {
             let count = session
                 .line_ref(view, idx)
-                .map(|lr| wrap_count(session.line_text(lr), cols))
+                .map(|lr| wrap_count(&session.line_text(lr), cols))
                 .unwrap_or(1);
             self.counts.push(count as u32);
             let total = self.prefix.last().copied().unwrap_or(0) + count as u64;
@@ -325,10 +325,8 @@ impl FoldCache {
         let mut prev = String::new();
         let mut cur = String::new();
         for row in 0..rows {
-            let text = session
-                .line_ref(view, row)
-                .map(|lr| session.line_text(lr))
-                .unwrap_or("");
+            let text = session.line_ref(view, row).map(|lr| session.line_text(lr));
+            let text = text.as_deref().unwrap_or("");
             if row == 0 {
                 template_into(text, &mut prev);
                 continue;
@@ -418,7 +416,7 @@ impl ColumnsCache {
         let mut row = 0usize;
         while row < rows {
             if let Some(lr) = session.line_ref(view, row) {
-                let text = session.line_text(lr);
+                let text: &str = &session.line_text(lr);
                 if let Some(columns) = session.plugin_for(lr.doc).columns(text) {
                     if let Some(level) = columns.level {
                         level_chars = level_chars.max(level.text.width());
@@ -521,7 +519,7 @@ impl RowCache {
             cached.frame = frame;
             return (paint.style, paint.base_color, cached.galley.clone());
         }
-        let text = session.line_text(lr);
+        let text: &str = &session.line_text(lr);
         let job = styled_job(
             text,
             paint.base_color,
@@ -542,7 +540,7 @@ impl RowCache {
 }
 
 fn build_row_paint(session: &Session, lr: LineRef, find: Option<&SearchMatcher>) -> RowPaint {
-    let text = session.line_text(lr);
+    let text: &str = &session.line_text(lr);
     let plugin = session.plugin_for(lr.doc);
     let severity = plugin.severity(text);
     let mut style = plugin.row_style(text);
@@ -1022,7 +1020,7 @@ fn draw_row(
     let Some(lr) = session.line_ref(view, idx) else {
         return;
     };
-    let text = session.line_text(lr);
+    let text: &str = &session.line_text(lr);
     let (row_style, base_color, galley) = row_cache.row(ui, session, lr, find, font_size);
 
     let width = (gutter_w + galley.size().x + 24.0).max(ui.available_width());
@@ -1325,7 +1323,7 @@ fn draw_columns_row(
     let Some(lr) = session.line_ref(view, idx) else {
         return;
     };
-    let text = session.line_text(lr);
+    let text: &str = &session.line_text(lr);
     let paint = row_cache.paint(session, lr, find);
     let row_style = paint.style;
     let base_color = paint.base_color;
@@ -1706,7 +1704,7 @@ fn draw_wrapped_row(
     let Some(lr) = session.line_ref(view, idx) else {
         return;
     };
-    let text = session.line_text(lr);
+    let text: &str = &session.line_text(lr);
     let paint = row_cache.paint(session, lr, find);
     let row_style = paint.style;
     let base_color = paint.base_color;

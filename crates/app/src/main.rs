@@ -5,6 +5,7 @@ mod chart;
 mod config;
 mod demo;
 mod export;
+mod loader;
 mod log_view;
 mod mcap_analysis;
 mod payload;

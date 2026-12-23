@@ -232,15 +232,23 @@ impl Session {
         encoding: Option<TextEncoding>,
     ) -> io::Result<DocId> {
         let id = self.docs.len() as DocId;
-        let mut doc = LogDoc::open_with(id, path.as_ref(), encoding)?;
-        let plugin = {
-            let sample = doc.sample_lines(200);
-            self.plugins.detect(path.as_ref(), &sample)
+        let doc = LogDoc::open_with(id, path.as_ref(), encoding)?;
+        Ok(self.attach_document(doc))
+    }
+
+    /// Accepts a document indexed off the UI thread. IDs are assigned here only.
+    pub fn attach_document(&mut self, mut doc: LogDoc) -> DocId {
+        let id = self.docs.len() as DocId;
+        doc.id = id;
+        let plugin = if doc.bag().is_some() {
+            self.plugins.by_id("mcap")
+        } else {
+            self.plugins.detect(&doc.path, &doc.sample_lines(200))
         };
         apply_plugin(&mut doc, plugin.as_ref());
         self.docs.push(doc);
         self.touch();
-        Ok(id)
+        id
     }
 
     pub fn open_text(&mut self, name: &str, content: &str) -> DocId {
@@ -281,8 +289,12 @@ impl Session {
         };
         doc.day_base = day_base;
         doc.missing = false;
-        doc.unmapped = unmapped;
-        let plugin = self.plugins.by_id(&plugin_id);
+        doc.unmapped |= unmapped;
+        let plugin = self.plugins.by_id(if doc.bag().is_some() {
+            "mcap"
+        } else {
+            &plugin_id
+        });
         apply_plugin(&mut doc, plugin.as_ref());
         let lines = doc.len();
         self.docs[doc_id as usize] = doc;
@@ -311,6 +323,12 @@ impl Session {
         let Some(old) = self.docs.get(doc_id as usize) else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "文档不存在"));
         };
+        if old.bag().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "MCAP 不使用文本编码",
+            ));
+        }
         if old.missing || !old.path.is_file() {
             if let Some(slot) = self.docs.get_mut(doc_id as usize) {
                 slot.encoding = encoding;
@@ -328,8 +346,12 @@ impl Session {
             LogDoc::open_with(doc_id, &path, Some(encoding))?
         };
         doc.day_base = day_base;
-        doc.unmapped = unmapped;
-        let plugin = self.plugins.by_id(&plugin_id);
+        doc.unmapped |= unmapped;
+        let plugin = self.plugins.by_id(if doc.bag().is_some() {
+            "mcap"
+        } else {
+            &plugin_id
+        });
         apply_plugin(&mut doc, plugin.as_ref());
         let lines = doc.len();
         self.docs[doc_id as usize] = doc;
@@ -450,6 +472,9 @@ impl Session {
         let Some(doc) = self.docs.get_mut(doc_id as usize) else {
             return false;
         };
+        if doc.bag().is_some() && plugin_id != "mcap" {
+            return false;
+        }
         apply_plugin(doc, plugin.as_ref());
         self.rebuild_all();
         self.touch();
@@ -481,22 +506,15 @@ impl Session {
             query: String::new(),
             base: Base::Doc(doc),
             filters: Query::all(),
-            rows: Rows::Doc(doc),
+            rows: self.compute_rows(&Base::Doc(doc), &Query::all()),
             parent: None,
             children: Vec::new(),
         };
         self.push_view(node);
         self.roots.push(id);
-        if self
-            .docs
-            .get(doc as usize)
-            .and_then(|doc| doc.mcap())
-            .is_some()
-        {
-            if self.fork_view(id, "field:log=1").is_ok() {
-                if let Some(child) = self.view(id).and_then(|view| view.children.last().copied()) {
-                    self.set_view_meta(child, "日志", "日志型通道");
-                }
+        if self.docs[doc as usize].bag().is_some() {
+            if let Ok(child) = self.fork_view(id, "field:log=1") {
+                self.set_view_meta(child, "日志", "日志型通道");
             }
         }
         self.touch();
@@ -626,14 +644,14 @@ impl Session {
                 bag.project(&topic, &field, raw)
             };
             truncated |= cut;
-            let history = self.upsert_history(doc, series, &text);
+            let history = self.upsert_history(doc, series, text);
             self.retarget_series(doc, series, history);
         }
         self.touch();
         truncated
     }
 
-    fn upsert_history(&mut self, owner: DocId, key: &str, text: &str) -> DocId {
+    fn upsert_history(&mut self, owner: DocId, key: &str, text: String) -> DocId {
         let marker = format!("{}#history#{key}", self.docs[owner as usize].path.display());
         if let Some(index) = self
             .docs
@@ -766,7 +784,7 @@ impl Session {
         };
         let path = doc.path.clone();
         let lines_now = doc.len();
-        let mut file = std::fs::File::open(&path)?;
+        let file = std::fs::File::open(&path)?;
         let len = file.metadata()?.len();
         if len < stored {
             return Ok(None);
@@ -777,16 +795,8 @@ impl Session {
                 dropped_bookmarks: 0,
             }));
         }
-        use std::io::{Read, Seek, SeekFrom};
-        file.seek(SeekFrom::Start(stored))?;
-        let mut extra = vec![0u8; (len - stored) as usize];
-        file.read_exact(&mut extra)?;
-        drop(file);
-        self.docs[doc_id as usize].append_mcap(&extra);
-        let plugin = self.plugin_for_id(doc_id);
-        if let Some(document) = self.docs.get_mut(doc_id as usize) {
-            apply_plugin(document, plugin.as_ref());
-        }
+        self.docs[doc_id as usize].extend_mcap(file, len);
+        self.docs[doc_id as usize].missing = false;
         let lines = self.docs[doc_id as usize].len();
         let dropped_bookmarks = match self.bookmarks.get_mut(&doc_id) {
             Some(set) => {
@@ -803,13 +813,6 @@ impl Session {
             lines,
             dropped_bookmarks,
         }))
-    }
-
-    fn plugin_for_id(&self, doc: DocId) -> Arc<dyn LogPlugin> {
-        self.docs.get(doc as usize).map_or_else(
-            || self.plugins.fallback(),
-            |document| self.plugins.by_id(&document.plugin_id),
-        )
     }
 
     pub fn create_merged_view(
@@ -1078,7 +1081,7 @@ impl Session {
         (idx < node.rows.len(&self.docs)).then(|| node.rows.get(idx, &self.docs))
     }
 
-    pub fn line_text(&self, lr: LineRef) -> &str {
+    pub fn line_text(&self, lr: LineRef) -> crate::source::LineText<'_> {
         let doc = &self.docs[lr.doc as usize];
         doc.line_text(lr.line as usize)
     }
@@ -1090,7 +1093,7 @@ impl Session {
         };
         let (start, end) = doc.event_bounds(lr.line as usize);
         (start..end)
-            .map(|line| doc.line_text(line))
+            .map(|line| doc.line_text(line).to_string())
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -1222,7 +1225,7 @@ impl Session {
             return RowStyle::default();
         };
         let plugin = self.plugins.by_id(&doc.plugin_id);
-        plugin.row_style(doc.line_text(lr.line as usize))
+        plugin.row_style(&doc.line_text(lr.line as usize))
     }
 
     fn push_view(&mut self, node: ViewNode) {
@@ -1281,6 +1284,26 @@ impl Session {
     pub(crate) fn compute_rows(&self, base: &Base, query: &Query) -> Rows {
         match base {
             Base::Doc(doc) => {
+                if let Some(bag) = self
+                    .doc(*doc)
+                    .and_then(LogDoc::bag)
+                    .filter(|b| b.has_log_permutation())
+                {
+                    let list: Arc<Vec<_>> = Arc::new(
+                        (0..bag.len())
+                            .map(|i| LineRef::new(*doc, bag.log_line(i)))
+                            .collect(),
+                    );
+                    if query.is_all() {
+                        return Rows::List(list);
+                    }
+                    let bits =
+                        self.filter_bitmap(list.len(), |i| list[i], query, &self.plugin_table());
+                    return Rows::Bits(BitRows {
+                        source: BitsSource::List(list),
+                        bits: Arc::new(bits),
+                    });
+                }
                 if query.is_all() {
                     return Rows::Doc(*doc);
                 }
@@ -1337,65 +1360,72 @@ impl Session {
         query: &Query,
         plugins: &[Arc<dyn LogPlugin>],
     ) -> Bitmap {
-        let refs: Vec<LineRef> = (0..total).map(&mut lr_at).collect();
         let needs_bookmarks = query.uses_bookmarks();
-        let mut hits = Vec::new();
-        for (idx, lr) in refs.iter().copied().enumerate() {
-            let Some(doc) = self.docs.get(lr.doc as usize) else {
-                continue;
-            };
+        let scans_text = query.scans_text();
+        let mut bits = Bitmap::new(total);
+        let mut filled = 0;
+        let mut has_text = false;
+        for idx in 0..total {
+            let lr = lr_at(idx);
+            let doc = &self.docs[lr.doc as usize];
             let line = lr.line as usize;
-            if line >= doc.len() {
-                continue;
-            }
-            if doc.bag().is_some() && !query.scans_text() {
-                if query.matches_index(&BagRow { doc, line }) {
-                    hits.push(idx);
-                }
-                continue;
-            }
-            let ctx = MatchCtx {
-                text: doc.line_text(line),
-                plugin: plugins[lr.doc as usize].as_ref(),
-                time: doc.time_at(line).unwrap_or(0),
-                bookmarked: needs_bookmarks && self.is_bookmarked(lr),
-            };
-            let matched = if doc.bag().is_some() {
-                query.matches_bag(&BagRow { doc, line }, &ctx)
+            has_text |= doc.bag().is_none();
+            let row = BagRow { doc, line };
+            let matched = if doc.bag().is_some() && !scans_text {
+                query.matches_index(&row)
             } else {
-                query.matches(&ctx)
+                let ctx = MatchCtx {
+                    text: &doc.line_text(line),
+                    plugin: plugins[lr.doc as usize].as_ref(),
+                    time: doc.time_at(line).unwrap_or(0),
+                    bookmarked: needs_bookmarks && self.is_bookmarked(lr),
+                };
+                if doc.bag().is_some() {
+                    query.matches_bag(&row, &ctx)
+                } else {
+                    query.matches(&ctx)
+                }
             };
             if matched {
-                hits.push(idx);
+                let end = idx
+                    .saturating_add(query.around)
+                    .saturating_add(1)
+                    .min(total);
+                for pos in idx.saturating_sub(query.around).max(filled)..end {
+                    bits.set(pos);
+                }
+                filled = end;
             }
         }
-        let mut marked = vec![false; total];
-        for hit in hits {
-            let from = hit.saturating_sub(query.around);
-            let to = (hit + query.around + 1).min(total);
-            for idx in from..to {
-                marked[idx] = true;
+        // MCAP records are single events. Only text continuations need expansion.
+        if has_text {
+            let mut events = BTreeSet::new();
+            for idx in 0..total {
+                if !bits.get(idx) {
+                    continue;
+                }
+                let lr = lr_at(idx);
+                let doc = &self.docs[lr.doc as usize];
+                if doc.bag().is_none() {
+                    let (start, end) = doc.event_bounds(lr.line as usize);
+                    if end - start > 1 {
+                        events.insert((lr.doc, start));
+                    }
+                }
             }
-        }
-        let mut events = BTreeSet::new();
-        for (idx, lr) in refs.iter().copied().enumerate() {
-            if !marked[idx] {
-                continue;
-            }
-            let Some(doc) = self.docs.get(lr.doc as usize) else {
-                continue;
-            };
-            let (start, _) = doc.event_bounds(lr.line as usize);
-            events.insert((lr.doc, start as u32));
-        }
-        let mut bits = Bitmap::new(total);
-        for (idx, lr) in refs.into_iter().enumerate() {
-            let Some(doc) = self.docs.get(lr.doc as usize) else {
-                continue;
-            };
-            let (start, _) = doc.event_bounds(lr.line as usize);
-            if events.contains(&(lr.doc, start as u32)) {
-                bits.set(idx);
+            if !events.is_empty() {
+                for idx in 0..total {
+                    if bits.get(idx) {
+                        continue;
+                    }
+                    let lr = lr_at(idx);
+                    let doc = &self.docs[lr.doc as usize];
+                    if doc.bag().is_none()
+                        && events.contains(&(lr.doc, doc.event_bounds(lr.line as usize).0))
+                    {
+                        bits.set(idx);
+                    }
+                }
             }
         }
         bits.finish();
@@ -1437,8 +1467,7 @@ impl IndexedLine for BagRow<'_> {
     }
 
     fn mcap_time(&self, clock: crate::McapClock) -> Option<i64> {
-        let (log, publish, stamp) = self.doc.bag()?.timestamps(self.line);
-        Some(crate::mcap_analysis::clock_time(clock, log, publish, stamp))
+        Some(self.doc.bag()?.clock_time(self.line, clock))
     }
 
     fn number(&self, key: &str) -> Option<f64> {
@@ -1446,8 +1475,8 @@ impl IndexedLine for BagRow<'_> {
     }
 }
 
-fn history_doc(id: DocId, marker: String, text: &str) -> LogDoc {
-    let mut doc = LogDoc::from_string(id, marker, text.to_string());
+fn history_doc(id: DocId, marker: String, text: String) -> LogDoc {
+    let mut doc = LogDoc::from_string(id, marker, text);
     doc.ephemeral = true;
     doc.unmapped = true;
     doc
@@ -1456,17 +1485,11 @@ fn history_doc(id: DocId, marker: String, text: &str) -> LogDoc {
 fn apply_plugin(doc: &mut LogDoc, plugin: &dyn LogPlugin) {
     doc.plugin_id = plugin.id().to_string();
     if doc.bag().is_some() {
-        let timeline = time::build_timeline(doc.len(), |index| {
-            let stamp = doc.mcap_log_ns(index);
-            (stamp > 0).then_some(stamp)
-        });
-        doc.set_times(timeline.times);
-        doc.set_owned(timeline.owned);
         return;
     }
     let day_base = doc.day_base;
     let timeline =
-        time::build_timeline(doc.len(), |i| plugin.timestamp(doc.line_text(i), day_base));
+        time::build_timeline(doc.len(), |i| plugin.timestamp(&doc.line_text(i), day_base));
     doc.set_times(timeline.times);
     doc.set_owned(timeline.owned);
 }

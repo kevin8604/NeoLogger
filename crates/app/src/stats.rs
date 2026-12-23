@@ -11,18 +11,11 @@ pub enum Action {
     Filter(String),
 }
 
+#[derive(Default)]
 pub struct StatsCache {
     key: Option<(ViewId, u64)>,
     data: Option<ViewStats>,
-}
-
-impl Default for StatsCache {
-    fn default() -> Self {
-        Self {
-            key: None,
-            data: None,
-        }
-    }
+    levels: Option<((ViewId, u64), [usize; 6])>,
 }
 
 struct ViewStats {
@@ -41,15 +34,30 @@ struct Gap {
     to_row: usize,
 }
 
-/// Severity counts for the current view. The full stats scan is cached, so the
-/// status-bar pills and the stats window share one pass per view revision.
+/// Keep the status bar independent of histograms, gap sorting and text rendering.
 pub fn cached_levels(cache: &mut StatsCache, session: &Session, view: ViewId) -> [usize; 6] {
-    cache.ensure(session, view);
-    cache
-        .data
-        .as_ref()
-        .map(|data| data.severities)
-        .unwrap_or([0; 6])
+    let key = (view, session.revision());
+    if let Some((prev, levels)) = cache.levels {
+        if prev == key {
+            return levels;
+        }
+    }
+    let mut levels = [0; 6];
+    for row in 0..session.visible_len(view) {
+        let Some(lr) = session.line_ref(view, row) else {
+            continue;
+        };
+        let severity = if let Some(bag) = session.doc(lr.doc).and_then(|doc| doc.bag()) {
+            Some(bag.severity(lr.line as usize))
+        } else {
+            session.plugin_for(lr.doc).severity(&session.line_text(lr))
+        };
+        if let Some(level) = severity {
+            levels[level as usize] += 1;
+        }
+    }
+    cache.levels = Some((key, levels));
+    levels
 }
 
 impl StatsCache {
@@ -288,21 +296,34 @@ fn compute(session: &Session, view: ViewId) -> ViewStats {
     let rows = session.visible_len(view);
     let mut severities = [0usize; 6];
     let mut unknown_levels = 0usize;
-    let mut module_counts: HashMap<&str, usize> = HashMap::new();
+    let mut module_counts: HashMap<String, usize> = HashMap::new();
     let mut times: Vec<(i64, usize)> = Vec::new();
 
     for row in 0..rows {
         let Some(lr) = session.line_ref(view, row) else {
             continue;
         };
-        let text = session.line_text(lr);
-        let plugin = session.plugin_for(lr.doc);
-        match plugin.severity(text) {
+        let text;
+        let (level, module) = if let Some(bag) = session.doc(lr.doc).and_then(|doc| doc.bag()) {
+            (
+                Some(bag.severity(lr.line as usize)),
+                Some(bag.topic(lr.line as usize)),
+            )
+        } else {
+            text = session.line_text(lr);
+            let plugin = session.plugin_for(lr.doc);
+            (plugin.severity(&text), plugin.module(&text))
+        };
+        match level {
             Some(level) => severities[level as usize] += 1,
             None => unknown_levels += 1,
         }
-        if let Some(name) = plugin.module(text) {
-            *module_counts.entry(name).or_default() += 1;
+        if let Some(name) = module {
+            if let Some(count) = module_counts.get_mut(name) {
+                *count += 1;
+            } else {
+                module_counts.insert(name.to_owned(), 1);
+            }
         }
         if let Some(time) = session.line_time(lr) {
             if time > 0 {
@@ -311,8 +332,8 @@ fn compute(session: &Session, view: ViewId) -> ViewStats {
         }
     }
 
-    let mut modules: Vec<(&str, usize)> = module_counts.into_iter().collect();
-    modules.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let mut modules: Vec<(String, usize)> = module_counts.into_iter().collect();
+    modules.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     modules.truncate(10);
     let modules: Vec<(String, usize)> = modules
         .into_iter()

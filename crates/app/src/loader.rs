@@ -1,0 +1,170 @@
+//! One background reader, so selecting a directory never starts one decoder per bag.
+use neolog_core::LogDoc;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
+};
+use std::thread::JoinHandle;
+
+pub enum Destination {
+    Tabs,
+    Directory(PathBuf, Vec<String>),
+    Follow,
+}
+
+pub struct Batch {
+    pub destination: Destination,
+    pub paths: Vec<PathBuf>,
+}
+
+#[derive(Default)]
+struct Progress {
+    cancel: AtomicBool,
+    current: AtomicUsize,
+    percent: AtomicUsize,
+}
+
+pub type Loaded = Vec<(PathBuf, std::io::Result<LogDoc>)>;
+
+struct Running {
+    job: Batch,
+    progress: Arc<Progress>,
+    worker: JoinHandle<Loaded>,
+}
+
+#[derive(Default)]
+pub struct Loader {
+    queue: VecDeque<Batch>,
+    running: Option<Running>,
+}
+
+pub fn is_bag(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mcap"))
+}
+
+impl Loader {
+    pub fn needs_start(&self) -> bool {
+        self.running.is_none() && !self.queue.is_empty()
+    }
+
+    pub fn pending(&self, path: &Path) -> bool {
+        self.queue
+            .iter()
+            .chain(self.running.iter().map(|r| &r.job))
+            .any(|job| job.paths.iter().any(|p| p == path))
+    }
+
+    pub fn enqueue(&mut self, paths: Vec<PathBuf>, destination: Destination) {
+        self.queue.push_back(Batch { paths, destination });
+    }
+
+    pub fn status(&self) -> Option<String> {
+        let r = self.running.as_ref()?;
+        let i = r.progress.current.load(Ordering::Relaxed);
+        let name = r.job.paths.get(i)?.file_name()?.to_string_lossy();
+        Some(format!(
+            "索引 {} / {} · {} · {}%",
+            i + 1,
+            r.job.paths.len(),
+            name,
+            r.progress.percent.load(Ordering::Relaxed)
+        ))
+    }
+
+    pub fn cancel(&self) {
+        if let Some(r) = &self.running {
+            r.progress.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn poll(
+        &mut self,
+        ctx: &eframe::egui::Context,
+    ) -> Option<Result<(Destination, Loaded), String>> {
+        if self.running.is_none() {
+            let job = self.queue.pop_front()?;
+            let progress = Arc::new(Progress::default());
+            let state = progress.clone();
+            let paths = job.paths.clone();
+            let worker = std::thread::spawn(move || {
+                let mut docs = Vec::new();
+                for (i, path) in paths.into_iter().enumerate() {
+                    if state.cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    state.current.store(i, Ordering::Relaxed);
+                    state.percent.store(0, Ordering::Relaxed);
+                    let doc = LogDoc::open_progress(0, &path, None, &mut |offset, size| {
+                        state.percent.store(
+                            (offset.saturating_mul(100) / size.max(1)) as usize,
+                            Ordering::Relaxed,
+                        );
+                        !state.cancel.load(Ordering::Relaxed)
+                    });
+                    docs.push((path, doc));
+                }
+                docs
+            });
+            self.running = Some(Running {
+                job,
+                progress,
+                worker,
+            });
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        if !self.running.as_ref()?.worker.is_finished() {
+            return None;
+        }
+        let r = self.running.take()?;
+        if r.progress.cancel.load(Ordering::Relaxed) {
+            return Some(Err("已取消本批加载".into()));
+        }
+        Some(
+            r.worker
+                .join()
+                .map(|docs| (r.job.destination, docs))
+                .map_err(|_| "后台读取失败".into()),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_reader_stages_documents_in_selection_order() {
+        let dir = std::env::temp_dir().join(format!("neo-reader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bag = dir.join("test.MCAP");
+        let missing = dir.join("missing.mcap");
+        std::fs::write(&bag, b"\x89MCAP0\r\n").unwrap();
+        assert!(is_bag(&bag));
+        let mut loader = Loader::default();
+        let ctx = eframe::egui::Context::default();
+        loader.enqueue(vec![bag.clone(), missing.clone()], Destination::Tabs);
+        assert!(loader.pending(&bag));
+        assert!(loader.needs_start());
+        let wait = std::time::Instant::now();
+        let result = loop {
+            if let Some(done) = loader.poll(&ctx) {
+                break done;
+            }
+            assert!(wait.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::yield_now();
+        };
+        let (_, docs) = result.unwrap();
+        assert_eq!(docs[0].0, bag);
+        assert!(docs[0].1.as_ref().unwrap().bag().is_some());
+        assert_eq!(docs[1].0, missing);
+        assert!(docs[1].1.is_err());
+        assert!(!loader.pending(&bag));
+        assert!(!loader.needs_start());
+        drop(docs);
+        std::fs::remove_file(bag).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+}

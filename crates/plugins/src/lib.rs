@@ -79,9 +79,9 @@ mod tests {
         );
         let d = s.doc(doc).unwrap();
         assert_eq!(d.plugin_id, "python");
-        assert_eq!(s.plugin_for(doc).module(d.line_text(0)), Some("camera"));
+        assert_eq!(s.plugin_for(doc).module(&d.line_text(0)), Some("camera"));
         assert_eq!(
-            s.plugin_for(doc).severity(d.line_text(0)),
+            s.plugin_for(doc).severity(&d.line_text(0)),
             Some(neolog_core::Severity::Error)
         );
     }
@@ -147,6 +147,72 @@ mod tests {
     }
 
     #[test]
+    fn mcap_restore_rewrite_late_append_and_bookmark_migration() {
+        use neolog_core::{HistoryKind, ReloadMode, SessionSnapshot};
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("neo-mcap-roundtrip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("recording.bin");
+        std::fs::write(&path, sample_mcap()).unwrap();
+        let mut s = Session::new(registry());
+        let doc = s.open_path(&path).unwrap();
+        let root = s.create_doc_view(doc).unwrap();
+        let series = s
+            .open_mcap_history(
+                root,
+                HistoryKind::Changes {
+                    topic: "/rosout".into(),
+                    field: "temp".into(),
+                },
+            )
+            .unwrap();
+        let anchor = s.line_ref(root, 1).unwrap();
+        assert_eq!(anchor.line, 3);
+        assert!(s.toggle_bookmark(anchor));
+        let mut snap = SessionSnapshot::from_json(&s.snapshot().to_json().unwrap()).unwrap();
+        s.restore(&snap).unwrap();
+        assert!(s.is_bookmarked(anchor));
+        snap.bookmarks[0].physical_order = false;
+        snap.bookmarks[0].lines = vec![1];
+        s.restore(&snap).unwrap();
+        assert!(s.is_bookmarked(anchor));
+        assert_eq!(s.visible_len(root), 4);
+        assert_eq!(s.visible_len(series), 2);
+        assert_eq!(s.doc(doc).unwrap().bag().unwrap().topic(3), "/camera/image");
+        let mut record = vec![1, 0, 0, 0, 0, 0];
+        record.extend_from_slice(&500_000_000u64.to_le_bytes());
+        record.extend_from_slice(&500_000_000u64.to_le_bytes());
+        record.extend_from_slice(br#"{"level":"INFO","msg":"late","temp":0}"#);
+        let mut extra = vec![];
+        push_record(&mut extra, 5, &record);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&extra)
+            .unwrap();
+        s.reload_doc(doc, ReloadMode::Append).unwrap();
+        assert_eq!(s.line_ref(root, 0).unwrap().line, 4);
+        assert!(s.is_bookmarked(anchor));
+        assert_eq!(s.visible_len(series), 3);
+        let other = s.open_text("other", "plain");
+        let merged = s.create_merged_view(&[doc, other], "test").unwrap();
+        assert!((0..s.visible_len(merged))
+            .map(|i| s.line_time(s.line_ref(merged, i).unwrap()).unwrap_or(0))
+            .is_sorted());
+        s.reload_doc(doc, ReloadMode::Rewrite).unwrap();
+        assert_eq!(s.visible_len(root), 5);
+        assert_eq!(s.visible_len(series), 3);
+        assert!(s.doc(doc).unwrap().bag().is_some());
+        assert!(!s.is_bookmarked(anchor));
+        let cancelled = neolog_core::LogDoc::open_progress(0, &path, None, &mut |_, _| false);
+        assert!(matches!(cancelled,Err(err) if err.kind()==std::io::ErrorKind::Interrupted));
+        drop(s);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn detects_json_lines_and_fields() {
         let mut s = Session::new(registry());
         let doc = s.open_text(
@@ -159,11 +225,11 @@ mod tests {
         assert_eq!(d.time_at(0), Some(1_730_380_800_000_000_000));
         let plugin = s.plugin_for(doc);
         assert_eq!(
-            plugin.field(d.line_text(0), "module"),
+            plugin.field(&d.line_text(0), "module"),
             Some("lidar".to_string())
         );
         assert_eq!(
-            plugin.severity(d.line_text(0)),
+            plugin.severity(&d.line_text(0)),
             Some(neolog_core::Severity::Error)
         );
     }

@@ -12,16 +12,27 @@ pub fn merge_docs(docs: &[&LogDoc]) -> Vec<LineRef> {
 
     for (idx, doc) in docs.iter().enumerate() {
         if doc.len() > 0 {
-            heap.push(Reverse((doc.time_at(0).unwrap_or(0), idx, 0)));
+            heap.push(Reverse((
+                doc.time_at(doc.ordered_line(0)).unwrap_or(0),
+                idx,
+                0,
+            )));
         }
     }
 
     while let Some(Reverse((_, idx, line))) = heap.pop() {
         let doc = docs[idx];
-        out.push(LineRef { doc: doc.id, line });
+        out.push(LineRef {
+            doc: doc.id,
+            line: doc.ordered_line(line as usize) as u32,
+        });
         let next = line as usize + 1;
         if next < doc.len() {
-            heap.push(Reverse((doc.time_at(next).unwrap_or(0), idx, next as u32)));
+            heap.push(Reverse((
+                doc.time_at(doc.ordered_line(next)).unwrap_or(0),
+                idx,
+                next as u32,
+            )));
         }
     }
 

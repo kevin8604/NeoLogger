@@ -17,7 +17,12 @@ use notify::Watcher;
 
 use crate::{config, demo, export, log_view, mcap_analysis, payload, stats, theme};
 
+use crate::loader::{self, Destination, Loader};
+type Restored = Result<(Session, Vec<ViewId>, usize), String>;
+
 pub struct NeoLogApp {
+    loader: Loader,
+    restoring: Option<std::thread::JoinHandle<Restored>>,
     session: Session,
     active: Vec<ViewId>,
     /// Current leaf per root view: a tab is a root, and switching back to it
@@ -306,7 +311,30 @@ impl NeoLogApp {
         let mut active = Vec::new();
         let mut status = String::new();
         let mut restored = false;
+        let mut restoring = None;
         match config::load_session() {
+            Ok(Some(snapshot))
+                if snapshot
+                    .docs
+                    .iter()
+                    .any(|doc| doc.plugin_id == "mcap" || loader::is_bag(&doc.path)) =>
+            {
+                let mut fresh = Session::new(session.plugins().clone());
+                restoring = Some(std::thread::spawn(move || {
+                    let report = fresh.restore(&snapshot)?;
+                    let path = snapshot
+                        .active
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|id| fresh.view(*id).is_some())
+                        .or_else(|| fresh.roots().last().copied())
+                        .map(|id| fresh.view_path(id))
+                        .unwrap_or_default();
+                    Ok((fresh, path, report.missing))
+                }));
+                restored = true;
+            }
             Ok(Some(snapshot)) => match session.restore(&snapshot) {
                 Ok(report) if !session.roots().is_empty() || !session.docs().is_empty() => {
                     active = snapshot
@@ -364,6 +392,8 @@ impl NeoLogApp {
         let user = config::load_user();
         let tab_seed = active.first().copied();
         let mut app = Self {
+            loader: Loader::default(),
+            restoring,
             session,
             active,
             leaves,
@@ -512,8 +542,16 @@ impl NeoLogApp {
                 }
                 continue;
             };
+            // The file can grow while the background indexer is finishing.
+            let indexed = self.session.docs()[doc_id].bag().map(|b| b.stored_len());
             let kind = match self.watch[doc_id].stamp {
-                Some(previous) => change_kind(&path, &previous, &current),
+                Some(previous) => {
+                    change_kind(&path, &previous, &current).or_else(|| match indexed {
+                        Some(n) if n < current.len => Some(ChangeKind::Append),
+                        Some(n) if n > current.len => Some(ChangeKind::Rewrite),
+                        _ => None,
+                    })
+                }
                 None => Some(ChangeKind::Rewrite),
             };
             let Some(kind) = kind else {
@@ -714,7 +752,7 @@ impl NeoLogApp {
             let mut parts = Vec::new();
             for row in start_row..=end_row {
                 let lr = self.session.line_ref(view, row)?;
-                let text = self.session.line_text(lr);
+                let text: &str = &self.session.line_text(lr);
                 let from = if row == start_row {
                     floor_char(text, start_byte)
                 } else {
@@ -1021,7 +1059,7 @@ impl NeoLogApp {
             Ok(Some(matcher)) => {
                 for row in 0..self.session.visible_len(view) {
                     if let Some(lr) = self.session.line_ref(view, row) {
-                        if matcher.is_match(self.session.line_text(lr)) {
+                        if matcher.is_match(&self.session.line_text(lr)) {
                             self.find_cache.matches.push(row);
                         }
                     }
@@ -1108,7 +1146,7 @@ impl NeoLogApp {
                 let mut truncated = false;
                 'docs: for doc in self.session.docs() {
                     for line in 0..doc.len() {
-                        if matcher.is_match(doc.line_text(line)) {
+                        if matcher.is_match(&doc.line_text(line)) {
                             if hits.len() >= LIMIT {
                                 truncated = true;
                                 break 'docs;
@@ -1146,7 +1184,10 @@ impl NeoLogApp {
             })
         });
         let target = match unfiltered {
-            Some(view) => Some((view, line as usize)),
+            Some(view) => self
+                .session
+                .row_index_of(view, LineRef { doc, line })
+                .map(|row| (view, row)),
             None => {
                 let found = self.session.roots().iter().copied().find_map(|view| {
                     let len = self.session.visible_len(view);
@@ -1159,9 +1200,11 @@ impl NeoLogApp {
                         .map(|row| (view, row))
                 });
                 found.or_else(|| {
-                    self.session
-                        .create_doc_view(doc)
-                        .map(|view| (view, line as usize))
+                    self.session.create_doc_view(doc).and_then(|view| {
+                        self.session
+                            .row_index_of(view, LineRef { doc, line })
+                            .map(|row| (view, row))
+                    })
                 })
             }
         };
@@ -1657,7 +1700,7 @@ impl NeoLogApp {
                             let Some(doc) = self.session.doc(hit.doc) else {
                                 continue;
                             };
-                            let text = doc.line_text(hit.line as usize);
+                            let text: &str = &doc.line_text(hit.line as usize);
                             let snippet = hit_snippet(text, &cache.matcher);
                             let time = doc
                                 .time_at(hit.line as usize)
@@ -1851,6 +1894,108 @@ impl NeoLogApp {
         self.global_error = None;
     }
 
+    fn poll_loading(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(worker) = &self.restoring {
+            if !worker.is_finished() {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(48.0);
+                        ui.spinner();
+                        ui.label("正在恢复 MCAP 会话…");
+                        if ui.button("跳过恢复").clicked() {
+                            self.restoring = None;
+                            self.status = "已跳过恢复".into();
+                        }
+                    });
+                });
+                ctx.request_repaint_after(Duration::from_millis(80));
+                return true;
+            }
+            match self
+                .restoring
+                .take()
+                .unwrap()
+                .join()
+                .unwrap_or_else(|_| Err("读取任务异常结束".into()))
+            {
+                Ok((session, path, missing)) => {
+                    self.session = session;
+                    self.saved_structure = self.session.structure_rev();
+                    self.merge_selected.resize(self.session.docs().len(), false);
+                    self.set_active_path(path);
+                    if let Some(&root) = self.active.first() {
+                        self.touch_mru(root);
+                    }
+                    self.arm_watch();
+                    self.status = format!(
+                        "会话已恢复 · {} 个文档 · {missing} 个不可用",
+                        self.session.docs().len()
+                    );
+                }
+                Err(err) => self.status = format!("会话恢复失败: {err}"),
+            }
+        }
+        if let Some(result) = self.loader.poll(ctx) {
+            match result {
+                Err(error) => self.status = error,
+                Ok((destination, loaded)) => self.finish_loading(destination, loaded),
+            }
+        }
+        false
+    }
+
+    fn finish_loading(&mut self, destination: Destination, loaded: loader::Loaded) {
+        let mut docs = Vec::new();
+        let mut errors = Vec::new();
+        let mut added = Vec::new();
+        for (path, result) in loaded {
+            if !matches!(destination, Destination::Tabs) {
+                if let Some(doc) = self.session.docs().iter().find(|doc| doc.path == path) {
+                    docs.push(doc.id);
+                    continue;
+                }
+            }
+            match result {
+                Ok(document) => {
+                    if !matches!(destination, Destination::Follow) {
+                        self.discard_demo_workspace();
+                    }
+                    let id = self.session.attach_document(document);
+                    docs.push(id);
+                    added.push((path, id));
+                }
+                Err(error) => errors.push(format!("{}: {error}", path.display())),
+            }
+        }
+        let count = docs.len();
+        match destination {
+            Destination::Tabs => {
+                let mut last = None;
+                for doc in docs {
+                    last = self.session.create_doc_view(doc);
+                }
+                if let Some(view) = last {
+                    self.activate_root(view);
+                }
+            }
+            Destination::Directory(dir, patterns) => self.finish_directory(dir, patterns, docs),
+            Destination::Follow => self.join_watched(added),
+        }
+        self.merge_selected.resize(self.session.docs().len(), false);
+        self.arm_watch();
+        if self.follow {
+            self.ensure_watcher();
+        }
+        self.status = format!(
+            "已加载 {count} 个文件 · 共 {} 行",
+            self.session.total_lines()
+        );
+        if let Some(err) = errors.first() {
+            self.status
+                .push_str(&format!(" · {} 个失败 · {err}", errors.len()));
+        }
+    }
+
     fn open_paths(&mut self, paths: Vec<PathBuf>) {
         let mut files = Vec::new();
         let mut dirs = Vec::new();
@@ -1866,6 +2011,10 @@ impl NeoLogApp {
             self.open_directory(dir, &glob);
         }
         if files.is_empty() {
+            return;
+        }
+        if files.iter().any(|path| loader::is_bag(path)) {
+            self.loader.enqueue(files, Destination::Tabs);
             return;
         }
         self.discard_demo_workspace();
@@ -2139,7 +2288,7 @@ impl NeoLogApp {
             let Some(lr) = self.session.line_ref(view, row) else {
                 continue;
             };
-            out.push_str(self.session.line_text(lr));
+            out.push_str(&self.session.line_text(lr));
             out.push('\n');
         }
         out.push_str("\n# bookmarks\n");
@@ -2187,7 +2336,7 @@ impl NeoLogApp {
             let Some(lr) = self.session.line_ref(view, row) else {
                 continue;
             };
-            let text = self.session.line_text(lr);
+            let text: &str = &self.session.line_text(lr);
             let plugin = self.session.plugin_for(lr.doc);
             rows.push(export::ExportRow {
                 file: self
@@ -2288,6 +2437,11 @@ impl NeoLogApp {
             self.watch_directory(dir, patterns, None);
             return;
         }
+        if files.iter().any(|path| loader::is_bag(path)) {
+            self.loader
+                .enqueue(files, Destination::Directory(dir, patterns));
+            return;
+        }
         self.discard_demo_workspace();
         let mut docs = Vec::new();
         for path in files {
@@ -2295,6 +2449,10 @@ impl NeoLogApp {
                 docs.push(doc);
             }
         }
+        self.finish_directory(dir, patterns, docs);
+    }
+
+    fn finish_directory(&mut self, dir: PathBuf, patterns: Vec<String>, docs: Vec<DocId>) {
         let merge = if docs.len() > 1 {
             let title = dir
                 .file_name()
@@ -2425,17 +2583,31 @@ impl NeoLogApp {
         }
         found.sort();
         found.dedup();
-        let mut added = 0usize;
         let mut opened = Vec::new();
+        let mut bags = Vec::new();
         for path in found {
+            if self.loader.pending(&path) {
+                continue;
+            }
             if self.session.docs().iter().any(|doc| doc.path == path) {
+                continue;
+            }
+            if loader::is_bag(&path) {
+                bags.push(path);
                 continue;
             }
             if let Some(doc) = self.open_one(&path, false) {
                 opened.push((path, doc));
-                added += 1;
             }
         }
+        if !bags.is_empty() {
+            self.loader.enqueue(bags, Destination::Follow);
+        }
+        self.join_watched(opened);
+    }
+
+    fn join_watched(&mut self, opened: Vec<(PathBuf, DocId)>) {
+        let added = opened.len();
         for (path, doc) in opened {
             let parent = path.parent().map(|path| path.to_path_buf());
             let merges: Vec<ViewId> = self
@@ -3671,7 +3843,7 @@ impl NeoLogApp {
             } else {
                 self.session
                     .plugin_for(line.doc)
-                    .field(doc.line_text(line.line as usize), "node")
+                    .field(&doc.line_text(line.line as usize), "node")
             };
             (stamp, node)
         };
@@ -4271,29 +4443,33 @@ impl NeoLogApp {
                 });
                 ui.horizontal(|ui| {
                     ui.add_space(24.0);
-                    egui::ComboBox::from_id_salt(("plugin", *doc_id))
-                        .selected_text(RichText::new(plugin_name).size(11.0))
-                        .width(108.0)
-                        .show_ui(ui, |ui| {
-                            for (id, label) in &plugins {
-                                if ui.selectable_label(id == plugin_id, label).clicked() {
-                                    plugin_change = Some((*doc_id, id.clone()));
+                    if self.session.doc(*doc_id).is_some_and(|d| d.bag().is_some()) {
+                        ui.label(RichText::new("MCAP · 二进制").size(11.0));
+                    } else {
+                        egui::ComboBox::from_id_salt(("plugin", *doc_id))
+                            .selected_text(RichText::new(plugin_name).size(11.0))
+                            .width(108.0)
+                            .show_ui(ui, |ui| {
+                                for (id, label) in &plugins {
+                                    if ui.selectable_label(id == plugin_id, label).clicked() {
+                                        plugin_change = Some((*doc_id, id.clone()));
+                                    }
                                 }
-                            }
-                        });
-                    egui::ComboBox::from_id_salt(("encoding", *doc_id))
-                        .selected_text(RichText::new(encoding.label()).size(11.0))
-                        .width(84.0)
-                        .show_ui(ui, |ui| {
-                            for choice in [TextEncoding::Utf8, TextEncoding::Gb18030] {
-                                if ui
-                                    .selectable_label(choice == *encoding, choice.label())
-                                    .clicked()
-                                {
-                                    encoding_change = Some((*doc_id, choice));
+                            });
+                        egui::ComboBox::from_id_salt(("encoding", *doc_id))
+                            .selected_text(RichText::new(encoding.label()).size(11.0))
+                            .width(84.0)
+                            .show_ui(ui, |ui| {
+                                for choice in [TextEncoding::Utf8, TextEncoding::Gb18030] {
+                                    if ui
+                                        .selectable_label(choice == *encoding, choice.label())
+                                        .clicked()
+                                    {
+                                        encoding_change = Some((*doc_id, choice));
+                                    }
                                 }
-                            }
-                        });
+                            });
+                    }
                     if *bookmarks > 0 {
                         theme::chip(
                             ui,
@@ -5198,6 +5374,9 @@ impl NeoLogApp {
                     .spacing([18.0, 5.0])
                     .show(ui, |ui| {
                         health_row(ui, "文件大小", format_bytes(health.file_bytes));
+                        health_row(ui, "索引来源", health.index_status.to_owned());
+                        health_row(ui, "按需索引的块", health.deferred_chunks.to_string());
+                        health_row(ui, "累计解压次数", health.decompressions.to_string());
                         health_row(
                             ui,
                             "已索引",
@@ -5252,7 +5431,7 @@ impl NeoLogApp {
                         health_row(ui, "Chunk 压缩", compression);
                         health_row(
                             ui,
-                            "完整性",
+                            "索引状态",
                             if health.complete && health.error.is_none() {
                                 "完整".to_string()
                             } else {
@@ -5260,6 +5439,9 @@ impl NeoLogApp {
                             },
                         );
                     });
+                if health.deferred_chunks > 0 {
+                    ui.small("按需读取的块会在首次解压时校验非零 CRC。");
+                }
                 if let Some(error) = &health.error {
                     ui.add_space(6.0);
                     ui.label(
@@ -5643,7 +5825,15 @@ impl NeoLogApp {
             } else {
                 theme::p().dim
             };
-            ui.label(RichText::new(&self.status).size(10.5).color(status_color));
+            if let Some(progress) = self.loader.status() {
+                ui.spinner();
+                ui.label(RichText::new(progress).size(10.5));
+                if ui.small_button("取消加载").clicked() {
+                    self.loader.cancel();
+                }
+            } else {
+                ui.label(RichText::new(&self.status).size(10.5).color(status_color));
+            }
             if let Some(line) = self.selected {
                 ui.label(RichText::new("│").size(10.0).color(theme::p().border));
                 let doc = self
@@ -5715,6 +5905,9 @@ impl NeoLogApp {
 
 impl eframe::App for NeoLogApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.poll_loading(ctx) {
+            return;
+        }
         if !self.saved_on_close && ctx.input(|input| input.viewport().close_requested()) {
             self.saved_on_close = true;
             self.save_user_state();
@@ -5784,6 +5977,9 @@ impl eframe::App for NeoLogApp {
         if self.open_requested {
             self.open_requested = false;
             self.pick_files();
+        }
+        if self.loader.needs_start() {
+            ctx.request_repaint();
         }
     }
 }
@@ -6087,7 +6283,7 @@ fn node_hz(node: &McapNode) -> f64 {
     if node.count < 2 || node.last_ns <= node.first_ns {
         0.0
     } else {
-        node.count as f64 / ((node.last_ns - node.first_ns) as f64 / 1_000_000_000.0)
+        (node.count - 1) as f64 / ((node.last_ns - node.first_ns) as f64 / 1_000_000_000.0)
     }
 }
 
