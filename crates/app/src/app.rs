@@ -1,4 +1,5 @@
 mod background;
+mod tabs;
 use background::Edit;
 mod text_tools;
 use std::collections::{HashMap, HashSet};
@@ -34,8 +35,8 @@ pub struct NeoLogApp {
     restoring: Option<std::thread::JoinHandle<Restored>>,
     session: Session,
     active: Vec<ViewId>,
-    /// Current leaf per root view: a tab is a root, and switching back to it
-    /// restores the filtered level the user was reading.
+    tabs: tabs::TabState,
+    /// Last destination of each file and each independently visited branch.
     leaves: HashMap<ViewId, ViewId>,
     filter_focus: bool,
     filter_error: Option<String>,
@@ -425,9 +426,26 @@ impl NeoLogApp {
             status.push_str(&format!(" · {} 个动态插件加载失败", report.errors.len()));
         }
 
-        if let (Some(root), Some(leaf)) = (active.first().copied(), active.last().copied()) {
-            leaves.insert(root, leaf);
+        let mut app = Self::with_session(session, active, ui_prefs, config::load_user());
+        app.restoring = restoring;
+        app.navigation = navigation;
+        app.status = status;
+        app.leaves = leaves;
+        app.record_leaf();
+        if let Some(&view) = app.active.last() {
+            app.restore_position(app.navigation.position(view));
+            app.workspace_page = app.active_bag().is_none();
         }
+        app.arm_watch();
+        app
+    }
+
+    fn with_session(
+        session: Session,
+        active: Vec<ViewId>,
+        ui_prefs: config::UiPrefs,
+        user: config::UserState,
+    ) -> Self {
         let synced_view = active.last().copied();
         let filter_input = active
             .last()
@@ -437,18 +455,18 @@ impl NeoLogApp {
         let merge_selected = vec![false; session.docs().len()];
 
         let saved_structure = session.structure_rev();
-        let user = config::load_user();
         let tab_seed = active.first().copied();
-        let mut app = Self {
+        Self {
             loader: Loader::default(),
             probe: None,
             discovery: None,
             closed_paths: Default::default(),
             background: Default::default(),
-            restoring,
+            restoring: None,
             session,
             active,
-            leaves,
+            leaves: Default::default(),
+            tabs: Default::default(),
             filter_focus: false,
             filter_error: None,
             filter_help: false,
@@ -462,7 +480,7 @@ impl NeoLogApp {
             selection: None,
             merge_selected,
             pending_scroll: None,
-            status,
+            status: Default::default(),
             open_requested: false,
             follow: false,
             tail: Default::default(),
@@ -534,7 +552,7 @@ impl NeoLogApp {
             global_error: None,
             stats_open: ui_prefs.stats_open.unwrap_or(false),
             stats_cache: stats::StatsCache::default(),
-            navigation,
+            navigation: Default::default(),
             top_row: 0,
             last_scroll_offset: 0.0,
             last_viewport_height: 0.0,
@@ -576,13 +594,7 @@ impl NeoLogApp {
             payload_view: None,
             export_open: false,
             export_format: export::ExportFormat::Text,
-        };
-        if let Some(&view) = app.active.last() {
-            app.restore_position(app.navigation.position(view));
-            app.workspace_page = app.active_bag().is_none();
         }
-        app.arm_watch();
-        app
     }
 
     fn arm_watch(&mut self) {
@@ -1079,6 +1091,9 @@ impl NeoLogApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.tab_shortcut(ctx) {
+            return;
+        }
         if self.task_status().is_some()
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
@@ -1818,8 +1833,10 @@ impl NeoLogApp {
                             ui,
                             "过滤与视图",
                             &[
-                                ("Enter", "过滤栏内回车：在当前文件下新开一个子标签"),
-                                ("子标签", "过滤结果挂在父标签下面，点「全部」切回父视图，× 才关闭子标签"),
+                                ("Enter", "从当前视图派生子标签。行末 ＋ 在该行的父视图下新建"),
+                                ("Alt+↑", "回到父视图，保留下级标签"),
+                                ("Ctrl+Tab / Ctrl+Shift+Tab", "下一个 / 上一个同级标签"),
+                                ("视图树", "展开完整层级并切换到指定视图，Esc 收起"),
                                 ("Ctrl+B / Ctrl+Shift+B", "切换书签 / 编辑笔记"),
                                 ("Ctrl+F2 / Ctrl+Shift+F2","下一 / 上一书签"),
                                 ("Ctrl+H","高亮所选文字"),
@@ -1851,14 +1868,16 @@ impl NeoLogApp {
                                 ("拖拽 / Shift+点击", "跨行选择文本 / 扩选"),
                                 ("三击或点行号", "选中整行；拖过行号栏选择连续多行"),
                                 ("右键日志行", "复制、书签、高亮、筛选、按 trace/request id 串时间线"),
-                                ("右键标签页", "重命名、放到右侧对照或关闭；关闭后回到最近用过的标签"),
+                                ("双击 / 中键", "双击标签改名，中键关闭标签及其子视图"),
+                                ("拖动标签", "调整同一层级内的顺序，固定项排在前面"),
+                                ("右键标签页", "复制、固定、分屏对照或关闭其他同级标签"),
                                 ("点击直方图", "按时间桶筛选或跳转"),
                             ],
                         );
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "提示：日志区保持全宽。侧栏和查找都浮在日志上；过滤结果是父标签下的子标签，点「全部」切回父视图；阅读方式在同一行；过滤栏可从显示菜单收起。级别计数在状态栏右侧，点击可筛选。",
+                                "点击「全部」回到对应父视图。切换分支会恢复上次查看的位置。过滤标签最多占两行，更早的层级可从视图树进入。固定标签后，其所在分支会保留到取消固定。",
                             )
                             .size(10.5)
                             .color(theme::p().faint),
@@ -2033,7 +2052,6 @@ impl NeoLogApp {
     }
 
     fn fix_active(&mut self) {
-        self.prune_leaves();
         if let Some(leaf) = self
             .active
             .last()
@@ -2044,8 +2062,8 @@ impl NeoLogApp {
             if path != self.active {
                 self.active = path;
                 self.synced_view = None;
+                self.record_leaf();
             }
-            self.record_leaf();
             return;
         }
         match self.session.roots().last().copied() {
@@ -2079,11 +2097,7 @@ impl NeoLogApp {
     }
 
     fn record_leaf(&mut self) {
-        if let (Some(root), Some(leaf)) =
-            (self.active.first().copied(), self.active.last().copied())
-        {
-            self.leaves.insert(root, leaf);
-        }
+        tabs::remember(&mut self.leaves, &self.active);
     }
 
     /// Switches to a tab: a root view plus the derived level it was left on.
@@ -2126,6 +2140,10 @@ impl NeoLogApp {
     }
 
     fn close_tab(&mut self, root: ViewId) {
+        if !self.tab_guard(root) {
+            return;
+        }
+        self.forget_tabs(root);
         let was_active = self.active.first().copied() == Some(root);
         let docs = self.session.view_docs(root);
         let paths: Vec<_> = docs
@@ -2158,14 +2176,6 @@ impl NeoLogApp {
             }
         }
         self.navigation.prune(&self.session, None);
-        self.leaves.remove(&root);
-        if self
-            .side_view
-            .is_some_and(|v| self.session.view(v).is_none())
-        {
-            self.side_view = None;
-            self.side_scroll = None;
-        }
         self.tab_mru
             .retain(|id| *id != root && self.session.view(*id).is_some());
         if self.side_view.is_none() {
@@ -2228,6 +2238,14 @@ impl NeoLogApp {
     }
 
     fn checkpoint(&mut self) {
+        // The outgoing branch may already have been removed by a close action.
+        if self
+            .active
+            .last()
+            .is_some_and(|&id| self.session.view(id).is_none())
+        {
+            return;
+        }
         if let Some(location) = self.location() {
             self.navigation.record(location);
         }
@@ -2285,6 +2303,7 @@ impl NeoLogApp {
         if self.active.last() != path.last() {
             self.tail = Default::default();
         }
+        self.tabs.reveal = true;
         let changed = self.active.first() != path.first();
         self.active = path;
         if let Some(&root) = self.active.first() {
@@ -2353,6 +2372,7 @@ impl NeoLogApp {
         self.active.clear();
         self.navigation = navigation::History::default();
         self.leaves.clear();
+        self.tabs = Default::default();
         self.tab_mru.clear();
         self.side_view = None;
         self.side_scroll = None;
@@ -2400,6 +2420,7 @@ impl NeoLogApp {
             {
                 Ok((session, path, missing)) => {
                     self.session = session;
+                    self.prune_leaves();
                     self.saved_structure = self.session.structure_rev();
                     self.merge_selected.resize(self.session.docs().len(), false);
                     self.set_active_path(path);
@@ -2568,7 +2589,9 @@ impl NeoLogApp {
             .map(|view| view.title.clone())
             .unwrap_or_default();
         self.close_tab(root);
-        self.status = format!("已关闭标签页 {title}");
+        if self.session.view(root).is_none() {
+            self.status = format!("已关闭标签页 {title}");
+        }
     }
 
     fn rename_active(&mut self) {
@@ -2597,13 +2620,15 @@ impl NeoLogApp {
             return;
         };
         let title = node.title.clone();
-        let showing = self.active.iter().any(|view| *view == id);
+        let showing = self.active.contains(&id);
+        if !self.tab_guard(id) {
+            return;
+        }
+        self.forget_tabs(id);
         self.session.remove_view(id);
         self.navigation.prune(&self.session, None);
         if showing {
             self.set_active_path(self.session.view_path(parent));
-        } else {
-            self.prune_leaves();
         }
         self.status = format!("已关闭子标签 {title}");
     }
@@ -2652,10 +2677,12 @@ impl NeoLogApp {
         if self.focus_reading {
             self.toggle_focus_reading();
         }
-        self.filter_bar_open = true;
+        if !self.filter_bar_open {
+            self.filter_bar_open = true;
+            self.save_ui_prefs();
+        }
         self.filter_focus = true;
         self.filter_help = false;
-        self.save_ui_prefs();
     }
 
     fn set_follow(&mut self, on: bool) {
@@ -3202,9 +3229,21 @@ impl NeoLogApp {
         self.start_edit(Edit::Fork(parent, query, false));
     }
 
+    fn can_replace(&self) -> bool {
+        self.active
+            .last()
+            .and_then(|&v| self.session.view(v))
+            .is_some_and(|n| n.parent.is_some() || !n.query.is_empty())
+    }
+
     fn apply_filter(&mut self) {
         if let Some(&v) = self.active.last() {
-            self.start_edit(Edit::Replace(v, self.filter_input.clone()));
+            // Preserve the unfiltered file/merge when applying a preset, too.
+            if !self.can_replace() {
+                self.fork_active();
+            } else {
+                self.start_edit(Edit::Replace(v, self.filter_input.clone()));
+            }
         }
     }
 
@@ -3736,7 +3775,7 @@ impl NeoLogApp {
             theme::ICON_REPLACE,
             "替换当前过滤",
             None,
-            active.is_some(),
+            self.can_replace(),
         ) {
             self.apply_filter();
         }
@@ -3854,22 +3893,14 @@ impl NeoLogApp {
             )
             .show(ctx, |ui| {
                 self.tab_strip(ui);
-                if self.active.last().is_some() {
-                    self.path_bar(ui);
-                    if self.filter_bar_open {
-                        self.filter_bar(ui);
-                    }
+                if !self.active.is_empty() && self.filter_bar_open {
+                    self.filter_bar(ui);
                 }
             });
     }
 
     fn tab_strip(&mut self, ui: &mut Ui) {
-        let roots = self.session.roots().to_vec();
-        let active_root = self.active.first().copied();
-        let mut activate = None;
-        let mut close = None;
-        let mut rename = None;
-        let mut side = None;
+        let mut action = None;
         let p = theme::p();
 
         ui.horizontal(|ui| {
@@ -3982,368 +4013,9 @@ impl NeoLogApp {
                 ui.allocate_exact_size(egui::Vec2::new(1.0, 16.0), egui::Sense::hover());
             ui.painter().rect_filled(line, 0.0, p.border_soft);
 
-            let tabs_width = ui.available_width().max(90.0);
-            ui.allocate_ui_with_layout(
-                egui::Vec2::new(tabs_width, 26.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    egui::ScrollArea::horizontal()
-                        .id_salt("tab-scroll")
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                if roots.is_empty() {
-                                    ui.label(
-                                        RichText::new("打开日志后在此显示标签页")
-                                            .size(11.0)
-                                            .color(p.faint),
-                                    );
-                                }
-                                for root in &roots {
-                                    let Some(view) = self.session.view(*root) else {
-                                        continue;
-                                    };
-                                    let title = truncate_chars(&view.title, 22);
-                                    let kind = if matches!(view.base, Base::Merged(_)) {
-                                        theme::ICON_LIBRARY
-                                    } else {
-                                        theme::ICON_DOC
-                                    };
-                                    let is_active = active_root == Some(*root);
-                                    let mut hint = view.title.clone();
-                                    if !view.note.is_empty() {
-                                        hint.push_str(&format!("\n备注: {}", view.note));
-                                    }
-                                    hint.push_str("\n右键可重命名或关闭标签页");
-
-                                    let frame = egui::Frame::none()
-                                        .fill(if is_active { p.accent_soft } else { p.chrome })
-                                        .stroke(egui::Stroke::new(
-                                            1.0_f32,
-                                            if is_active {
-                                                p.accent.gamma_multiply(0.85)
-                                            } else {
-                                                p.border_soft
-                                            },
-                                        ))
-                                        .rounding(egui::Rounding::same(6.0))
-                                        .inner_margin(egui::Margin::symmetric(6.0, 1.0));
-                                    frame.show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 4.0;
-                                            ui.label(
-                                                RichText::new(kind.to_string()).size(12.0).color(
-                                                    if is_active {
-                                                        p.accent_strong
-                                                    } else {
-                                                        p.faint
-                                                    },
-                                                ),
-                                            );
-                                            let resp = ui.add(
-                                                egui::Button::new(
-                                                    RichText::new(&title).size(12.0).color(
-                                                        if is_active { p.text } else { p.dim },
-                                                    ),
-                                                )
-                                                .frame(false)
-                                                .min_size(egui::Vec2::new(0.0, 20.0)),
-                                            );
-                                            if resp.clicked() {
-                                                activate = Some(*root);
-                                            }
-                                            resp.on_hover_text(&hint).context_menu(|ui| {
-                                                if ui
-                                                    .button(theme::marked(
-                                                        theme::ICON_RENAME,
-                                                        "重命名 / 备注…",
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    rename = Some(*root);
-                                                    ui.close_menu();
-                                                }
-                                                if ui
-                                                    .button(theme::marked(
-                                                        theme::ICON_COMPARE,
-                                                        "在右侧对照",
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    side = Some(*root);
-                                                    ui.close_menu();
-                                                }
-                                                if ui
-                                                    .button(theme::marked(
-                                                        theme::ICON_CLOSE,
-                                                        "关闭标签页",
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    close = Some(*root);
-                                                    ui.close_menu();
-                                                }
-                                            });
-                                            let resp = ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("×")
-                                                            .size(11.0)
-                                                            .color(p.faint),
-                                                    )
-                                                    .frame(false)
-                                                    .min_size(egui::Vec2::new(14.0, 20.0)),
-                                                )
-                                                .on_hover_text("关闭标签页及其派生视图");
-                                            if resp.clicked() {
-                                                close = Some(*root);
-                                            }
-                                        });
-                                    });
-                                }
-                            });
-                        });
-                },
-            );
+            action = self.file_tabs(ui);
         });
-
-        if let Some(root) = close {
-            let title = self
-                .session
-                .view(root)
-                .map(|view| view.title.clone())
-                .unwrap_or_default();
-            self.close_tab(root);
-            self.status = format!("已关闭标签页 {title}");
-        } else if let Some(root) = activate {
-            self.activate_root(root);
-        }
-        if let Some(root) = rename {
-            self.open_rename(root);
-        }
-        if let Some(root) = side {
-            self.place_side(resolve_leaf(&self.session, &self.leaves, root));
-        }
-    }
-
-    fn path_bar(&mut self, ui: &mut Ui) {
-        let path = self.active.clone();
-        let Some(view_id) = path.last().copied() else {
-            return;
-        };
-        let rows = self.session.visible_len(view_id);
-        let total = self.session.total_lines();
-        let mode = self.reading();
-        let root = path.first().copied();
-        let tabs = root
-            .map(|root| view_tabs(&self.session, root))
-            .unwrap_or_default();
-        let active_id = path.last().copied();
-        let mut jump = None;
-        let mut pin = None;
-        let mut remove = None;
-        let mut rename = None;
-        let mut reading = None;
-        let mut follow = None;
-
-        ui.add_space(1.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            let crumb_w = (ui.available_width() - 460.0).max(80.0);
-            ui.allocate_ui_with_layout(
-                egui::Vec2::new(crumb_w, 22.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    egui::ScrollArea::horizontal()
-                        .id_salt("path-crumb")
-                        .auto_shrink([false, true])
-                        .max_height(22.0)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                if tabs.len() <= 1 {
-                                    if let Some(id) = active_id {
-                                        if let Some(node) = self.session.view(id) {
-                                            ui.label(
-                                                RichText::new(truncate_chars(&node.title, 36))
-                                                    .size(11.5)
-                                                    .color(theme::p().dim),
-                                            );
-                                        }
-                                    }
-                                    return;
-                                }
-                                for id in &tabs {
-                                    let Some(node) = self.session.view(*id) else {
-                                        continue;
-                                    };
-                                    let current = active_id == Some(*id);
-                                    let is_root = root == Some(*id);
-                                    let depth =
-                                        depth_under(&self.session, *id, root.unwrap_or(*id));
-                                    let name = if is_root && node.query.is_empty() {
-                                        "全部".to_string()
-                                    } else {
-                                        truncate_chars(&node.title, 22)
-                                    };
-                                    let label = if depth > 1 {
-                                        format!("› {name}")
-                                    } else {
-                                        name
-                                    };
-                                    let hint = if node.query.is_empty() {
-                                        "未过滤 · 点击切回这一层，不会关掉子标签".to_string()
-                                    } else {
-                                        format!("过滤: {}\n点击切换，× 关闭这个子标签", node.query)
-                                    };
-                                    let frame = egui::Frame::none()
-                                        .fill(if current {
-                                            theme::p().accent_soft
-                                        } else {
-                                            theme::p().surface
-                                        })
-                                        .stroke(egui::Stroke::new(
-                                            1.0_f32,
-                                            if current {
-                                                theme::p().accent.gamma_multiply(0.8)
-                                            } else {
-                                                theme::p().border_soft
-                                            },
-                                        ))
-                                        .rounding(egui::Rounding::same(5.0))
-                                        .inner_margin(egui::Margin::symmetric(6.0, 1.0));
-                                    frame.show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 2.0;
-                                            let resp = ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(&label).size(11.0).color(
-                                                            if current {
-                                                                theme::p().text
-                                                            } else {
-                                                                theme::p().dim
-                                                            },
-                                                        ),
-                                                    )
-                                                    .frame(false)
-                                                    .min_size(egui::Vec2::new(0.0, 18.0)),
-                                                )
-                                                .on_hover_text(hint);
-                                            if resp.clicked() && !current {
-                                                jump = Some(*id);
-                                            }
-                                            resp.context_menu(|ui| {
-                                                if ui
-                                                    .button(theme::marked(
-                                                        theme::ICON_RENAME,
-                                                        "重命名 / 备注…",
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    rename = Some(*id);
-                                                    ui.close_menu();
-                                                }
-                                                if ui
-                                                    .button(theme::marked(
-                                                        theme::ICON_COMPARE,
-                                                        "固定到右侧对照",
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    pin = Some(*id);
-                                                    ui.close_menu();
-                                                }
-                                                if !is_root
-                                                    && ui
-                                                        .button(theme::marked(
-                                                            theme::ICON_CLOSE,
-                                                            "关闭这个子标签",
-                                                        ))
-                                                        .clicked()
-                                                {
-                                                    remove = Some(*id);
-                                                    ui.close_menu();
-                                                }
-                                            });
-                                            if !is_root
-                                                && ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            RichText::new("×")
-                                                                .size(10.0)
-                                                                .color(theme::p().faint),
-                                                        )
-                                                        .frame(false)
-                                                        .min_size(egui::Vec2::new(12.0, 18.0)),
-                                                    )
-                                                    .on_hover_text("关闭这个子标签，回到上一层")
-                                                    .clicked()
-                                            {
-                                                remove = Some(*id);
-                                            }
-                                        });
-                                    });
-                                }
-                            });
-                        });
-                },
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{rows}/{total}"))
-                        .size(10.5)
-                        .color(theme::p().faint),
-                )
-                .on_hover_text("当前视图行数 / 全部文件行数");
-                if mode_button(
-                    ui,
-                    theme::ICON_FOLLOW,
-                    if self.follow && self.tail.paused {
-                        "暂停滚动"
-                    } else {
-                        "跟随"
-                    },
-                    self.follow,
-                ) {
-                    follow = Some(!self.follow);
-                }
-                for (choice, icon, label) in [
-                    (Reading::Columns, theme::ICON_COLUMNS, "分列"),
-                    (Reading::Fold, theme::ICON_FOLD, "折叠"),
-                    (Reading::Wrap, theme::ICON_WRAP, "换行"),
-                    (Reading::Plain, theme::ICON_PLAIN, "原文"),
-                ] {
-                    if mode_button(ui, icon, label, mode == choice) {
-                        reading = Some(choice);
-                    }
-                }
-            });
-        });
-
-        if let Some(id) = remove {
-            self.close_child_tab(id);
-        } else if let Some(id) = pin {
-            self.place_side(id);
-        } else if let Some(id) = jump {
-            self.set_active_path(self.session.view_path(id));
-            let title = self
-                .session
-                .view(id)
-                .map(|view| view.title.clone())
-                .unwrap_or_default();
-            self.status = format!("已切换到 {title}");
-        }
-        if let Some(id) = rename {
-            self.open_rename(id);
-        }
-        if let Some(mode) = reading {
-            self.set_reading(mode);
-        }
-        if let Some(on) = follow {
-            self.set_follow(on);
-        }
+        self.nested_rows(ui, action);
     }
 
     fn filter_bar(&mut self, ui: &mut Ui) {
@@ -4389,7 +4061,11 @@ impl NeoLogApp {
                 self.invert_active();
             }
             if ui
-                .button(theme::marked(theme::ICON_REPLACE, "替换当前"))
+                .add_enabled(
+                    self.can_replace(),
+                    egui::Button::new(theme::marked(theme::ICON_REPLACE, "替换当前")),
+                )
+                .on_disabled_hover_text("保留完整日志，请用派生创建子标签")
                 .on_hover_text("改写这一级的过滤，不新增层级")
                 .clicked()
             {
@@ -7071,36 +6747,6 @@ fn shortcut_section(ui: &mut Ui, title: &str, rows: &[(&str, &str)]) {
         });
 }
 
-fn view_tabs(session: &Session, root: ViewId) -> Vec<ViewId> {
-    let mut out = Vec::new();
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        out.push(id);
-        if let Some(node) = session.view(id) {
-            for child in node.children.iter().rev() {
-                stack.push(*child);
-            }
-        }
-    }
-    out
-}
-
-fn depth_under(session: &Session, id: ViewId, root: ViewId) -> usize {
-    let mut depth = 0;
-    let mut cursor = Some(id);
-    while let Some(current) = cursor {
-        if current == root {
-            return depth;
-        }
-        depth += 1;
-        if depth > 64 {
-            break;
-        }
-        cursor = session.view(current).and_then(|view| view.parent);
-    }
-    depth
-}
-
 fn truncate_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -7518,10 +7164,8 @@ mod tests {
         let other = session.fork_view(root, "level=error").unwrap();
         let grand = session.fork_view(child, "module:planner").unwrap();
 
-        assert_eq!(view_tabs(&session, root), vec![root, child, grand, other]);
-        assert_eq!(depth_under(&session, root, root), 0);
-        assert_eq!(depth_under(&session, child, root), 1);
-        assert_eq!(depth_under(&session, grand, root), 2);
+        assert_eq!(session.view_path(grand), vec![root, child, grand]);
+        assert_eq!(session.siblings(grand), [grand]);
         assert_eq!(session.view(root).unwrap().children, vec![child, other]);
 
         let _ = std::fs::remove_file(&path);

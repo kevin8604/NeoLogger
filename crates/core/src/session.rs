@@ -116,11 +116,13 @@ pub struct ViewNode {
     pub rows: Rows,
     pub parent: Option<ViewId>,
     pub children: Vec<ViewId>,
+    pub pinned: bool,
 }
 
 #[cfg(test)]
 mod ordinary_tests;
 mod scan;
+mod tabs;
 pub use scan::ScanControl;
 
 #[derive(Clone)]
@@ -689,6 +691,7 @@ impl Session {
             rows: self.compute_rows(&Base::Doc(doc), &Query::all()),
             parent: None,
             children: Vec::new(),
+            pinned: false,
         };
         self.push_view(node);
         self.roots.push(id);
@@ -1065,6 +1068,7 @@ impl Session {
             rows,
             parent: None,
             children: Vec::new(),
+            pinned: false,
         };
         self.push_view(node);
         self.roots.push(id);
@@ -1096,6 +1100,7 @@ impl Session {
             rows,
             parent: Some(parent),
             children: Vec::new(),
+            pinned: false,
         };
         self.push_view(node);
         if let Some(parent_node) = self.views[parent as usize].as_mut() {
@@ -1152,6 +1157,7 @@ impl Session {
             rows,
             parent: Some(current),
             children: Vec::new(),
+            pinned: false,
         };
         self.push_view(node);
         if let Some(parent_node) = self.views[current as usize].as_mut() {
@@ -1162,14 +1168,19 @@ impl Session {
     }
 
     pub fn update_view(&mut self, id: ViewId, query: &str) -> Result<(), String> {
-        if self.view(id).is_none() {
-            return Err("视图不存在".to_string());
-        }
+        let current = self.view(id).ok_or_else(|| "视图不存在".to_string())?;
         let filters = parse_query(query)?;
+        let auto_title = current.parent.is_some()
+            && (current.title == self.default_view_title(current)
+                || current.title == truncate(&current.query, 22));
         {
             let node = self.views[id as usize].as_mut().unwrap();
             node.query = query.trim().to_string();
             node.filters = filters;
+        }
+        if auto_title {
+            let title = self.default_view_title(self.view(id).unwrap());
+            self.views[id as usize].as_mut().unwrap().title = title;
         }
         self.recompute_subtree(id);
         self.touch();

@@ -76,6 +76,8 @@ pub struct DocBookmarks {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ViewSnapshot {
+    #[serde(default)]
+    pub pinned: bool,
     pub id: ViewId,
     pub title: String,
     #[serde(default)]
@@ -153,8 +155,9 @@ impl Session {
             version: VERSION,
             docs,
             views: self
-                .views()
+                .ordered_tabs()
                 .map(|view| ViewSnapshot {
+                    pinned: view.pinned,
                     id: view.id,
                     title: view.title.clone(),
                     note: view.note.clone(),
@@ -264,6 +267,13 @@ impl Session {
         self.views.resize_with(max_id as usize + 1, || None);
 
         for view in &views {
+            if self.view(view.id).is_some()
+                || view
+                    .parent
+                    .is_some_and(|p| p >= view.id || self.view(p).is_none())
+            {
+                return Err(format!("视图 {} 的层级无效", view.id));
+            }
             let base = match &view.base {
                 BaseSnapshot::Doc(doc) => {
                     if self.doc(*doc).is_none() {
@@ -288,6 +298,7 @@ impl Session {
                 .map_err(|error| format!("视图 {} 的过滤条件无效: {error}", view.id))?;
             let rows = self.compute_rows(&base, &filters);
             let node = crate::session::ViewNode {
+                pinned: view.pinned,
                 id: view.id,
                 title: view.title.clone(),
                 note: view.note.clone(),
@@ -301,7 +312,7 @@ impl Session {
             self.views[view.id as usize] = Some(node);
         }
 
-        for view in &views {
+        for view in &snapshot.views {
             if let Some(parent) = view.parent {
                 if let Some(node) = self.views.get_mut(parent as usize).and_then(Option::as_mut) {
                     node.children.push(view.id);
@@ -510,6 +521,57 @@ mod tests {
     }
 
     #[test]
+    fn tab_order_and_pinning_survive_a_roundtrip_without_copying_files() {
+        let path = temp_file("tabs.log", LOG_A);
+        let mut s = Session::new(registry());
+        let doc = s.open_path(&path).unwrap();
+        let root = s.create_doc_view(doc).unwrap();
+        let error = s.fork_view(root, "ERROR").unwrap();
+        let info = s.fork_view(root, "INFO").unwrap();
+        let leaf = s.fork_view(error, "camera").unwrap();
+        let copy = s.duplicate_view(error).unwrap();
+        assert!(s.view(copy).unwrap().children.is_empty());
+        assert_eq!(s.visible_len(copy), 1);
+        assert!(
+            matches!((&s.view(error).unwrap().rows,&s.view(copy).unwrap().rows),
+            (crate::Rows::Bits(a),crate::Rows::Bits(b)) if std::sync::Arc::ptr_eq(&a.bits,&b.bits))
+        );
+        s.update_view(copy, "INFO").unwrap();
+        assert_eq!(s.visible_len(copy), 2);
+        assert_eq!(s.visible_len(error), 1);
+        assert_eq!(s.visible_len(leaf), 1);
+        let rows = s.rows_rev(error);
+        assert!(s.pin_view(leaf, true));
+        assert!(s.branch_pinned(root));
+        assert!(s.pin_view(info, true));
+        assert!(!s.move_tab(info, copy));
+        assert!(!s.move_tab(leaf, info));
+        assert!(s.move_tab(copy, error));
+        assert_eq!(s.rows_rev(error), rows);
+        assert_eq!(s.siblings(error), [info, copy, error]);
+        let file_copy = s.duplicate_view(root).unwrap();
+        assert!(s.move_tab(file_copy, root));
+        assert_eq!(s.roots(), [file_copy, root]);
+        let snapshot = SessionSnapshot::from_json(&s.snapshot().to_json().unwrap()).unwrap();
+        assert_eq!(snapshot.docs.len(), 1);
+        let mut restored = Session::new(registry());
+        restored.restore(&snapshot).unwrap();
+        assert_eq!(restored.roots(), [file_copy, root]);
+        assert_eq!(restored.siblings(copy), [info, copy, error]);
+        assert!(restored.view(info).unwrap().pinned);
+        assert_eq!(restored.view_path(leaf), [root, error, leaf]);
+        assert!(restored.pin_view(info, false));
+        assert!(restored.move_tab(info, error));
+        assert_eq!(restored.siblings(info), [copy, error, info]);
+        restored.remove_view(file_copy);
+        assert!(restored.doc(doc).is_some());
+        assert_eq!(restored.visible_len(leaf), 1);
+        drop(s);
+        drop(restored);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn missing_file_keeps_the_rest_of_the_session() {
         let a = temp_file("kept.log", LOG_A);
         let mut session = Session::new(registry());
@@ -532,6 +594,7 @@ mod tests {
                 },
             ],
             views: vec![ViewSnapshot {
+                pinned: false,
                 id: 0,
                 title: "kept.log".to_string(),
                 note: String::new(),
