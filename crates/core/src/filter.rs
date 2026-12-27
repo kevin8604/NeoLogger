@@ -82,6 +82,32 @@ impl NumOp {
 }
 
 impl Filter {
+    fn metadata_only(&self) -> bool {
+        match self {
+            Self::LevelAtLeast(_)
+            | Self::Level(_)
+            | Self::Module(_)
+            | Self::TimeRange { .. }
+            | Self::Bookmarked => true,
+            Self::Not(f) => f.metadata_only(),
+            _ => false,
+        }
+    }
+    fn matches_metadata(
+        &self,
+        cx: &MatchCtx,
+        level: Option<Severity>,
+        module: Option<&str>,
+    ) -> bool {
+        match self {
+            Self::LevelAtLeast(n) => level.is_some_and(|l| l >= *n),
+            Self::Level(n) => level == Some(*n),
+            Self::Module(m) => module.is_some_and(|s| m.contains(s)),
+            Self::Not(f) => !f.matches_metadata(cx, level, module),
+            _ => self.matches(cx),
+        }
+    }
+
     /// Whether evaluating this filter reads the bookmark set. Bookmark lookups
     /// are skipped entirely for the common level/text filters.
     pub fn uses_bookmarks(&self) -> bool {
@@ -214,6 +240,32 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// Only predicates whose meaning is identical on the ordinary index.
+    /// Field lookups and highlighting still go through the original plugin.
+    pub(crate) fn metadata_only(&self) -> bool {
+        match self {
+            Self::True => true,
+            Self::And(items) | Self::Or(items) => items.iter().all(Self::metadata_only),
+            Self::Not(e) => e.metadata_only(),
+            Self::Atom(f) => f.metadata_only(),
+        }
+    }
+    pub(crate) fn matches_metadata(
+        &self,
+        cx: &MatchCtx,
+        level: Option<Severity>,
+        module: Option<&str>,
+    ) -> bool {
+        let matches = |e: &Expr| e.matches_metadata(cx, level, module);
+        match self {
+            Self::True => true,
+            Self::And(items) => items.iter().all(matches),
+            Self::Or(items) => items.iter().any(matches),
+            Self::Not(e) => !matches(e),
+            Self::Atom(f) => f.matches_metadata(cx, level, module),
+        }
+    }
+
     pub fn matches(&self, cx: &MatchCtx) -> bool {
         match self {
             Expr::True => true,

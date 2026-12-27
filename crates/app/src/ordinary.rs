@@ -185,7 +185,7 @@ impl Ruler {
                 bin[2] = None;
             }
             if enabled[2] {
-                for row in s.bookmarked_rows(v) {
+                for row in s.bookmarked_positions(v).iter() {
                     self.marks[row * bins / len][2].get_or_insert(row);
                 }
             }

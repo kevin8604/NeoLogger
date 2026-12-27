@@ -16,6 +16,9 @@ static PY_LINE: LazyLock<Regex> = LazyLock::new(|| {
 pub struct PythonLogPlugin;
 
 impl LogPlugin for PythonLogPlugin {
+    fn index_version(&self) -> Option<u64> {
+        Some(1)
+    }
     fn id(&self) -> &str {
         "python"
     }
@@ -43,6 +46,21 @@ impl LogPlugin for PythonLogPlugin {
         }
     }
 
+    fn index_fields<'a>(
+        &self,
+        line: &'a str,
+        day: i64,
+    ) -> (Option<i64>, Option<Severity>, Option<&'a str>) {
+        let Some(c) = PY_LINE.captures(line) else {
+            return (None, None, None);
+        };
+        (
+            c.get(1)
+                .and_then(|m| neolog_core::time::parse_common(m.as_str(), day)),
+            c.get(3).and_then(|m| Severity::parse(m.as_str())),
+            c.get(2).map(|m| m.as_str().trim()),
+        )
+    }
     fn timestamp(&self, line: &str, day_base: i64) -> Option<i64> {
         PY_LINE
             .captures(line)

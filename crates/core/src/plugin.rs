@@ -227,6 +227,23 @@ pub fn skip_separators(line: &str, mut idx: usize) -> usize {
 }
 
 pub trait LogPlugin: Send + Sync {
+    /// Opt in to persistent indexes. Change when parsing rules or config change.
+    fn index_version(&self) -> Option<u64> {
+        None
+    }
+
+    fn index_fields<'a>(
+        &self,
+        line: &'a str,
+        day: i64,
+    ) -> (Option<i64>, Option<Severity>, Option<&'a str>) {
+        (
+            self.timestamp(line, day),
+            self.severity(line),
+            self.module(line),
+        )
+    }
+
     fn id(&self) -> &str;
     fn name(&self) -> &str;
 
@@ -283,6 +300,9 @@ pub trait LogPlugin: Send + Sync {
 pub struct PlainPlugin;
 
 impl LogPlugin for PlainPlugin {
+    fn index_version(&self) -> Option<u64> {
+        Some(1)
+    }
     fn id(&self) -> &str {
         "plain"
     }

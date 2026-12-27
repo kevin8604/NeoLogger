@@ -20,6 +20,9 @@ const LEVEL_KEYS: [&str; 4] = ["level", "severity", "lvl", "log.level"];
 pub struct JsonLinesPlugin;
 
 impl LogPlugin for JsonLinesPlugin {
+    fn index_version(&self) -> Option<u64> {
+        Some(1)
+    }
     fn id(&self) -> &str {
         "jsonl"
     }
@@ -47,48 +50,26 @@ impl LogPlugin for JsonLinesPlugin {
         }
     }
 
-    fn timestamp(&self, line: &str, day_base: i64) -> Option<i64> {
-        let value = parse(line)?;
-        for key in TIME_KEYS {
-            let Some(field) = value.get(key) else {
-                continue;
-            };
-            if let Some(n) = field.as_i64() {
-                return Some(normalize_epoch(n));
-            }
-            if let Some(f) = field.as_f64() {
-                return Some(normalize_epoch_f(f));
-            }
-            if let Some(text) = field.as_str() {
-                if let Ok(number) = text.trim().parse::<f64>() {
-                    if text.trim().parse::<i64>().is_ok() {
-                        return Some(normalize_epoch(text.trim().parse().ok()?));
-                    }
-                    return Some(normalize_epoch_f(number));
-                }
-                if let Some(n) = neolog_core::time::parse_common(text, day_base) {
-                    return Some(n);
-                }
-            }
-        }
-        None
+    fn index_fields<'a>(
+        &self,
+        line: &'a str,
+        day: i64,
+    ) -> (Option<i64>, Option<Severity>, Option<&'a str>) {
+        let Some(value) = parse(line) else {
+            return (None, None, self.module(line));
+        };
+        (
+            json_time(&value, day),
+            json_level(&value),
+            self.module(line),
+        )
     }
-
+    fn timestamp(&self, line: &str, day: i64) -> Option<i64> {
+        json_time(&parse(line)?, day)
+    }
     fn severity(&self, line: &str) -> Option<Severity> {
-        let value = parse(line)?;
-        for key in LEVEL_KEYS {
-            let Some(field) = lookup(&value, key) else {
-                continue;
-            };
-            if let Some(text) = field.as_str() {
-                if let Some(sev) = Severity::parse(text) {
-                    return Some(sev);
-                }
-            }
-        }
-        None
+        json_level(&parse(line)?)
     }
-
     fn module<'a>(&self, line: &'a str) -> Option<&'a str> {
         MODULE_RE.captures(line)?.get(1).map(|m| m.as_str())
     }
@@ -132,6 +113,46 @@ impl LogPlugin for JsonLinesPlugin {
     fn row_style(&self, line: &str) -> RowStyle {
         row_style_for(self.severity(line))
     }
+}
+
+fn json_time(value: &Value, day_base: i64) -> Option<i64> {
+    for key in TIME_KEYS {
+        let Some(field) = value.get(key) else {
+            continue;
+        };
+        if let Some(n) = field.as_i64() {
+            return Some(normalize_epoch(n));
+        }
+        if let Some(f) = field.as_f64() {
+            return Some(normalize_epoch_f(f));
+        }
+        if let Some(text) = field.as_str() {
+            if let Ok(number) = text.trim().parse::<f64>() {
+                if text.trim().parse::<i64>().is_ok() {
+                    return Some(normalize_epoch(text.trim().parse().ok()?));
+                }
+                return Some(normalize_epoch_f(number));
+            }
+            if let Some(n) = neolog_core::time::parse_common(text, day_base) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn json_level(value: &Value) -> Option<Severity> {
+    for key in LEVEL_KEYS {
+        let Some(field) = lookup(value, key) else {
+            continue;
+        };
+        if let Some(text) = field.as_str() {
+            if let Some(sev) = Severity::parse(text) {
+                return Some(sev);
+            }
+        }
+    }
+    None
 }
 
 fn parse(line: &str) -> Option<Value> {

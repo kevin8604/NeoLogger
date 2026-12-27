@@ -112,6 +112,7 @@ impl Session {
         let bookmarks = query.uses_bookmarks();
         let highlights = query.uses_highlights();
         let scans = query.scans_text();
+        let metadata = query.expr.metadata_only();
         let mut filled = rank(from);
         let mut visit = |idx: usize, pos: usize| {
             if idx % 1024 == 0 {
@@ -129,7 +130,16 @@ impl Session {
             let matched = if doc.bag().is_some() && !scans {
                 query.matches_index(&row)
             } else {
-                let text = doc.line_text(line);
+                let fields = if metadata {
+                    doc.indexed_fields(line)
+                } else {
+                    None
+                };
+                let text = if fields.is_some() {
+                    crate::source::LineText::Plain("")
+                } else {
+                    doc.line_text(line)
+                };
                 let ctx = MatchCtx {
                     highlighted: highlights && self.rules_for(lr).any(|r| r.is_match(&text)),
                     text: &text,
@@ -139,6 +149,8 @@ impl Session {
                 };
                 if doc.bag().is_some() {
                     query.matches_bag(&row, &ctx)
+                } else if let Some((level, module)) = fields {
+                    query.expr.matches_metadata(&ctx, level, module)
                 } else {
                     query.matches(&ctx)
                 }

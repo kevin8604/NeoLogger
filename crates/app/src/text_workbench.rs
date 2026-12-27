@@ -101,7 +101,7 @@ impl Workbench {
         s: &Session,
         v: ViewId,
         selected: Option<LineRef>,
-        hits: &[usize],
+        hits: &neolog_core::RowSet,
         input: &str,
     ) -> Option<Action> {
         let mut action = None;
@@ -209,12 +209,9 @@ impl Workbench {
                 action = Some(Action::Jump(i));
             }
         } else {
-            let rows = if self.tab == Tab::Results {
-                hits
-            } else {
-                &self.rows
-            };
-            if rows.is_empty() {
+            let results = self.tab == Tab::Results;
+            let count = if results { hits.len() } else { self.rows.len() };
+            if count == 0 {
                 ui.weak(if self.tab == Tab::Results {
                     "按 Ctrl+F 输入要查找的内容"
                 } else {
@@ -225,8 +222,13 @@ impl Workbench {
             egui::ScrollArea::vertical()
                 .id_salt(("text-results", v, self.tab as u8))
                 .auto_shrink([false, false])
-                .show_rows(ui, h, rows.len(), |ui, range| {
-                    for &i in &rows[range] {
+                .show_rows(ui, h, count, |ui, range| {
+                    for idx in range {
+                        let i = if results {
+                            hits.get(idx).unwrap()
+                        } else {
+                            self.rows[idx]
+                        };
                         let Some(l) = s.line_ref(v, i) else {
                             continue;
                         };
@@ -263,7 +265,7 @@ impl Workbench {
         s: &Session,
         v: ViewId,
         selected: Option<LineRef>,
-        hits: &[usize],
+        hits: &neolog_core::RowSet,
         input: &str,
     ) -> Option<Action> {
         if !self.open {

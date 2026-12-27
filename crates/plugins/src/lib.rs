@@ -173,7 +173,7 @@ mod tests {
         s.restore(&snap).unwrap();
         assert!(s.is_bookmarked(anchor));
         snap.bookmarks[0].physical_order = false;
-        snap.bookmarks[0].lines = vec![1];
+        snap.bookmarks[0].lines = [1].into_iter().collect();
         s.restore(&snap).unwrap();
         assert!(s.is_bookmarked(anchor));
         assert_eq!(s.visible_len(root), 4);

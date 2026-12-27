@@ -132,7 +132,7 @@ pub struct Session {
     pub(crate) views: Vec<Option<ViewNode>>,
     pub(crate) roots: Vec<ViewId>,
     pub(crate) notes: Arc<BTreeMap<LineRef, crate::persist::BookmarkNote>>,
-    pub(crate) bookmarks: Arc<BTreeMap<DocId, BTreeSet<u32>>>,
+    pub(crate) bookmarks: Arc<BTreeMap<DocId, crate::RowSet>>,
     pub(crate) rules: Vec<HighlightRule>,
     pub(crate) next_view: ViewId,
     pub(crate) next_rule: u64,
@@ -323,7 +323,8 @@ impl Session {
             doc.plugin_id = "mcap".into();
             return true;
         }
-        let plugin = plugins.detect(&doc.path, &doc.sample_lines(200));
+        let sample = doc.sample_lines(200);
+        let plugin = plugins.detect(&doc.path, &sample.iter().map(|x| &**x).collect::<Vec<_>>());
         doc.index_times(plugin.as_ref(), progress)
     }
 
@@ -340,7 +341,10 @@ impl Session {
         let mut doc = LogDoc::from_string(id, name, content);
         let plugin = {
             let sample = doc.sample_lines(200);
-            self.plugins.detect(Path::new(name), &sample)
+            self.plugins.detect(
+                Path::new(name),
+                &sample.iter().map(|x| &**x).collect::<Vec<_>>(),
+            )
         };
         apply_plugin(&mut doc, plugin.as_ref());
         self.docs.push(doc);
@@ -474,7 +478,7 @@ impl Session {
                 match std::sync::Arc::make_mut(&mut self.bookmarks).get_mut(&doc_id) {
                     Some(set) => {
                         let before = set.len();
-                        set.retain(|line| (*line as usize) < lines);
+                        set.truncate_rows(lines);
                         before - set.len()
                     }
                     None => 0,
@@ -530,7 +534,7 @@ impl Session {
         let lines = doc.len();
         self.docs[doc_id as usize] = doc;
         if let Some(set) = std::sync::Arc::make_mut(&mut self.bookmarks).get_mut(&doc_id) {
-            set.retain(|line| (*line as usize) < lines);
+            set.truncate_rows(lines);
             if set.is_empty() {
                 std::sync::Arc::make_mut(&mut self.bookmarks).remove(&doc_id);
             }
@@ -553,7 +557,7 @@ impl Session {
         true
     }
 
-    /// Drops the file mapping and re-reads into memory so rotation can replace it.
+    /// Drops the file mapping and uses bounded reads so rotation can replace it.
     pub fn unpin_doc(&mut self, doc_id: DocId) -> io::Result<ReloadReport> {
         let Some(doc) = self.docs.get_mut(doc_id as usize) else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "文档不存在"));
@@ -609,22 +613,6 @@ impl Session {
             self.touch();
         }
         added
-    }
-
-    pub(crate) fn refresh_doc_times(&mut self, doc_id: DocId) {
-        let Some(plugin_id) = self
-            .docs
-            .get(doc_id as usize)
-            .map(|doc| doc.plugin_id.clone())
-        else {
-            return;
-        };
-        let plugin = self.plugins.by_id(&plugin_id);
-        if let Some(doc) = self.docs.get_mut(doc_id as usize) {
-            apply_plugin(doc, plugin.as_ref());
-        }
-        self.rebuild_doc(doc_id);
-        self.touch();
     }
 
     pub(crate) fn push_unavailable(
@@ -1017,7 +1005,7 @@ impl Session {
         {
             Some(set) => {
                 let before = set.len();
-                set.retain(|line| (*line as usize) < lines);
+                set.truncate_rows(lines);
                 before - set.len()
             }
             None => 0,
@@ -1335,6 +1323,65 @@ impl Session {
         self.touch();
     }
 
+    /// Find positions in visible order. Stream root offsets and filtered
+    /// positions directly, preserving the rank used for F3 and result clicks.
+    pub fn find_rows(
+        &self,
+        view: ViewId,
+        mut matches: impl FnMut(&str) -> bool,
+        mut progress: impl FnMut(usize, usize) -> bool,
+    ) -> crate::RowSet {
+        let mut hits = crate::RowSet::default();
+        let Some(node) = self.view(view) else {
+            return hits;
+        };
+        let n = node.rows.len(&self.docs);
+        let mut visit = |row: usize, line: &str| {
+            if row.is_multiple_of(1024) && !progress(row, n) {
+                return false;
+            }
+            if matches(line) {
+                hits.push(row)
+            }
+            true
+        };
+        match &node.rows {
+            Rows::Doc(d) => {
+                let doc = &self.docs[*d as usize];
+                if let Some(lines) = doc.direct_lines() {
+                    for (i, line) in lines.enumerate() {
+                        if !visit(i, line) {
+                            break;
+                        }
+                    }
+                } else {
+                    for i in 0..n {
+                        if !visit(i, &doc.line_text(i)) {
+                            break;
+                        }
+                    }
+                }
+            }
+            Rows::Bits(rows) => {
+                for (i, pos) in rows.bits.positions(0).enumerate() {
+                    if let Some(lr) = rows.source.get(pos) {
+                        if !visit(i, &self.line_text(lr)) {
+                            break;
+                        }
+                    }
+                }
+            }
+            Rows::List(list) => {
+                for (i, &lr) in list.iter().enumerate() {
+                    if !visit(i, &self.line_text(lr)) {
+                        break;
+                    }
+                }
+            }
+        }
+        hits
+    }
+
     pub fn visible_len(&self, view: ViewId) -> usize {
         self.view(view).map_or(0, |v| v.rows.len(&self.docs))
     }
@@ -1389,8 +1436,8 @@ impl Session {
         let Some(lines) = std::sync::Arc::make_mut(&mut self.bookmarks).remove(&doc) else {
             return;
         };
-        let mut normalized = BTreeSet::new();
-        for line in lines {
+        let mut normalized = crate::RowSet::default();
+        for line in lines.iter().map(|i| i as u32) {
             let lr = LineRef { doc, line };
             let head = self.event_head(lr);
             normalized.insert(head.line);
@@ -1441,7 +1488,12 @@ impl Session {
                 return set.len();
             }
             set.iter()
-                .map(|&line| self.event_len(LineRef { doc, line }))
+                .map(|line| {
+                    self.event_len(LineRef {
+                        doc,
+                        line: line as u32,
+                    })
+                })
                 .sum()
         })
     }
@@ -1449,7 +1501,7 @@ impl Session {
     pub fn bookmark_list(&self, doc: DocId) -> Vec<u32> {
         self.bookmarks
             .get(&doc)
-            .map(|set| set.iter().copied().collect())
+            .map(|set| set.iter().map(|i| i as u32).collect())
             .unwrap_or_default()
     }
 
@@ -1474,20 +1526,22 @@ impl Session {
         self.touch();
     }
     pub fn mark_many(&mut self, view: ViewId, rows: &[usize]) -> usize {
+        self.mark_iter(view, rows.iter().copied())
+    }
+    pub fn mark_iter(&mut self, view: ViewId, rows: impl IntoIterator<Item = usize>) -> usize {
         let mut count = 0;
-        for &i in rows {
+        for i in rows {
             let Some(lr) = self.line_ref(view, i) else {
                 continue;
             };
-            if self.is_bookmarked(lr) {
-                continue;
-            }
             let head = self.event_head(lr);
-            std::sync::Arc::make_mut(&mut self.bookmarks)
+            if Arc::make_mut(&mut self.bookmarks)
                 .entry(lr.doc)
                 .or_default()
-                .insert(head.line);
-            count += 1;
+                .insert(head.line)
+            {
+                count += 1
+            }
         }
         if count > 0 {
             self.recompute_bookmark_views();
@@ -1497,11 +1551,14 @@ impl Session {
     }
 
     pub fn bookmarked_rows(&self, view: ViewId) -> Vec<usize> {
+        self.bookmarked_positions(view).iter().collect()
+    }
+    pub fn bookmarked_positions(&self, view: ViewId) -> crate::RowSet {
         let Some(node) = self.view(view) else {
-            return Vec::new();
+            return crate::RowSet::default();
         };
         if self.bookmarks.is_empty() {
-            return Vec::new();
+            return crate::RowSet::default();
         }
         if let Rows::Bits(BitRows {
             source: BitsSource::Doc(doc),
@@ -1512,24 +1569,17 @@ impl Session {
                 .bookmarks
                 .get(&doc)
                 .into_iter()
-                .flatten()
-                .filter_map(|&line| {
-                    let row = line as usize;
-                    bits.get(row).then(|| bits.count_before(row))
-                })
+                .flat_map(|s| s.iter())
+                .filter(|&row| bits.get(row))
+                .map(|row| bits.count_before(row))
                 .collect();
         }
         if let Rows::Doc(doc) = node.rows {
-            return self
-                .bookmarks
-                .get(&doc)
-                .into_iter()
-                .flatten()
-                .map(|&i| i as usize)
-                .filter(|&i| i < self.docs[doc as usize].len())
-                .collect();
+            let mut rows = self.bookmarks.get(&doc).cloned().unwrap_or_default();
+            rows.truncate_rows(self.docs[doc as usize].len());
+            return rows;
         }
-        let mut rows = Vec::new();
+        let mut rows = crate::RowSet::default();
         for idx in 0..node.rows.len(&self.docs) {
             let lr = node.rows.get(idx, &self.docs);
             if self

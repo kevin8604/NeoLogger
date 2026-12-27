@@ -98,17 +98,19 @@ impl Loader {
                     }
                     state.current.store(i, Ordering::Relaxed);
                     state.percent.store(0, Ordering::Relaxed);
-                    let doc = LogDoc::open_progress(0, &path, None, &mut |offset, size| {
+                    let mut report = |offset: u64, size: u64| {
                         state.percent.store(
                             (offset.saturating_mul(100) / size.max(1)) as usize,
                             Ordering::Relaxed,
                         );
                         !state.cancel.load(Ordering::Relaxed)
-                    });
+                    };
+                    let doc = if follow {
+                        LogDoc::open_follow_progress(0, &path, None, &mut report)
+                    } else {
+                        LogDoc::open_progress(0, &path, None, &mut report)
+                    };
                     let doc = doc.and_then(|mut doc| {
-                        if follow && doc.bag().is_none() {
-                            doc.unpin();
-                        }
                         if !neolog_core::Session::prepare_document(
                             &mut doc,
                             &plugins,

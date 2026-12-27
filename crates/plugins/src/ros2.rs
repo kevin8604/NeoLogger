@@ -86,6 +86,9 @@ fn parse_ros(line: &str) -> Option<RosPrefix<'_>> {
 }
 
 impl LogPlugin for Ros2Plugin {
+    fn index_version(&self) -> Option<u64> {
+        Some(1)
+    }
     fn id(&self) -> &str {
         "ros2"
     }
@@ -113,10 +116,24 @@ impl LogPlugin for Ros2Plugin {
         }
     }
 
-    fn timestamp(&self, line: &str, _day_base: i64) -> Option<i64> {
-        let prefix = parse_ros(line)?;
-        let secs: i64 = prefix.secs.parse().ok()?;
-        Some(secs.checked_mul(1_000_000_000)? + parse_nanos(prefix.nanos)?)
+    fn index_fields<'a>(
+        &self,
+        line: &'a str,
+        _day: i64,
+    ) -> (Option<i64>, Option<Severity>, Option<&'a str>) {
+        let Some(prefix) = parse_ros(line) else {
+            return (None, None, None);
+        };
+        let time = prefix
+            .secs
+            .parse::<i64>()
+            .ok()
+            .and_then(|s| s.checked_mul(1_000_000_000))
+            .and_then(|s| s.checked_add(parse_nanos(prefix.nanos)?));
+        (time, Some(prefix.severity), Some(prefix.module(line)))
+    }
+    fn timestamp(&self, line: &str, day: i64) -> Option<i64> {
+        self.index_fields(line, day).0
     }
 
     fn severity(&self, line: &str) -> Option<Severity> {

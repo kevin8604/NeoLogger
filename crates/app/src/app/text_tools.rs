@@ -207,7 +207,7 @@ impl NeoLogApp {
                 self.jump_row(v, i, false);
             }
             Action::MarkAll => {
-                let n = self.session.mark_many(v, &self.find_cache.matches);
+                let n = self.session.mark_iter(v, self.find_cache.matches.iter());
                 self.status = format!("已为查找结果新增 {n} 条事件书签");
             }
             Action::ResultsView => {

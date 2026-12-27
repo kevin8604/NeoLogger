@@ -1,6 +1,12 @@
+mod blocks;
+mod compact;
+mod disk;
+use blocks::{codec, scan, Blocks};
+use compact::{Fields, Offsets, Times};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use crate::bits::Bitmap;
 use memmap2::Mmap;
@@ -8,8 +14,9 @@ use std::sync::Arc;
 
 use crate::mcap::{self, McapCatalog};
 
-/// A plain log borrows its buffer. An MCAP line can outlive cache eviction.
+/// Direct UTF-8 borrows the buffer. Other lines pin just their decoded block or MCAP row.
 pub enum LineText<'a> {
+    Block(Arc<blocks::Decoded>, std::ops::Range<usize>),
     Plain(&'a str),
     Cached(std::sync::Arc<str>),
 }
@@ -17,6 +24,7 @@ impl std::ops::Deref for LineText<'_> {
     type Target = str;
     fn deref(&self) -> &str {
         match self {
+            Self::Block(block, r) => block.text[r.clone()].trim_end_matches(['\r', '\n']),
             Self::Plain(text) => text,
             Self::Cached(text) => text,
         }
@@ -78,14 +86,16 @@ impl LineRef {
 
 #[derive(Clone)]
 enum Text {
-    Mapped(Arc<Mmap>),
+    Mapped(Arc<Mmap>, Arc<Mutex<File>>, bool),
+    File(Arc<Mutex<File>>),
     Owned(Arc<String>),
 }
 
 impl Text {
     fn bytes(&self) -> &[u8] {
         match self {
-            Text::Mapped(m) => m,
+            Text::Mapped(m, _, _) => m,
+            Text::File(_) => unreachable!("unmapped reads use blocks"),
             Text::Owned(s) => s.as_bytes(),
         }
     }
@@ -96,8 +106,12 @@ pub struct LogDoc {
     pub id: DocId,
     pub path: PathBuf,
     text: Text,
-    starts: Arc<Vec<usize>>,
-    times: Arc<Vec<i64>>,
+    starts: Arc<Offsets>,
+    times: Arc<Times>,
+    fields: Arc<Fields>,
+    blocks: Arc<Blocks>,
+    disk: Option<disk::Identity>,
+    indexed: Option<(String, u64, i64, usize)>,
     events: Arc<Bitmap>,
     // Byte positions in the original encoding, independent of decoded text offsets.
     raw_len: u64,
@@ -108,7 +122,7 @@ pub struct LogDoc {
     pub day_base: i64,
     pub encoding: TextEncoding,
     pub missing: bool,
-    /// When set, reloads read into memory and drop the file so another process
+    /// When set, reloads use buffered reads without a mapping so another process
     /// can truncate or replace it. A live mapping blocks copytruncate on Windows.
     pub unmapped: bool,
     /// Chunk index for an MCAP bag. Lines are formatted on demand.
@@ -119,8 +133,7 @@ pub struct LogDoc {
     pub retired: bool,
 }
 
-/// Fully decoded tail, produced off the display thread. Byte offsets remain
-/// in the file encoding, line offsets in the UTF-8 display buffer.
+/// Only the unterminated line and the newly added bytes are parsed.
 pub struct AppendPatch {
     pub(crate) doc: DocId,
     pub(crate) old_len: u64,
@@ -129,7 +142,9 @@ pub struct AppendPatch {
     len: u64,
     tail: u64,
     utf16: Option<bool>,
-    text: String,
+    file: File,
+    offsets: Vec<usize>,
+    fields: Vec<(Option<crate::Severity>, Option<String>)>,
     stamps: Vec<Option<i64>>,
 }
 impl LogDoc {
@@ -165,29 +180,33 @@ impl LogDoc {
             }
         }
         if file.metadata()?.len() == 0 {
-            return Ok(Self::from_text(
+            let mut doc = Self::from_text(
                 id,
                 path,
                 Text::Owned(Arc::default()),
                 forced.unwrap_or(TextEncoding::Utf8),
                 false,
-            ));
+            );
+            doc.text = Text::File(Arc::new(Mutex::new(file)));
+            return Ok(doc);
         }
-        // SAFETY: the mapping is read-only. It is kept only when the bytes are
-        // already valid UTF-8; otherwise they are decoded into an owned string.
+        // SAFETY: read-only mapping, released when switching to follow mode.
         let map = unsafe { Mmap::map(&file)? };
-        if keep_mapped(&map, forced) {
-            return Ok(Self::from_text(
-                id,
-                path,
-                Text::Mapped(Arc::new(map)),
-                TextEncoding::Utf8,
-                false,
-            ));
+        let (encoding, utf16, skip) = codec(&map, forced);
+        let mut doc = Self::from_text(id, path, Text::Owned(Arc::default()), encoding, false);
+        doc.utf16 = utf16;
+        doc.raw_len = map.len() as u64;
+        doc.tail_start = tail_offset(&map, utf16) as u64;
+        doc.disk = disk::Identity::new(&doc, &file).map(|k| k.with_crc(crc32fast::hash(&map)));
+        let direct = encoding == TextEncoding::Utf8
+            && utf16.is_none()
+            && ((forced.is_none() && skip == 0) || std::str::from_utf8(&map).is_ok());
+        doc.text = Text::Mapped(Arc::new(map), Arc::new(Mutex::new(file)), direct);
+        if !disk::restore(&mut doc, skip) {
+            let mut starts = Offsets::default();
+            scan(doc.text.bytes(), utf16, skip, 0, |pos| starts.push(pos));
+            doc.starts = Arc::new(starts);
         }
-        let (text, encoding) = decode_bytes(&map, forced);
-        let mut doc = Self::from_text(id, path, text, encoding, false);
-        doc.set_raw(&map);
         Ok(doc)
     }
 
@@ -228,6 +247,10 @@ impl LogDoc {
             text,
             starts,
             times: Arc::default(),
+            fields: Arc::default(),
+            blocks: Arc::default(),
+            disk: None,
+            indexed: None,
             events: Arc::default(),
             raw_len,
             tail_start,
@@ -248,30 +271,14 @@ impl LogDoc {
         self.bag.as_ref().is_some_and(|b| Arc::strong_count(b) > 1)
     }
 
-    fn set_raw(&mut self, bytes: &[u8]) {
-        self.utf16 = if self.encoding == TextEncoding::Gb18030 {
-            None
-        } else if bytes.starts_with(&[255, 254]) {
-            Some(true)
-        } else if bytes.starts_with(&[254, 255]) {
-            Some(false)
-        } else {
-            None
-        };
-        self.raw_len = bytes.len() as u64;
-        self.tail_start = tail_offset(bytes, self.utf16) as u64;
-    }
-
     pub fn indexed_bytes(&self) -> u64 {
         self.raw_len
     }
 
     /// Detach the mapping without re-reading the file or re-parsing unchanged lines.
     pub fn unpin(&mut self) {
-        if let Text::Mapped(bytes) = &self.text {
-            let mut buf = String::with_capacity(bytes.len() + 65536);
-            buf.push_str(std::str::from_utf8(bytes).expect("validated mapping"));
-            self.text = Text::Owned(Arc::new(buf));
+        if let Text::Mapped(_, file, _) = &self.text {
+            self.text = Text::File(file.clone());
         }
         self.unmapped = true;
     }
@@ -291,49 +298,34 @@ impl LogDoc {
             return Ok(None);
         }
         let start = self.tail_start;
+        if len - start > 1024 * 1024 {
+            return Ok(None);
+        }
         f.seek(SeekFrom::Start(start))?;
         let mut raw = Vec::new();
-        f.take(len - start).read_to_end(&mut raw)?;
+        (&mut f).take(len - start).read_to_end(&mut raw)?;
         if raw.len() as u64 != len - start {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        let mut utf16 = self.utf16;
-        if start == 0 && self.encoding != TextEncoding::Gb18030 {
-            if raw.starts_with(&[255, 254]) {
-                utf16 = Some(true);
-            }
-            if raw.starts_with(&[254, 255]) {
-                utf16 = Some(false);
-            }
-        }
-        let decoded = if let Some(le) = utf16 {
-            let body = if start == 0 { &raw[2..] } else { &raw };
-            let units = body
-                .chunks_exact(2)
-                .map(|u| {
-                    if le {
-                        u16::from_le_bytes([u[0], u[1]])
-                    } else {
-                        u16::from_be_bytes([u[0], u[1]])
-                    }
-                })
-                .collect::<Vec<_>>();
-            std::borrow::Cow::Owned(String::from_utf16_lossy(&units))
-        } else if self.encoding == TextEncoding::Gb18030 {
-            encoding_rs::GB18030.decode_without_bom_handling(&raw).0
+        let (_, utf16, skip) = if start == 0 {
+            codec(&raw, Some(self.encoding))
         } else {
-            let bytes = if start == 0 {
-                raw.strip_prefix(&[239, 187, 191]).unwrap_or(&raw)
-            } else {
-                &raw
-            };
-            String::from_utf8_lossy(bytes)
+            (self.encoding, self.utf16, 0)
         };
-        let stamps = decoded
-            .split_terminator('\n')
-            .map(|line| plugin.timestamp(line.trim_end_matches('\r'), self.day_base))
-            .collect();
+        let mut offsets = Vec::new();
+        scan(&raw, utf16, skip, start as usize, |p| offsets.push(p));
+        let decoded = blocks::decode(&raw[skip..], self.encoding, utf16);
+        let mut fields = Vec::new();
+        let mut stamps = Vec::new();
+        for line in decoded.split_terminator('\n') {
+            let (stamp, level, module) =
+                plugin.index_fields(line.trim_end_matches('\r'), self.day_base);
+            stamps.push(stamp);
+            fields.push((level, module.map(str::to_owned)));
+        }
+        debug_assert_eq!(stamps.len(), offsets.len());
         Ok(Some(AppendPatch {
+            file: f,
             doc: self.id,
             path: self.path.clone(),
             plugin: self.plugin_id.clone(),
@@ -341,15 +333,14 @@ impl LogDoc {
             len,
             utf16,
             tail: start + tail_offset(&raw, utf16) as u64,
-            text: decoded.into_owned(),
+            offsets,
+            fields,
             stamps,
         }))
     }
     // Lower bound for the first physical row whose event membership may change.
     pub(crate) fn append_from(&self, patch: &AppendPatch) -> usize {
-        let changed = self
-            .len()
-            .saturating_sub(usize::from(self.tail_start < self.raw_len));
+        let changed = self.completed();
         if self.first_owned.is_none() {
             return if patch.stamps.iter().any(Option::is_some) {
                 0
@@ -383,67 +374,56 @@ impl LogDoc {
     }
     pub(crate) fn install_append(&mut self, patch: AppendPatch) -> usize {
         let dirty = self.append_from(&patch);
-        let start = self.tail_start;
+        let changed = self.completed();
         self.utf16 = patch.utf16;
-        let decoded = patch.text;
-        self.unpin();
-        let Text::Owned(text) = &mut self.text else {
-            unreachable!()
-        };
-        let text = Arc::make_mut(text);
+        self.text = Text::File(Arc::new(Mutex::new(patch.file)));
+        self.unmapped = true;
+        self.disk = None;
+        self.indexed = None;
+        self.blocks = Arc::default();
         let starts = Arc::make_mut(&mut self.starts);
-        if start < self.raw_len && !text.ends_with('\n') {
-            if let Some(last) = starts.pop() {
-                text.truncate(last);
-            }
+        if changed < starts.len() {
+            starts.pop();
         }
-        let changed = starts.len();
-        let offset = text.len();
-        if text.capacity() - offset < decoded.len() {
-            text.reserve_exact(decoded.len() + (offset / 16).clamp(65536, 8 * 1024 * 1024));
-        }
-        text.push_str(&decoded);
-        if !decoded.is_empty() {
-            starts.push(offset);
-            starts.extend(
-                memchr::memchr_iter(b'\n', decoded.as_bytes())
-                    .map(|i| offset + i + 1)
-                    .filter(|&i| i < text.len()),
-            );
+        for x in patch.offsets {
+            starts.push(x)
         }
         self.tail_start = patch.tail;
         self.raw_len = patch.len;
-        let parsed = patch.stamps;
         let n = self.len();
-        let times = Arc::make_mut(&mut self.times);
-        times.truncate(changed);
-        if times.capacity() < n {
-            times.reserve_exact(n - changed + 4096);
+        let fields = Arc::make_mut(&mut self.fields);
+        fields.truncate(changed);
+        for (level, module) in patch.fields {
+            fields.push(level, module.as_deref())
         }
         let events = Arc::make_mut(&mut self.events);
         events.reset_tail(changed, n);
-        let previous_first = self.first_owned;
+        let times = Arc::make_mut(&mut self.times);
+        times.truncate(changed);
         self.first_owned = self.first_owned.filter(|&i| i < changed);
-        let mut last = times.last().copied().unwrap_or(0);
-        for (j, stamp) in parsed.into_iter().enumerate() {
-            if let Some(ts) = stamp {
-                let i = changed + j;
-                events.set(i);
-                if self.first_owned.is_none() {
-                    self.first_owned = Some(i);
-                    times.fill(ts);
-                }
-                last = ts;
-            }
-            times.push(last);
+        if self.first_owned.is_none() {
+            *times = Times::default();
+        }
+        for (j, stamp) in patch.stamps.into_iter().enumerate() {
+            record(times, events, &mut self.first_owned, changed + j, stamp);
         }
         events.finish_from(changed);
-        if self.first_owned.is_none() && previous_first.is_some() {
-            times.fill(0);
-        }
         dirty.min(changed)
     }
 
+    fn completed(&self) -> usize {
+        let n = self.len();
+        if n > 0
+            && self
+                .starts
+                .get(n - 1)
+                .is_some_and(|pos| pos >= self.tail_start as usize)
+        {
+            n - 1
+        } else {
+            n
+        }
+    }
     pub fn mcap(&self) -> Option<&McapCatalog> {
         self.bag.as_ref().map(|bag| bag.catalog())
     }
@@ -465,7 +445,7 @@ impl LogDoc {
     /// Physical order stays unchanged in a single-file view. Only an
     /// out-of-order source needs a permutation during timeline construction.
     pub(crate) fn merge_order(&self) -> Option<Vec<u32>> {
-        if self.bag.is_some() || self.times.windows(2).all(|w| w[0] <= w[1]) {
+        if self.bag.is_some() || self.times.iter().is_sorted() {
             return None;
         }
         let mut lines = (0..self.len() as u32).collect::<Vec<_>>();
@@ -501,7 +481,14 @@ impl LogDoc {
         }
         let mut text = match &self.text {
             Text::Owned(text) => text.to_string(),
-            Text::Mapped(map) => String::from_utf8_lossy(map).into_owned(),
+            _ => {
+                let mut buf = String::new();
+                for i in 0..self.len() {
+                    buf.push_str(&self.line_text(i));
+                    buf.push('\n');
+                }
+                buf
+            }
         };
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -513,38 +500,18 @@ impl LogDoc {
         self.text = Text::Owned(Arc::new(text));
         self.starts = Arc::new(line_starts(self.text.bytes()));
         self.unmapped = true;
+        self.disk = None;
+        self.indexed = None;
+        self.fields = Arc::default();
     }
 
-    /// Following text uses owned bytes. MCAP always uses a seekable, unmapped handle.
+    /// Following text holds a seekable file and bounded decoded blocks. MCAP always uses a seekable, unmapped handle.
     pub fn open_owned(
         id: DocId,
         path: impl Into<PathBuf>,
         forced: Option<TextEncoding>,
     ) -> io::Result<Self> {
-        let path = path.into();
-        let mut file = File::open(&path)?;
-        if file.metadata()?.len() >= 8 {
-            let mut magic = [0; 8];
-            file.read_exact(&mut magic)?;
-            file.rewind()?;
-            if mcap::is_mcap(&magic) {
-                return doc_from_mcap(id, path, file, &mut |_, _| true);
-            }
-        }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let (text, encoding) = if bytes.is_empty() {
-            (
-                Text::Owned(Arc::default()),
-                forced.unwrap_or(TextEncoding::Utf8),
-            )
-        } else {
-            decode_bytes(&bytes, forced)
-        };
-        let mut doc = Self::from_text(id, path, text, encoding, false);
-        doc.set_raw(&bytes);
-        doc.unmapped = true;
-        Ok(doc)
+        Self::open_follow_progress(id, path, forced, &mut |_, _| true)
     }
 
     pub fn len(&self) -> usize {
@@ -560,28 +527,69 @@ impl LogDoc {
     }
 
     pub fn line_text(&self, line: usize) -> LineText<'_> {
-        if let Some(bag) = &self.bag {
-            return LineText::Cached(bag.line(line));
-        }
-        LineText::Plain(self.plain_line(line))
-    }
-    fn plain_line(&self, line: usize) -> &str {
-        let bytes = self.text.bytes();
-        let start = self.starts[line];
-        let mut end = self.starts.get(line + 1).copied().unwrap_or(bytes.len());
-        while end > start && matches!(bytes[end - 1], b'\n' | b'\r') {
-            end -= 1;
-        }
-        // SAFETY: the buffer was validated or lossily transcoded as UTF-8, and both
-        // ends of the range sit on newline boundaries.
-        unsafe { std::str::from_utf8_unchecked(&bytes[start..end]) }
+        self.try_line_text(line).unwrap_or(LineText::Plain(""))
     }
 
-    /// Samples the plain-text buffer only. Binary formats are detected before sniffing.
-    pub fn sample_lines(&self, max: usize) -> Vec<&str> {
+    /// A follow reader may race a truncate. Exports must propagate short reads.
+    pub fn try_line_text(&self, line: usize) -> io::Result<LineText<'_>> {
+        if let Some(bag) = &self.bag {
+            return Ok(LineText::Cached(bag.line(line)));
+        }
+        let Some(start) = self.starts.get(line) else {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        };
+        let Some(text) = self.direct_text() else {
+            return self.block_line(line, start);
+        };
+        let end = self.starts.get(line + 1).unwrap_or(text.len());
+        Ok(LineText::Plain(
+            text.get(start..end)
+                .ok_or(io::ErrorKind::InvalidData)?
+                .trim_end_matches(['\n', '\r']),
+        ))
+    }
+
+    #[inline]
+    fn direct_text(&self) -> Option<&str> {
+        Some(match &self.text {
+            Text::Owned(text) => text.as_str(),
+            // SAFETY: direct is set only after validation of the entire UTF-8
+            // mapping. Range checks below also guard cached character boundaries.
+            Text::Mapped(raw, _, true) => unsafe { std::str::from_utf8_unchecked(raw) },
+            _ => return None,
+        })
+    }
+    // A sequential search reads each offset once, with no per-row Arc or
+    // dynamic view lookup. Avoiding a second newline pass matters for long lines.
+    #[inline]
+    pub(crate) fn direct_lines(&self) -> Option<impl Iterator<Item = &str>> {
+        if self.bag.is_some() {
+            return None;
+        }
+        let text = self.direct_text()?;
+        let mut offsets = self.starts.iter();
+        let mut start = offsets.next().unwrap_or(text.len());
+        Some(
+            offsets
+                .chain(std::iter::once(text.len()).take(usize::from(!self.is_empty())))
+                .map(move |end| {
+                    let row = text
+                        .get(start..end)
+                        .unwrap_or_default()
+                        .trim_end_matches(['\n', '\r']);
+                    start = end;
+                    row
+                }),
+        )
+    }
+
+    pub fn sample_lines(&self, max: usize) -> Vec<LineText<'_>> {
         (0..self.starts.len().min(max))
-            .map(|i| self.plain_line(i))
+            .map(|i| self.line_text(i))
             .collect()
+    }
+    pub fn indexed_fields(&self, i: usize) -> Option<(Option<crate::Severity>, Option<&str>)> {
+        self.fields.get(i)
     }
 
     pub fn short_name(&self) -> String {
@@ -597,35 +605,75 @@ impl LogDoc {
         mut progress: impl FnMut(usize, usize) -> bool,
     ) -> bool {
         let n = self.len();
-        let mut times = Vec::with_capacity(n + 4096.min(n / 64));
-        let mut events = Bitmap::new(n);
-        let mut first = None;
-        let mut last = 0;
-        for i in 0..n {
-            if i % 2048 == 0 && !progress(i, n) {
+        let version = p.index_version();
+        let start = self
+            .indexed
+            .as_ref()
+            .filter(|(id, v, day, _)| p.id() == id && Some(*v) == version && self.day_base == *day)
+            .map(|x| x.3);
+        if start == Some(n) {
+            self.plugin_id = p.id().into();
+            return progress(n, n);
+        }
+        let begin = start.unwrap_or(0);
+        let (mut times, mut fields, mut events, mut first) = if begin == 0 {
+            (Times::default(), Fields::default(), Bitmap::new(n), None)
+        } else {
+            (
+                Arc::unwrap_or_clone(std::mem::take(&mut self.times)),
+                Arc::unwrap_or_clone(std::mem::take(&mut self.fields)),
+                Arc::unwrap_or_clone(std::mem::take(&mut self.events)),
+                self.first_owned,
+            )
+        };
+        fields.reserve(n - begin);
+        if begin > 0 {
+            events.reset_tail(begin, n);
+            self.indexed = None;
+        }
+        let mut index = |i: usize, line: &str| {
+            if (i - begin).is_multiple_of(2048) && !progress(i, n) {
                 return false;
             }
-            if let Some(stamp) = p.timestamp(self.plain_line(i), self.day_base) {
-                if first.is_none() {
-                    first = Some(i);
-                    times.fill(stamp);
+            let (stamp, level, module) = p.index_fields(line, self.day_base);
+            fields.push(level, module);
+            record(&mut times, &mut events, &mut first, i, stamp);
+            true
+        };
+        if let Some(lines) = self.direct_lines().filter(|_| begin == 0) {
+            for (i, line) in lines.enumerate() {
+                if !index(i, line) {
+                    return false;
                 }
-                events.set(i);
-                last = stamp;
             }
-            times.push(last);
+        } else {
+            for i in begin..n {
+                if !index(i, &self.line_text(i)) {
+                    return false;
+                }
+            }
         }
-        events.finish();
+        events.finish_from(begin);
         self.events = Arc::new(events);
         self.first_owned = first;
         self.times = Arc::new(times);
+        self.fields = Arc::new(fields);
         self.plugin_id = p.id().into();
+        self.indexed = version.map(|v| (self.plugin_id.clone(), v, self.day_base, n));
+        if self.indexed.is_some() && self.disk.is_some() {
+            disk::save(self);
+        }
         true
     }
 
     pub fn set_times(&mut self, times: Vec<i64>) {
         debug_assert_eq!(times.len(), self.len());
-        self.times = Arc::new(times);
+        let mut data = Times::default();
+        for t in times {
+            data.push(t)
+        }
+        self.times = Arc::new(data);
+        self.indexed = None;
     }
 
     pub fn set_owned(&mut self, owned: Vec<bool>) {
@@ -667,20 +715,17 @@ impl LogDoc {
         if let Some(bag) = &self.bag {
             return (line < bag.len()).then(|| bag.clock(line));
         }
-        // An entirely untimed text file has zero-filled sort keys, not Unix epoch timestamps.
+        // Untimed documents have no timestamp pages.
         if self.first_owned.is_none() && !self.events.is_empty() {
             return None;
         }
-        self.times
-            .get(line)
-            .copied()
-            .filter(|t| *t != crate::time::UNKNOWN)
+        self.times.get(line).filter(|t| *t != crate::time::UNKNOWN)
     }
 
     pub fn has_times(&self) -> bool {
         self.bag.is_some()
             || self.first_owned.is_some()
-            || (self.events.is_empty() && self.times.iter().any(|t| *t != crate::time::UNKNOWN))
+            || (self.events.is_empty() && self.times.iter().any(|t| t != crate::time::UNKNOWN))
     }
 }
 
@@ -688,8 +733,10 @@ fn tail_offset(bytes: &[u8], utf16: Option<bool>) -> usize {
     if let Some(le) = utf16 {
         let nl = if le { [10, 0] } else { [0, 10] };
         bytes
-            .chunks_exact(2)
-            .rposition(|b| b == nl)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .rposition(|b| *b == nl)
             .map_or(0, |i| 2 * (i + 1))
     } else {
         memchr::memrchr(b'\n', bytes).map_or(0, |i| i + 1)
@@ -716,84 +763,31 @@ fn doc_from_mcap(
     Ok(doc)
 }
 
-fn keep_mapped(bytes: &[u8], forced: Option<TextEncoding>) -> bool {
-    match forced {
-        Some(TextEncoding::Gb18030) => false,
-        Some(TextEncoding::Utf8) | None => {
-            !bytes.starts_with(&[0xEF, 0xBB, 0xBF])
-                && !bytes.starts_with(&[0xFF, 0xFE])
-                && !bytes.starts_with(&[0xFE, 0xFF])
-                && std::str::from_utf8(bytes).is_ok()
-        }
-    }
-}
-
-fn decode_bytes(bytes: &[u8], forced: Option<TextEncoding>) -> (Text, TextEncoding) {
-    let mut bytes = bytes;
-    if forced != Some(TextEncoding::Gb18030) {
-        if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-            bytes = rest;
-        } else if let Some(units) = decode_utf16_bom(bytes) {
-            return (
-                Text::Owned(Arc::new(String::from_utf16_lossy(&units))),
-                TextEncoding::Utf8,
-            );
-        }
-        if let Ok(text) = std::str::from_utf8(bytes) {
-            return (Text::Owned(Arc::new(text.to_owned())), TextEncoding::Utf8);
-        }
-        if forced == Some(TextEncoding::Utf8) {
-            return (
-                Text::Owned(Arc::new(String::from_utf8_lossy(bytes).into_owned())),
-                TextEncoding::Utf8,
-            );
-        }
-    }
-    decode_gb18030(bytes)
-}
-
-fn decode_gb18030(bytes: &[u8]) -> (Text, TextEncoding) {
-    let encoding = encoding_rs::Encoding::for_label(b"gb18030").unwrap_or(encoding_rs::GBK);
-    let (cow, _, _) = encoding.decode(bytes);
-    (
-        Text::Owned(Arc::new(cow.into_owned())),
-        TextEncoding::Gb18030,
-    )
-}
-
-fn decode_utf16_bom(bytes: &[u8]) -> Option<Vec<u16>> {
-    let (rest, le) = if bytes.starts_with(&[0xFF, 0xFE]) {
-        (&bytes[2..], true)
-    } else if bytes.starts_with(&[0xFE, 0xFF]) {
-        (&bytes[2..], false)
-    } else {
-        return None;
-    };
-    let mut units = Vec::with_capacity(rest.len() / 2);
-    let mut idx = 0;
-    while idx + 1 < rest.len() {
-        let unit = if le {
-            u16::from_le_bytes([rest[idx], rest[idx + 1]])
-        } else {
-            u16::from_be_bytes([rest[idx], rest[idx + 1]])
-        };
-        units.push(unit);
-        idx += 2;
-    }
-    Some(units)
-}
-
-fn line_starts(bytes: &[u8]) -> Vec<usize> {
-    if bytes.is_empty() {
-        return Vec::new();
-    }
-    let mut starts = vec![0];
-    for i in memchr::memchr_iter(b'\n', bytes) {
-        if i + 1 < bytes.len() {
-            starts.push(i + 1);
-        }
-    }
+fn line_starts(bytes: &[u8]) -> Offsets {
+    let mut starts = Offsets::default();
+    scan(bytes, None, 0, 0, |p| starts.push(p));
     starts
+}
+
+fn record(
+    times: &mut Times,
+    events: &mut Bitmap,
+    first: &mut Option<usize>,
+    i: usize,
+    stamp: Option<i64>,
+) {
+    if let Some(t) = stamp {
+        events.set(i);
+        if first.is_none() {
+            *first = Some(i);
+            for _ in 0..i {
+                times.push(t)
+            }
+        }
+        times.push(t);
+    } else if first.is_some() {
+        times.push(times.get(i - 1).unwrap());
+    }
 }
 
 #[cfg(test)]

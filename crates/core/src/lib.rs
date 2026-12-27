@@ -1,3 +1,5 @@
+mod row_set;
+pub use row_set::RowSet;
 pub mod bits;
 pub mod correlate;
 pub mod filter;

@@ -234,3 +234,102 @@ fn completing_a_timestamp_detaches_a_previously_matching_continuation() {
     assert_rebuilt(&s);
     assert_eq!(s.visible_len(v), 1);
 }
+
+#[test]
+fn empty_follow_and_cross_block_encodings() {
+    let file = Input::new(b"");
+    let mut s = session();
+    let d = s.open_path(&file.0).unwrap();
+    s.unpin_doc(d).unwrap();
+    file.append(&mut s, d, b"\xef\xbb\xbfhello\n");
+    assert_eq!(&*s.line_text(LineRef::new(d, 0)), "hello");
+    let prefix = "a".repeat((1 << 20) - 1);
+    let file = Input::new(format!("{prefix}中\n第二行\n").as_bytes());
+    let doc = LogDoc::open_owned(0, &file.0, None).unwrap();
+    assert_eq!(doc.encoding, TextEncoding::Utf8);
+    assert!(doc.line_text(0).ends_with('中'));
+    assert_eq!(&*doc.line_text(1), "第二行");
+    fs::write(&file.0, "cut").unwrap();
+    let text = "首行𠀀\r\n中文\n".repeat(10000);
+    for bytes in [
+        encoding_rs::GB18030.encode(&text).0.to_vec(),
+        [255, 254]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect(),
+        [254, 255]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_be_bytes))
+            .collect(),
+        [239, 187, 191].into_iter().chain(text.bytes()).collect(),
+    ] {
+        let input = Input::new(&bytes);
+        for doc in [
+            LogDoc::open(0, &input.0).unwrap(),
+            LogDoc::open_owned(0, &input.0, None).unwrap(),
+        ] {
+            assert_eq!(doc.len(), 20000);
+            for (i, line) in text.lines().enumerate() {
+                assert_eq!(&*doc.line_text(i), line)
+            }
+        }
+    }
+}
+#[test]
+fn metadata_filters_and_bulk_marks_survive_round_trip() {
+    let file = Input::new(
+        "2026-01-01 10:00:00 ERROR a\n2026-01-01 10:00:01 INFO b\n"
+            .repeat(8192)
+            .as_bytes(),
+    );
+    let mut s = session();
+    let d = s.open_path(&file.0).unwrap();
+    let v = s.create_doc_view(d).unwrap();
+    let child = s.fork_view(v, "level=error").unwrap();
+    assert_eq!(s.visible_len(child), 8192);
+    assert_eq!(s.mark_iter(v, 0..16384), 16384);
+    assert!(!s.toggle_bookmark(LineRef::new(d, 4096)));
+    assert_eq!(s.bookmarked_positions(child).len(), 8191);
+    let set = s.bookmarked_positions(v);
+    let json = serde_json::to_string(&set).unwrap();
+    let out: crate::RowSet = serde_json::from_str(&json).unwrap();
+    assert!(set.iter().eq(out.iter()));
+}
+
+#[test]
+fn find_positions_match_root_filtered_and_merged_order() {
+    let f = Input::new(b"\xef\xbb\xbfalpha\r\nbeta\nalpha2\n\nalpha3");
+    let mut s = session();
+    let d = s.open_path(&f.0).unwrap();
+    let e = s.open_text("other", "alpha4\nother");
+    let root = s.create_doc_view(d).unwrap();
+    let child = s.fork_view(root, "alpha").unwrap();
+    let merged = s.create_merged_view(&[d, e], "both").unwrap();
+    let filtered = s.fork_view(merged, "alpha").unwrap();
+    for v in [root, child, merged, filtered] {
+        let check = |text: &str| text.starts_with("al") && text != "alpha2";
+        let expected = rows(&s, v)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, lr)| check(&s.line_text(lr)).then_some(i));
+        assert!(s.find_rows(v, check, |_, _| true).iter().eq(expected));
+        assert!(s.find_rows(v, check, |_, _| false).is_empty());
+    }
+    s.unpin_doc(d).unwrap();
+    assert!(s
+        .find_rows(root, |line| line.starts_with("al"), |_, _| true)
+        .iter()
+        .eq([0, 2, 4]));
+}
+
+#[test]
+fn bounded_live_utf8_and_bom_scans_agree() {
+    let file = Input::new(&[0xfe, 0xff, 0, 10, 0, 0x61, 0]);
+    let doc = LogDoc::open_owned(0, &file.0, None).unwrap();
+    assert_eq!(doc.len(), 2);
+    assert_eq!(&*doc.line_text(1), "a");
+    let f = Input::new(b"x\nz\n");
+    let doc = LogDoc::open_owned(0, &f.0, None).unwrap();
+    fs::write(&f.0, b"").unwrap();
+    assert!(doc.try_line_text(1).is_err());
+}

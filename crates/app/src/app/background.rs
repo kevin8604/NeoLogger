@@ -107,7 +107,8 @@ struct Pending {
 #[derive(Default)]
 pub(super) struct Background {
     edit: Option<Pending>,
-    find: Option<Job<Vec<usize>>>,
+    export: Option<Job<std::io::Result<export::Staged>>>,
+    find: Option<Job<neolog_core::RowSet>>,
     step: Option<bool>,
     global: Option<Job<GlobalCache>>,
 }
@@ -258,16 +259,26 @@ impl NeoLogApp {
             self.status = "已替换当前过滤".into();
         }
     }
+    pub(super) fn queue_export(&mut self, v: ViewId, format: export::ExportFormat, path: PathBuf) {
+        let s = self.session.clone();
+        self.background.export = Some(Job::start(move |token| {
+            export::Staged::prepare(&s, v, format, path, |i, n| {
+                token.report(i, n);
+                !token.cancelled()
+            })
+        }));
+    }
     pub(super) fn task_status(&self) -> Option<String> {
         let bg = &self.background;
-        bg.edit
+        bg.export
             .as_ref()
-            .map(|e| e.job.label(e.op.title()))
+            .map(|j| j.label("正在导出"))
+            .or_else(|| bg.edit.as_ref().map(|e| e.job.label(e.op.title())))
             .or_else(|| bg.find.as_ref().map(|j| j.label("正在查找")))
             .or_else(|| bg.global.as_ref().map(|j| j.label("全局搜索")))
     }
     pub(super) fn cancel_task(&mut self) {
-        if self.background.edit.take().is_none() {
+        if self.background.export.take().is_none() && self.background.edit.take().is_none() {
             if self.background.find.take().is_some() {
                 self.background.step = None;
                 self.find_cache.error = Some("已取消，修改条件后重试".into());
@@ -278,6 +289,15 @@ impl NeoLogApp {
         self.status = "任务已取消".into();
     }
     pub(super) fn poll_tasks(&mut self, ctx: &egui::Context) {
+        if let Some(result) = self.background.export.as_ref().and_then(|j| j.poll(ctx)) {
+            self.background.export = None;
+            self.status = result
+                .and_then(|r| {
+                    r.and_then(export::Staged::publish)
+                        .map_err(|e| e.to_string())
+                })
+                .unwrap_or_else(|e| format!("导出失败 · {e}"));
+        }
         if let Some(p) = &self.background.edit {
             if !p.op.current(
                 (p.revision, p.active),
@@ -373,26 +393,18 @@ impl NeoLogApp {
             // Coalesce typing bursts without holding a worker for a long debounce.
             for _ in 0..6 {
                 if token.cancelled() {
-                    return vec![];
+                    return Default::default();
                 }
                 std::thread::sleep(Duration::from_millis(12));
             }
-            let total = s.visible_len(v);
-            let mut hits = Vec::new();
-            for row in 0..total {
-                if row % 1024 == 0 {
+            s.find_rows(
+                v,
+                |line| matcher.is_match(line),
+                |row, total| {
                     token.report(row, total);
-                    if token.cancelled() {
-                        break;
-                    }
-                }
-                if let Some(l) = s.line_ref(v, row) {
-                    if matcher.is_match(&s.line_text(l)) {
-                        hits.push(row);
-                    }
-                }
-            }
-            hits
+                    !token.cancelled()
+                },
+            )
         }));
     }
     pub(super) fn clear_find_job(&mut self) {

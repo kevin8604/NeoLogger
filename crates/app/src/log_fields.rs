@@ -693,7 +693,14 @@ mod tests {
                 |ctx| {
                     let mut open = true;
                     inspector.show(ctx, &s, s.line_ref(v, 1), &mut open);
-                    work.show(ctx, &s, v, s.line_ref(v, 1), &[0], "42");
+                    work.show(
+                        ctx,
+                        &s,
+                        v,
+                        s.line_ref(v, 1),
+                        &[0].into_iter().collect(),
+                        "42",
+                    );
                     egui::CentralPanel::default().show(ctx, |ui| {
                         b.show(ui, &s, v);
                     });

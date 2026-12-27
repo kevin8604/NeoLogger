@@ -9,6 +9,9 @@ use neolog_core::Severity;
 pub struct GenericPlugin;
 
 impl LogPlugin for GenericPlugin {
+    fn index_version(&self) -> Option<u64> {
+        Some(1)
+    }
     fn id(&self) -> &str {
         "generic"
     }

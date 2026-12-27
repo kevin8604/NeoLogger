@@ -5,11 +5,7 @@ use neolog_core::{
     persist::{BookmarkNote, RuleSnapshot},
     HighlightRule, LineRef, Rgb, RuleScope, Session, ViewId,
 };
-use std::{
-    collections::{BTreeSet, HashSet},
-    io::Write,
-    path::PathBuf,
-};
+use std::{collections::BTreeSet, io::Write, path::PathBuf};
 
 pub const PALETTE: [Rgb; 8] = [
     Rgb(255, 119, 109),
@@ -71,8 +67,8 @@ impl Anchors {
 pub struct Notes {
     pub edit: Option<(LineRef, BookmarkNote)>,
     cached: Option<(ViewId, u64, u64)>,
-    rows: std::sync::Arc<Vec<usize>>,
-    filtered: Option<(String, std::sync::Arc<Vec<usize>>)>,
+    rows: std::sync::Arc<neolog_core::RowSet>,
+    filtered: Option<(String, std::sync::Arc<neolog_core::RowSet>)>,
     group: Option<String>,
     context: usize,
 }
@@ -98,16 +94,7 @@ impl Notes {
         }
         self.cached = key;
         self.filtered = None;
-        let rows = std::sync::Arc::make_mut(&mut self.rows);
-        rows.clear();
-        let mut seen = HashSet::new();
-        for i in s.bookmarked_rows(v) {
-            if let Some(lr) = s.line_ref(v, i) {
-                if seen.insert(s.event_head(lr)) {
-                    rows.push(i);
-                }
-            }
-        }
+        self.rows = std::sync::Arc::new(s.bookmarked_positions(v));
     }
     pub fn step(
         &mut self,
@@ -124,23 +111,21 @@ impl Notes {
         }
         if let Some(lr) = selected.filter(|&l| s.is_bookmarked(l)) {
             let key = s.event_head(lr);
-            if let Some(cur) = self
-                .rows
-                .iter()
-                .position(|&i| s.line_ref(v, i).is_some_and(|l| s.event_head(l) == key))
+            if let Some(cur) = s
+                .row_index_of(v, key)
+                .and_then(|i| self.rows.binary_search(&i).ok())
             {
-                return Some(
-                    self.rows[if forward {
-                        (cur + 1) % n
-                    } else {
-                        (cur + n - 1) % n
-                    }],
-                );
+                return self.rows.get(if forward {
+                    (cur + 1) % n
+                } else {
+                    (cur + n - 1) % n
+                });
             }
         }
         let row = selected.and_then(|lr| s.row_index_of(v, lr)).unwrap_or(top);
-        let pos = self.rows.partition_point(|&i| i < row);
-        Some(self.rows[if forward { pos % n } else { (pos + n - 1) % n }])
+        let pos = self.rows.binary_search(&row).unwrap_or_else(|i| i);
+        self.rows
+            .get(if forward { pos % n } else { (pos + n - 1) % n })
     }
     pub fn start(&mut self, s: &Session, l: LineRef) {
         let lr = s.event_head(l);
@@ -193,7 +178,7 @@ impl Notes {
             self.edit = None;
         }
     }
-    fn visible(&mut self, s: &Session, v: ViewId) -> std::sync::Arc<Vec<usize>> {
+    fn visible(&mut self, s: &Session, v: ViewId) -> std::sync::Arc<neolog_core::RowSet> {
         let Some(group) = &self.group else {
             return self.rows.clone();
         };
@@ -205,14 +190,13 @@ impl Notes {
         let rows = std::sync::Arc::new(
             self.rows
                 .iter()
-                .copied()
                 .filter(|&i| {
                     s.line_ref(v, i)
                         .and_then(|lr| s.note(lr))
                         .map_or("", |n| n.group.as_str())
                         == group
                 })
-                .collect::<Vec<_>>(),
+                .collect::<neolog_core::RowSet>(),
         );
         self.filtered = Some((group.clone(), rows.clone()));
         rows
@@ -239,7 +223,7 @@ impl Notes {
                     let groups: BTreeSet<_> = self
                         .rows
                         .iter()
-                        .filter_map(|&i| s.line_ref(v, i))
+                        .filter_map(|i| s.line_ref(v, i))
                         .map(|lr| s.note(lr).map_or("", |n| n.group.as_str()))
                         .collect();
                     for g in groups {
@@ -281,7 +265,7 @@ impl Notes {
             rows.len(),
             |ui, range| {
                 for i in range {
-                    let row = rows[i];
+                    let row = rows.get(i).unwrap();
                     let lr = s.line_ref(v, row).unwrap();
                     let note = s.note(lr);
                     let label = note.map(|n| n.label.as_str()).filter(|t| !t.is_empty());
@@ -292,7 +276,7 @@ impl Notes {
                     let time = s.line_time(lr);
                     let diff = i
                         .checked_sub(1)
-                        .and_then(|p| s.line_ref(v, rows[p]))
+                        .and_then(|p| s.line_ref(v, rows.get(p)?))
                         .and_then(|l| s.line_time(l))
                         .zip(time)
                         .map(|(a, b)| delta(a, b))
@@ -343,7 +327,7 @@ impl Notes {
     pub fn write(&mut self, s: &Session, v: ViewId, mut w: impl Write) -> std::io::Result<()> {
         self.ensure(s, v);
         let mut prev = None;
-        for &row in self.visible(s, v).iter() {
+        for row in self.visible(s, v).iter() {
             let lr = s.line_ref(v, row).unwrap();
             let doc = s.doc(lr.doc).unwrap();
             let note = s.note(lr).cloned().unwrap_or_default();

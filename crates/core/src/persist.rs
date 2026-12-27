@@ -69,7 +69,7 @@ pub struct DocBookmarks {
     #[serde(default)]
     pub notes: Vec<(u32, BookmarkNote)>,
     pub doc: DocId,
-    pub lines: Vec<u32>,
+    pub lines: crate::RowSet,
     #[serde(default)]
     pub physical_order: bool,
 }
@@ -180,7 +180,7 @@ impl Session {
                 .doc_ids()
                 .filter_map(|doc| {
                     let mapped = doc_map.get(doc as usize).copied().flatten()?;
-                    let lines = self.bookmark_list(doc);
+                    let lines = self.bookmarks.get(&doc)?.clone();
                     if lines.is_empty() {
                         None
                     } else {
@@ -239,14 +239,21 @@ impl Session {
         let mut missing = 0usize;
         for saved in &snapshot.docs {
             let encoding = TextEncoding::parse(&saved.encoding);
-            match self.open_distinct(&saved.path, encoding) {
-                Ok(id) => {
-                    if let Some(slot) = self.docs.get_mut(id as usize) {
-                        slot.day_base = saved.day_base;
+            let id = self.docs.len() as DocId;
+            match crate::LogDoc::open_with(id, &saved.path, encoding) {
+                Ok(mut doc) => {
+                    doc.day_base = saved.day_base;
+                    if let Some(plugin) = self
+                        .plugins
+                        .all()
+                        .find(|p| p.id() == saved.plugin_id && doc.bag().is_none())
+                        .cloned()
+                    {
+                        doc.index_times(plugin.as_ref(), |_, _| true);
+                    } else {
+                        Self::prepare_document(&mut doc, &self.plugins, |_, _| true);
                     }
-                    if !self.set_doc_plugin(id, &saved.plugin_id) {
-                        self.refresh_doc_times(id);
-                    }
+                    self.attach_prepared(doc);
                 }
                 Err(_) => {
                     self.push_unavailable(&saved.path, &saved.plugin_id, saved.day_base, encoding);
@@ -350,7 +357,7 @@ impl Session {
             } else {
                 None
             };
-            let mut set = std::collections::BTreeSet::new();
+            let mut set = crate::RowSet::default();
             for (line, note) in &entry.notes {
                 if (*line as usize) < length || doc_missing {
                     std::sync::Arc::make_mut(&mut self.notes).insert(
@@ -362,9 +369,9 @@ impl Session {
                     );
                 }
             }
-            for line in &entry.lines {
-                if (*line as usize) < length || doc_missing {
-                    let line = legacy.as_ref().map_or(*line, |order| order[*line as usize]);
+            for line in entry.lines.iter().map(|i| i as u32) {
+                if (line as usize) < length || doc_missing {
+                    let line = legacy.as_ref().map_or(line, |order| order[line as usize]);
                     set.insert(if doc_missing {
                         line
                     } else {
@@ -376,10 +383,7 @@ impl Session {
                     });
                 }
             }
-            std::sync::Arc::make_mut(&mut self.bookmarks)
-                .entry(entry.doc)
-                .or_default()
-                .extend(set);
+            std::sync::Arc::make_mut(&mut self.bookmarks).insert(entry.doc, set);
         }
     }
 

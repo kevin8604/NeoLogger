@@ -91,7 +91,7 @@ impl Timeline {
                 for b in &mut self.bins {
                     b.marks = 0;
                 }
-                for i in s.bookmarked_rows(v) {
+                for i in s.bookmarked_positions(v).iter() {
                     if i >= self.cursor {
                         break;
                     }

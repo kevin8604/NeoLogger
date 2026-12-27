@@ -165,7 +165,7 @@ struct FindCache {
     key: Option<(ViewId, u64, String, SearchOptions)>,
     matcher: Option<SearchMatcher>,
     error: Option<String>,
-    matches: Vec<usize>,
+    matches: neolog_core::RowSet,
     cursor: Option<usize>,
 }
 
@@ -1368,13 +1368,9 @@ impl NeoLogApp {
                     self.find_cache.matcher = Some(matcher);
                     return;
                 }
-                for row in 0..self.session.visible_len(view) {
-                    if let Some(lr) = self.session.line_ref(view, row) {
-                        if matcher.is_match(&self.session.line_text(lr)) {
-                            self.find_cache.matches.push(row);
-                        }
-                    }
-                }
+                self.find_cache.matches =
+                    self.session
+                        .find_rows(view, |line| matcher.is_match(line), |_, _| true);
                 self.find_cache.matcher = Some(matcher);
             }
         }
@@ -1436,7 +1432,7 @@ impl NeoLogApp {
             (false, Some(cursor)) => cursor - 1,
         };
         self.find_cache.cursor = Some(cursor);
-        let row = self.find_cache.matches[cursor];
+        let row = self.find_cache.matches.get(cursor).unwrap();
         if let Some(line) = self.session.line_ref(view, row) {
             self.checkpoint();
             self.selected = Some(line);
@@ -2730,107 +2726,7 @@ impl NeoLogApp {
         else {
             return;
         };
-        let rows = self.session.visible_len(view);
-        let out = if format == export::ExportFormat::Text {
-            self.export_text(view, rows)
-        } else {
-            let exported = self.export_rows(view);
-            match format {
-                export::ExportFormat::Csv => export::render_csv(&exported),
-                export::ExportFormat::JsonLines => export::render_json_lines(&exported),
-                export::ExportFormat::Text => unreachable!(),
-            }
-        };
-        match std::fs::write(&path, out) {
-            Ok(()) => self.status = format!("已导出 {rows} 行到 {}", path.display()),
-            Err(error) => self.status = format!("导出失败: {error}"),
-        }
-    }
-
-    fn export_text(&self, view: ViewId, rows: usize) -> String {
-        let mut out = String::new();
-        if let Some(node) = self.session.view(view) {
-            out.push_str(&format!("# view: {}\n", node.title));
-            if !node.query.is_empty() {
-                out.push_str(&format!("# query: {}\n", node.query));
-            }
-        }
-        for row in 0..rows {
-            let Some(lr) = self.session.line_ref(view, row) else {
-                continue;
-            };
-            out.push_str(&self.session.line_text(lr));
-            out.push('\n');
-        }
-        out.push_str("\n# bookmarks\n");
-        for row in 0..rows {
-            let Some(lr) = self.session.line_ref(view, row) else {
-                continue;
-            };
-            if !self.session.is_bookmarked(lr) {
-                continue;
-            }
-            let name = self
-                .session
-                .doc(lr.doc)
-                .map(|doc| doc.short_name())
-                .unwrap_or_default();
-            out.push_str(&format!(
-                "# {name}:{} {}\n",
-                lr.line as usize + 1,
-                self.session.line_text(lr)
-            ));
-        }
-        out.push_str("# rules\n");
-        for rule in self.session.rules() {
-            let scope = match &rule.scope {
-                RuleScope::Global => "全局".to_string(),
-                RuleScope::Doc(doc) => self
-                    .session
-                    .doc(*doc)
-                    .map(|doc| doc.short_name())
-                    .unwrap_or_else(|| format!("文档 {doc}")),
-                RuleScope::Plugin(plugin) => format!("插件 {plugin}"),
-            };
-            let matcher = match &rule.matcher {
-                neolog_core::style::Matcher::Plain(needle) => needle.raw().to_string(),
-                neolog_core::style::Matcher::Regex(regex) => format!("/{}/", regex.as_str()),
-            };
-            out.push_str(&format!("# {} · {} · {}\n", rule.label, scope, matcher));
-        }
-        out
-    }
-
-    fn export_rows(&self, view: ViewId) -> Vec<export::ExportRow> {
-        let mut rows = Vec::with_capacity(self.session.visible_len(view));
-        for row in 0..self.session.visible_len(view) {
-            let Some(lr) = self.session.line_ref(view, row) else {
-                continue;
-            };
-            let text: &str = &self.session.line_text(lr);
-            let plugin = self.session.plugin_for(lr.doc);
-            rows.push(export::ExportRow {
-                file: self
-                    .session
-                    .doc(lr.doc)
-                    .map(|doc| doc.short_name())
-                    .unwrap_or_default(),
-                line: lr.line as usize + 1,
-                timestamp_ns: self.session.line_time(lr),
-                level: plugin
-                    .severity(text)
-                    .map(|severity| severity.label().to_string())
-                    .unwrap_or_default(),
-                module: plugin
-                    .module(text)
-                    .map(str::trim)
-                    .filter(|module| !module.is_empty())
-                    .unwrap_or_default()
-                    .to_string(),
-                message: text.to_string(),
-            });
-        }
-        rows
+        self.queue_export(view, format, path);
     }
 
     fn save_preset(&mut self) {

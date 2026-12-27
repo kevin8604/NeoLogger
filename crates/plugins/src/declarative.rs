@@ -10,6 +10,7 @@ use serde::Deserialize;
 /// A plugin described by JSON. Loaded from `<config>/plugins/*.json` at startup,
 /// so a new log format needs no recompilation.
 pub struct DeclarativePlugin {
+    version: u64,
     id: String,
     name: String,
     sniff: Vec<String>,
@@ -114,10 +115,10 @@ impl DeclarativePlugin {
     pub fn from_json(text: &str) -> Result<Self, String> {
         let config: PluginConfig =
             serde_json::from_str(text).map_err(|error| format!("JSON 解析失败: {error}"))?;
-        Self::from_config(config)
+        Self::from_config(config, text)
     }
 
-    fn from_config(config: PluginConfig) -> Result<Self, String> {
+    fn from_config(config: PluginConfig, text: &str) -> Result<Self, String> {
         if config.id.trim().is_empty() || config.name.trim().is_empty() {
             return Err("id 和 name 不能为空".to_string());
         }
@@ -181,6 +182,12 @@ impl DeclarativePlugin {
             ));
         }
         Ok(Self {
+            version: {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                text.hash(&mut h);
+                h.finish()
+            },
             id: config.id,
             name: config.name,
             sniff: config.sniff,
@@ -216,6 +223,9 @@ fn prefix_gap(text: &str) -> bool {
 }
 
 impl LogPlugin for DeclarativePlugin {
+    fn index_version(&self) -> Option<u64> {
+        Some(self.version)
+    }
     fn id(&self) -> &str {
         &self.id
     }
