@@ -23,7 +23,7 @@
 ```
 neo_log/
 ├── crates/core       neolog-core    纯逻辑库：文档、时间、合并、过滤、样式、会话、视图树、位图、快照
-├── crates/plugins    neolog-plugins 内置插件：MCAP / Generic / ROS 2 / Python logging / JSON Lines + JSON 声明式插件
+├── crates/plugins    neolog-plugins 内置插件：MCAP / Syslog / Generic / ROS 2 / Python logging / JSON Lines + JSON 声明式插件
 ├── crates/app        neolog-app     egui 桌面应用（bin: NeoLogger）
 └── examples/plugins  动态插件 JSON 示例
 ```
@@ -41,7 +41,7 @@ neo_log/
 └───────────────────────────────┬─────────────────────────────────────────┘
                                 │ Session API
 ┌───────────────────────────────▼─────────────────────────────────────────┐
-│ crates/plugins：McapPlugin · GenericPlugin · Ros2Plugin · PythonLogPlugin│
+│ crates/plugins：McapPlugin · SyslogPlugin · GenericPlugin · Ros2Plugin · PythonLogPlugin│
 │                 JsonLinesPlugin · DeclarativePlugin（JSON，运行时加载）  │
 └───────────────────────────────┬─────────────────────────────────────────┘
                                 │ LogPlugin trait
@@ -269,20 +269,22 @@ Enter / F3 → cursor 前进（越界回绕），Shift+F3 → 后退
 
 扫描 `O(N_v)` 只在 key 变化时发生；滚动帧零成本。把命中保存为可见行号使 bitmap 过滤视图下无需再反查父行。全词匹配走 `Needle::any_match`（带谓词、找到即停、无临时分配），整词搜索不会因每行构造 Vec 而变慢。非法正则在查找栏内联报错，不写入命中缓存。
 
-全局搜索（`Ctrl+Shift+F`）复用同一 `find_input` 与选项，但扫描对象是**物理文档**而非视图：
+全局搜索（`Ctrl+Shift+F`）复用查找选项，后台将 `find:` 和 `order:` 组成可持久化的过滤表达式。`Session::search_view` 以所选文件作为合并根，时间顺序沿用多路归并，文件顺序按原行排列，级别顺序按事件首行稳定分桶。结果复用位图、虚拟滚动、上下文、导出和子视图。时间有序的尾部追加可以增量更新，文件或级别排序的追加会重建受影响的树。双击通过 LineRef 回到原文。
 
-```
-Enter / 点击“搜索”
-  → SearchMatcher::build → 扫描 session.docs()（文件顺序，非时间合并）
-  → 每条命中存 GlobalHit { doc, line }，上限 5000 条，超出置 truncated
-  → 结果面板 ScrollArea::show_rows 虚拟化：文件名 + 行号 + 时间 + 命中附近片段
-点击结果
-  → 优先选该文档未过滤的根视图（Base::Doc 且 filters 为空，row == line）
-  → 否则在根视图中按 LineRef 反查行号；都没有则新建文档视图
-  → set_active_path + selected + Scroll::Row，状态栏提示
-```
+**时间与 Syslog** 解析器通过 `LogPlugin::index_at` 接收前一事件时间和时区，首次加载和追加共用跨年逻辑。`raw_time_at` 返回解析时间，`time_at` 再叠加文档的纳秒校正量。时间校准只重算依赖该文档的视图。Ctrl+G 对有序视图二分查找，对乱序视图比较实际时间差。
 
-结果缓存记录扫描时的 `revision`；文档重载/收藏变化后标为“基于旧版本”，按 Enter 重扫。单次扫描 `O(N_全部)` 只在显式搜索时发生，因此逐键输入不会触发全库扫描。
+**跟随与快照** `app/monitor.rs` 按来源文档统计新增事件，自动暂停只影响滚动。后台快照复制可见行、事件边界与时间，临时根及子树从会话中排除。快照占用与复制内容线性相关的内存，关闭标签可释放。
+
+**模板分析** `app/patterns.rs` 用透明子视图 `templates:` 复用现有行集。后台按事件头聚合，比较当前窗口和上一等长窗口。派生匹配和排除条件共用 `log.template` 规范化逻辑，续行通过所属事件首行判断。
+
+#### 故障分析与跨源联动
+
+- [cases.rs](crates/app/src/app/cases.rs) 通过时间范围表达式和现有合并视图提取故障时段。模板对比复用事件模板函数。调用链在窗口内建立 ID 到事件的倒排表，以队列遍历共现 ID。对比与规则清单在后台生成，使用临时只读文档和物理行链接，跳转前验证源行内容。
+- 实时规则按分组保存窗口队列。前次可见行全部保留时只处理追加部分，遇到重写、重排或过滤条件变化则按当前视图重建。静态检查以最后的可见时间戳为准，实时检查另计无新增时经过的时间。
+- [linked.rs](crates/app/src/app/linked.rs) 根据录制时间关联选中日志和指定 MCAP 节点、Topic。后台读取最近两条采样和选中字段的窗口数据，反向跳转复用 Ctrl+G 最近时间定位。关闭面板释放缓存。
+- [spaces.rs](crates/app/src/app/spaces.rs) 保留默认 session.json，独立工作区使用 workspaces/ws-名称.json。后台恢复成功后切换 current.txt 指针。异常规则保存在可选的 anomaly_rules 字段。
+- [archive.rs](crates/core/src/source/archive.rs) 流式解压到匿名临时文件，再使用普通文本读取路径。ZIP 成员名随会话记录，成员名不参与构造磁盘解压路径。
+- [report.rs](crates/app/src/app/report.rs) 使用暂存导出机制写入 HTML，文本经过转义，曲线为内嵌 SVG，不依赖外部脚本或网络。
 
 ### 4.10 统计窗口（级别/模块/直方图/间隙）
 
@@ -531,7 +533,7 @@ pub trait LogPlugin: Send + Sync {
 | 重算子树 | `O(Σ N_i)` | 自顶向下；未变化的父行不重新匹配 |
 | 每帧渲染 | `O(可视行)` | `show_rows` 只构建约 50 行；样式/装饰/查找 span 与 galley 命中 `RowCache`，首帧后才解析 |
 | 查找扫描 | `O(N_v)` | 仅 `(视图, rows_rev, 查询, 选项)` 变化时；滚动与导航为 `O(1)` |
-| 全局搜索 | `O(N_全部)` | 仅显式搜索时扫描全部文档，单个结果集上限 5000 条 |
+| 全局搜索 | `O(N_全部)` | 所选文档扫描和位图，时间合并另需多路归并 |
 | 折叠分组 | `O(N_v)` | 仅 `(视图, rows_rev)` 变化时；滚动为 `O(可视条目)` |
 | 列宽采样 | `O(min(N_v, 1500))` | 仅 `(视图, rows_rev)` 变化时；滚动为 `O(可视行 × 4 格)` |
 | 统计计算 | `O(N_v)` | 仅在面板打开且 key 变化时；直方图桶数 ≤ 240 |
@@ -578,7 +580,7 @@ pub trait LogPlugin: Send + Sync {
 7. **会话恢复** 缺文件保留路径和占位，其他文件与视图可以继续使用。
 8. **查找与折叠是渲染层能力**：命中行与折叠组都不修改视图树，因此不改变书签/规则锚点，也不产生多余标签；代价是查找/折叠缓存需要监听 `rows_rev` 并重建，且折叠只合并相邻同模板行。
 9. **`time:` 默认按时刻**：直方图点击与不带日期的 `time:` 过滤共用「一天中的时刻」，起点晚于终点表示跨午夜；带日期的区间按绝对时间匹配。
-10. **全局搜索扫文档而非视图**：结果是物理文件中的命中，不受当前过滤影响，点击后切到该文件的未过滤视图；代价是结果按文件顺序而非时间排列，且单次上限 5000 条。
+10. **全局搜索** 从所选物理文档创建独立结果树，按时间、文件或级别排序，支持跟随和全量导出。
 11. **列视图由插件切分而非固定正则**：每种格式的前缀规则本就写在插件里，列视图复用同一份解析，避免 UI 与插件对“模块从哪开始”给出两种答案；代价是无前缀的续行只能落在消息列，声明式插件对字段顺序有要求。
 12. **MCAP 用 Chunk 索引接进现有视图树**：过滤、书签、合并和子标签仍是同一套视图。索引记下时间和偏移，行文本按需格式化，属性历史不写回原文档，跟随只解析新增记录。健康摘要、Topic 组合预设、载荷检查与当前视图导出都复用这条路径；预览截断而不改写载荷，另保全量。通用 protobuf / ROS 类型系统不在这条路径上，未知载荷只留摘要。
 

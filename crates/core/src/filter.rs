@@ -4,6 +4,7 @@ use crate::matcher::{regex_prefilter, Needle, RegexPrefilter};
 use crate::plugin::{LogPlugin, Severity};
 
 pub struct MatchCtx<'a> {
+    pub event_head: Option<&'a str>,
     pub text: &'a str,
     pub plugin: &'a dyn LogPlugin,
     pub time: i64,
@@ -162,6 +163,9 @@ impl Filter {
             Filter::Bookmarked => cx.bookmarked,
             Filter::Highlighted => cx.highlighted,
             Filter::Search(_, matcher) => matcher.is_match(cx.text),
+            Filter::Exact(k, v) if k == "log.template" => {
+                log_template(cx.plugin, cx.event_head.unwrap_or(cx.text)) == *v
+            }
             Filter::Exact(k, v) => {
                 crate::correlate::inspector_field(cx.plugin, cx.text, k).as_ref() == Some(v)
             }
@@ -240,6 +244,15 @@ pub enum Expr {
 }
 
 impl Expr {
+    pub(crate) fn uses_template(&self) -> bool {
+        match self {
+            Self::True => false,
+            Self::And(children) | Self::Or(children) => children.iter().any(Self::uses_template),
+            Self::Not(inner) => inner.uses_template(),
+            Self::Atom(Filter::Exact(k, _)) => k == "log.template",
+            _ => false,
+        }
+    }
     /// Only predicates whose meaning is identical on the ordinary index.
     /// Field lookups and highlighting still go through the original plugin.
     pub(crate) fn metadata_only(&self) -> bool {
@@ -290,15 +303,25 @@ impl Expr {
 /// Hits also keep the rest of their multi-line event; that expansion lives in the session.
 #[derive(Debug, Clone)]
 pub struct Query {
+    pub order: Option<SearchOrder>,
+    pub all_files: bool,
     pub expr: Expr,
     pub around: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchOrder {
+    Time,
+    File,
+    Level,
+}
 impl Query {
     pub fn all() -> Self {
         Self {
             expr: Expr::True,
             around: 0,
+            order: None,
+            all_files: false,
         }
     }
 
@@ -389,8 +412,11 @@ fn split_directives(query: &str) -> Result<(String, String), String> {
             return;
         }
         let term = std::mem::take(token);
-        let directive =
-            term.starts_with("around:") || term.starts_with("context:") || term.starts_with("ctx:");
+        let directive = term == "scope:all"
+            || term.starts_with("order:")
+            || term.starts_with("around:")
+            || term.starts_with("context:")
+            || term.starts_with("ctx:");
         let dest = if directive {
             &mut *directives
         } else {
@@ -456,11 +482,29 @@ fn unwrap_negation(body: &str) -> Option<String> {
 }
 
 pub fn parse_query(query: &str) -> Result<Query, String> {
+    if query.trim() == "templates:" {
+        return Ok(Query::all());
+    }
     let tokens = tokenize(query)?;
     let mut around = 0usize;
+    let mut order = None;
+    let mut all_files = false;
     let mut filtered = Vec::new();
     for token in tokens {
         if let Tok::Term(term) = &token {
+            if term == "scope:all" {
+                all_files = true;
+                continue;
+            }
+            if let Some(mode) = term.strip_prefix("order:") {
+                order = Some(match mode {
+                    "time" => SearchOrder::Time,
+                    "level" => SearchOrder::Level,
+                    "file" => SearchOrder::File,
+                    _ => return Err("排序支持 time / level / file".into()),
+                });
+                continue;
+            }
             if let Some(rest) = term
                 .strip_prefix("around:")
                 .or_else(|| term.strip_prefix("context:"))
@@ -477,6 +521,8 @@ pub fn parse_query(query: &str) -> Result<Query, String> {
     if filtered.is_empty() {
         return Ok(Query {
             expr: Expr::True,
+            order,
+            all_files,
             around,
         });
     }
@@ -488,7 +534,12 @@ pub fn parse_query(query: &str) -> Result<Query, String> {
     if parser.pos != parser.tokens.len() {
         return Err("过滤表达式有多余内容".to_string());
     }
-    Ok(Query { expr, around })
+    Ok(Query {
+        expr,
+        around,
+        order,
+        all_files,
+    })
 }
 
 struct Parser {
@@ -611,6 +662,11 @@ pub fn search_term(text: &str, opts: crate::matcher::SearchOptions) -> String {
     format!("\"find:{flags}:{}\"", encode(text))
 }
 fn parse_positive(term: &str) -> Result<Filter, String> {
+    if let Some((key, value)) = term.split_once(':') {
+        if matches!(key, "host" | "process" | "pid" | "facility") {
+            return parse_positive(&format!("field:{key}={value}"));
+        }
+    }
     if term == "hl:" {
         return Ok(Filter::Highlighted);
     }
@@ -992,6 +1048,24 @@ fn push_term(tokens: &mut Vec<Tok>, current: &mut String) {
     }
 }
 
+/// Group by event header. Preserve words and units while normalizing variable identifiers.
+pub fn log_template(plugin: &dyn crate::plugin::LogPlugin, line: &str) -> String {
+    static VARIABLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+        r"(?i)\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\b0x[0-9a-f]+|\b[0-9a-f]{12,}\b|\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b|[-+]?[0-9]+(?:\.[0-9]+)?(?:e[-+]?[0-9]+)?"
+    ).unwrap()
+    });
+    let message = if plugin.id() == "syslog" {
+        plugin.field(line, "message")
+    } else {
+        None
+    };
+    let body = message
+        .as_deref()
+        .unwrap_or_else(|| &line[crate::time::timestamp_prefix_end(line).unwrap_or(0)..]);
+    VARIABLE.replace_all(body.trim(), "<*>").into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -999,6 +1073,7 @@ mod tests {
 
     fn ctx<'a>(text: &'a str, plugin: &'a dyn LogPlugin, bookmarked: bool) -> MatchCtx<'a> {
         MatchCtx {
+            event_head: None,
             text,
             plugin,
             time: 0,
@@ -1282,6 +1357,7 @@ mod tests {
         let filters = parse_query("time:10:00:00..10:05:00").unwrap();
         let day = 1_793_404_800_000_000_000;
         assert!(filters.matches(&MatchCtx {
+            event_head: None,
             text: "x",
             plugin: &plugin,
             time: day + 10 * 3_600_000_000_000,
@@ -1289,6 +1365,7 @@ mod tests {
             bookmarked: false,
         }));
         assert!(!filters.matches(&MatchCtx {
+            event_head: None,
             text: "x",
             plugin: &plugin,
             time: day + 10 * 3_600_000_000_000 + 5 * 60_000_000_000,
@@ -1297,6 +1374,7 @@ mod tests {
         }));
         let wrap = parse_query("time:23:00:00..01:00:00").unwrap();
         assert!(wrap.matches(&MatchCtx {
+            event_head: None,
             text: "x",
             plugin: &plugin,
             time: day + 23 * 3_600_000_000_000,
@@ -1304,6 +1382,7 @@ mod tests {
             bookmarked: false,
         }));
         assert!(wrap.matches(&MatchCtx {
+            event_head: None,
             text: "x",
             plugin: &plugin,
             time: day + 30 * 60_000_000_000,
@@ -1311,6 +1390,7 @@ mod tests {
             bookmarked: false,
         }));
         assert!(!wrap.matches(&MatchCtx {
+            event_head: None,
             text: "x",
             plugin: &plugin,
             time: day + 12 * 3_600_000_000_000,
@@ -1321,6 +1401,7 @@ mod tests {
         let start = crate::time::parse_instant("2026-10-31T08:30:00").unwrap();
         let outside = crate::time::parse_instant("2026-10-31T10:00:00").unwrap();
         assert!(absolute.matches(&MatchCtx {
+            event_head: None,
             text: "x",
             plugin: &plugin,
             time: start,
@@ -1328,6 +1409,7 @@ mod tests {
             bookmarked: false,
         }));
         assert!(!absolute.matches(&MatchCtx {
+            event_head: None,
             text: "x",
             plugin: &plugin,
             time: outside,

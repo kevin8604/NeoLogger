@@ -244,6 +244,17 @@ pub trait LogPlugin: Send + Sync {
         )
     }
 
+    /// Context for formats with yearless or local wall-clock timestamps.
+    fn index_at<'a>(
+        &self,
+        line: &'a str,
+        day: i64,
+        _previous: Option<i64>,
+        _zone_minutes: i32,
+    ) -> (Option<i64>, Option<Severity>, Option<&'a str>) {
+        self.index_fields(line, day)
+    }
+
     fn id(&self) -> &str;
     fn name(&self) -> &str;
 

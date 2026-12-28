@@ -48,6 +48,21 @@ fn fields(s: &Session, lr: LineRef, details: bool) -> Fields {
     let line = s.line_text(lr);
     let p = s.plugin_for(lr.doc);
     let mut fields = Fields::new();
+    if p.id() == "syslog" {
+        for key in [
+            "host",
+            "process",
+            "pid",
+            "facility",
+            "msgid",
+            "timestamp",
+            "message",
+        ] {
+            if let Some(value) = p.field(&line, key) {
+                fields.insert(key.into(), value);
+            }
+        }
+    }
     if let Some(level) = p.severity(&line) {
         fields.insert("@level".into(), level.label().into());
     }

@@ -1,3 +1,5 @@
+mod syslog;
+pub use syslog::SyslogPlugin;
 mod declarative;
 mod generic;
 mod jsonl;
@@ -22,6 +24,7 @@ pub fn builtin_plugins() -> Vec<Arc<dyn LogPlugin>> {
         Arc::new(Ros2Plugin),
         Arc::new(PythonLogPlugin),
         Arc::new(JsonLinesPlugin),
+        Arc::new(SyslogPlugin),
         Arc::new(GenericPlugin),
     ]
 }

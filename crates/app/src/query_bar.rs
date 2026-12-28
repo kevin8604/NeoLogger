@@ -172,6 +172,7 @@ impl Bar {
             let text = s.line_text(lr);
             total += 1;
             hits += usize::from(q.matches(&MatchCtx {
+                event_head: None,
                 text: &text,
                 plugin: s.plugin_for(lr.doc),
                 time: s.line_time(lr).unwrap_or(0),

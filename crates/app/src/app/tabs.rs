@@ -14,6 +14,7 @@ pub(super) enum Action {
     Select(ViewId),
     Exact(ViewId),
     New(ViewId),
+    Sort(ViewId, &'static str),
     Rename(ViewId),
     Duplicate(ViewId),
     Pin(ViewId),
@@ -140,6 +141,15 @@ impl NeoLogApp {
                 }
             }
             Action::Exact(id) => self.set_active_path(self.session.view_path(id)),
+            Action::Sort(id, mode) => {
+                if let Some((q, _)) = self
+                    .session
+                    .view(id)
+                    .and_then(|v| v.query.rsplit_once(" order:"))
+                {
+                    self.start_edit(Edit::Replace(id, format!("{q} order:{mode}")));
+                }
+            }
             Action::New(parent) => {
                 self.set_active_path(self.session.view_path(parent));
                 self.filter_input.clear();
@@ -247,6 +257,26 @@ impl NeoLogApp {
 
 fn menu(ui: &mut Ui, s: &Session, id: ViewId, action: &mut Option<Action>) {
     let Some(node) = s.view(id) else { return };
+    if node.filters.order.is_some()
+        && matches!(node.base, Base::Merged(_))
+        && matches!(
+            node.query.rsplit_once(" order:"),
+            Some((_, "file" | "time" | "level"))
+        )
+    {
+        ui.menu_button("结果排序", |ui| {
+            for (label, mode) in [("按时间", "time"), ("按文件", "file"), ("按级别", "level")]
+            {
+                if ui
+                    .selectable_label(node.query.ends_with(mode), label)
+                    .clicked()
+                {
+                    *action = Some(Action::Sort(id, mode));
+                    ui.close_menu();
+                }
+            }
+        });
+    }
     let mut item = |ui: &mut Ui, icon, label, cmd| {
         if menu_item(ui, icon, label, None, true) {
             *action = Some(cmd)

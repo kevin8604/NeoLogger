@@ -462,6 +462,7 @@ mod tests {
                         &s,
                         v,
                         Options {
+                            result_links: false,
                             prefs: &mut prefs,
                             selected: None,
                             scroll: None,

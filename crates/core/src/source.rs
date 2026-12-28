@@ -1,3 +1,4 @@
+mod archive;
 mod blocks;
 mod compact;
 mod disk;
@@ -105,9 +106,11 @@ impl Text {
 pub struct LogDoc {
     pub id: DocId,
     pub path: PathBuf,
+    pub archive_member: Option<String>,
     text: Text,
     starts: Arc<Offsets>,
     times: Arc<Times>,
+    sorted: std::sync::OnceLock<bool>,
     fields: Arc<Fields>,
     blocks: Arc<Blocks>,
     disk: Option<disk::Identity>,
@@ -120,6 +123,8 @@ pub struct LogDoc {
     first_owned: Option<usize>,
     pub plugin_id: String,
     pub day_base: i64,
+    pub offset_ns: i64,
+    pub zone_minutes: i32,
     pub encoding: TextEncoding,
     pub missing: bool,
     /// When set, reloads use buffered reads without a mapping so another process
@@ -170,12 +175,31 @@ impl LogDoc {
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<Self> {
         let path = path.into();
-        let mut file = File::open(&path)?;
+        if Self::compressed(&path) {
+            return Self::open_member(id, &path, None, forced, progress);
+        }
+        let file = File::open(&path)?;
+        Self::from_file(id, path, file, forced, progress, false)
+    }
+    fn from_file(
+        id: DocId,
+        path: PathBuf,
+        mut file: File,
+        forced: Option<TextEncoding>,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+        archive: bool,
+    ) -> io::Result<Self> {
         if file.metadata()?.len() >= 8 {
             let mut magic = [0u8; 8];
             file.read_exact(&mut magic)?;
             file.seek(SeekFrom::Start(0))?;
             if mcap::is_mcap(&magic) {
+                if archive {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "压缩归档仅支持文本日志",
+                    ));
+                }
                 return doc_from_mcap(id, path, file, progress);
             }
         }
@@ -197,7 +221,9 @@ impl LogDoc {
         doc.utf16 = utf16;
         doc.raw_len = map.len() as u64;
         doc.tail_start = tail_offset(&map, utf16) as u64;
-        doc.disk = disk::Identity::new(&doc, &file).map(|k| k.with_crc(crc32fast::hash(&map)));
+        if !archive {
+            doc.disk = disk::Identity::new(&doc, &file).map(|k| k.with_crc(crc32fast::hash(&map)));
+        }
         let direct = encoding == TextEncoding::Utf8
             && utf16.is_none()
             && ((forced.is_none() && skip == 0) || std::str::from_utf8(&map).is_ok());
@@ -244,9 +270,11 @@ impl LogDoc {
         Self {
             id,
             path,
+            archive_member: None,
             text,
             starts,
             times: Arc::default(),
+            sorted: Default::default(),
             fields: Arc::default(),
             blocks: Arc::default(),
             disk: None,
@@ -258,6 +286,8 @@ impl LogDoc {
             first_owned: None,
             plugin_id: "plain".to_string(),
             day_base: crate::time::local_day_base(),
+            offset_ns: 0,
+            zone_minutes: 0,
             encoding,
             missing,
             unmapped: false,
@@ -317,9 +347,18 @@ impl LogDoc {
         let decoded = blocks::decode(&raw[skip..], self.encoding, utf16);
         let mut fields = Vec::new();
         let mut stamps = Vec::new();
+        let mut previous = self
+            .completed()
+            .checked_sub(1)
+            .and_then(|i| self.raw_time_at(i));
         for line in decoded.split_terminator('\n') {
-            let (stamp, level, module) =
-                plugin.index_fields(line.trim_end_matches('\r'), self.day_base);
+            let (stamp, level, module) = plugin.index_at(
+                line.trim_end_matches('\r'),
+                self.day_base,
+                previous,
+                self.zone_minutes,
+            );
+            previous = stamp.or(previous);
             stamps.push(stamp);
             fields.push((level, module.map(str::to_owned)));
         }
@@ -365,7 +404,7 @@ impl LogDoc {
             && patch
                 .stamps
                 .first()
-                .is_some_and(|ts| ts.unwrap_or(0) > last)
+                .is_some_and(|ts| ts.map(|t| t.saturating_add(self.offset_ns)).unwrap_or(0) > last)
             && patch.stamps.iter().flatten().is_sorted()
     }
 
@@ -398,6 +437,7 @@ impl LogDoc {
         }
         let events = Arc::make_mut(&mut self.events);
         events.reset_tail(changed, n);
+        self.sorted.take();
         let times = Arc::make_mut(&mut self.times);
         times.truncate(changed);
         self.first_owned = self.first_owned.filter(|&i| i < changed);
@@ -444,8 +484,11 @@ impl LogDoc {
 
     /// Physical order stays unchanged in a single-file view. Only an
     /// out-of-order source needs a permutation during timeline construction.
+    pub fn time_sorted(&self) -> bool {
+        self.bag.is_some() || *self.sorted.get_or_init(|| self.times.iter().is_sorted())
+    }
     pub(crate) fn merge_order(&self) -> Option<Vec<u32>> {
-        if self.bag.is_some() || self.times.iter().is_sorted() {
+        if self.time_sorted() {
             return None;
         }
         let mut lines = (0..self.len() as u32).collect::<Vec<_>>();
@@ -593,6 +636,17 @@ impl LogDoc {
     }
 
     pub fn short_name(&self) -> String {
+        if let Some(name) = self.archive_member.as_ref().filter(|_| {
+            self.path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        }) {
+            return format!(
+                "{} · {}",
+                self.path.file_name().unwrap_or_default().to_string_lossy(),
+                name.replace(['\r', '\n'], " ")
+            );
+        }
         self.path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -605,7 +659,11 @@ impl LogDoc {
         mut progress: impl FnMut(usize, usize) -> bool,
     ) -> bool {
         let n = self.len();
-        let version = p.index_version();
+        // Raw timestamps depend on the zone of wall-clock inputs. A manual
+        // calibration is applied on read and does not invalidate this cache.
+        let version = p
+            .index_version()
+            .map(|v| v ^ (u64::from(self.zone_minutes as u32) << 32));
         let start = self
             .indexed
             .as_ref()
@@ -631,11 +689,17 @@ impl LogDoc {
             events.reset_tail(begin, n);
             self.indexed = None;
         }
+        let mut previous = begin
+            .checked_sub(1)
+            .and_then(|i| times.get(i))
+            .filter(|&t| t != crate::time::UNKNOWN);
         let mut index = |i: usize, line: &str| {
             if (i - begin).is_multiple_of(2048) && !progress(i, n) {
                 return false;
             }
-            let (stamp, level, module) = p.index_fields(line, self.day_base);
+            let (stamp, level, module) =
+                p.index_at(line, self.day_base, previous, self.zone_minutes);
+            previous = stamp.or(previous);
             fields.push(level, module);
             record(&mut times, &mut events, &mut first, i, stamp);
             true
@@ -656,6 +720,7 @@ impl LogDoc {
         events.finish_from(begin);
         self.events = Arc::new(events);
         self.first_owned = first;
+        self.sorted.take();
         self.times = Arc::new(times);
         self.fields = Arc::new(fields);
         self.plugin_id = p.id().into();
@@ -672,6 +737,7 @@ impl LogDoc {
         for t in times {
             data.push(t)
         }
+        self.sorted.take();
         self.times = Arc::new(data);
         self.indexed = None;
     }
@@ -712,6 +778,10 @@ impl LogDoc {
     }
 
     pub fn time_at(&self, line: usize) -> Option<i64> {
+        self.raw_time_at(line)
+            .map(|t| t.saturating_add(self.offset_ns))
+    }
+    pub fn raw_time_at(&self, line: usize) -> Option<i64> {
         if let Some(bag) = &self.bag {
             return (line < bag.len()).then(|| bag.clock(line));
         }

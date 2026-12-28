@@ -45,6 +45,7 @@ fn scroll_area(
 }
 
 pub struct Options<'a> {
+    pub result_links: bool,
     pub prefs: &'a mut Preferences,
     pub selected: Option<LineRef>,
     pub scroll: Option<Scroll>,
@@ -221,12 +222,15 @@ pub struct Response {
     pub bottom: bool,
     pub retry_end: bool,
     pub filtered: bool,
+    search_result: bool,
 }
 
 /// Row commands offered by the log context menu. The view only describes the
 /// intent; the app owns clipboard, filters and highlight rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowAction {
+    Case(crate::app::cases::Tool, LineRef),
+    Calibrate(LineRef),
     Note(LineRef),
     Anchor(LineRef, usize),
     Measure,
@@ -947,6 +951,12 @@ pub fn show(
 
     let mut out = Response {
         filtered: context.filtered,
+        search_result: opts.result_links
+            || session
+                .view_path(view)
+                .first()
+                .and_then(|&v| session.view(v))
+                .is_some_and(|v| v.filters.order.is_some()),
         selected: opts.selected,
         selection: opts.selection,
         ..Default::default()
@@ -1223,9 +1233,9 @@ fn gutter(
         }
     }
     if resp.double_clicked()
-        && resp
-            .interact_pointer_pos()
-            .is_some_and(|pos| pos.x >= rect.left() + 22. && pos.x < rect.left() + width)
+        && resp.interact_pointer_pos().is_some_and(|pos| {
+            pos.x >= rect.left() + 22. && (out.search_result || pos.x < rect.left() + width)
+        })
     {
         out.action = Some(RowAction::Original(lr));
         return true;
@@ -1326,7 +1336,27 @@ fn row_context_menu(
             out.action = Some(RowAction::Note(lr));
             ui.close_menu();
         }
+        ui.menu_button("故障分析", |ui| {
+            use crate::app::cases::Tool;
+            for (label, tool) in [
+                ("提取所有文件前后日志    Ctrl+Shift+I", Tool::Window),
+                ("与正常视图对比", Tool::Compare),
+                ("调用链与耗时    Ctrl+Shift+J", Tool::Trace),
+                ("联动 MCAP 属性与曲线    Ctrl+Shift+M", Tool::Link),
+                ("组合异常规则", Tool::Rules),
+                ("导出排障报告", Tool::Report),
+            ] {
+                if ui.button(label).clicked() {
+                    out.action = Some(RowAction::Case(tool, lr));
+                    ui.close_menu()
+                }
+            }
+        });
         ui.menu_button("时间测量", |ui| {
+            if ui.button("文件时间校准…").clicked() {
+                out.action = Some(RowAction::Calibrate(lr));
+                ui.close_menu();
+            }
             for (i, name) in ["设为起点 A", "设为终点 B"].iter().enumerate() {
                 if ui
                     .add_enabled(session.line_time(lr).is_some(), egui::Button::new(*name))
@@ -2820,6 +2850,7 @@ mod reading_tests {
                             &s,
                             child,
                             Options {
+                                result_links: false,
                                 prefs: &mut prefs,
                                 selected: None,
                                 scroll: None,

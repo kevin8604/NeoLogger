@@ -201,6 +201,9 @@ impl LogDoc {
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<Self> {
         let path = path.into();
+        if Self::compressed(&path) {
+            return Self::open_member(id, &path, None, forced, progress);
+        }
         let mut file = File::open(&path)?;
         let size =
             usize::try_from(file.metadata()?.len()).map_err(|_| io::ErrorKind::InvalidData)?;

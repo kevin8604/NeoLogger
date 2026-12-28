@@ -1,4 +1,11 @@
+mod analysis;
 mod background;
+pub(crate) mod cases;
+mod linked;
+mod monitor;
+mod patterns;
+mod report;
+mod spaces;
 mod tabs;
 use background::Edit;
 mod text_tools;
@@ -54,6 +61,12 @@ pub struct NeoLogApp {
     status: String,
     open_requested: bool,
     follow: bool,
+    monitor: monitor::Monitor,
+    patterns: patterns::Patterns,
+    cases: cases::Cases,
+    link: linked::Linked,
+    spaces: spaces::Spaces,
+    report: Option<crate::jobs::Job<Result<PathBuf, String>>>,
     tail: crate::ordinary::Follow,
     focus_reading: bool,
     workbench: crate::text_workbench::Workbench,
@@ -110,7 +123,7 @@ pub struct NeoLogApp {
     goto_focus: bool,
     global_open: bool,
     global_focus: bool,
-    global_cache: Option<GlobalCache>,
+    analysis: analysis::Analysis,
     global_error: Option<String>,
     stats_open: bool,
     stats_cache: stats::StatsCache,
@@ -168,21 +181,6 @@ struct FindCache {
     error: Option<String>,
     matches: neolog_core::RowSet,
     cursor: Option<usize>,
-}
-
-#[derive(Clone, Copy)]
-struct GlobalHit {
-    doc: DocId,
-    line: u32,
-}
-
-struct GlobalCache {
-    options: SearchOptions,
-    query: String,
-    revision: u64,
-    matcher: SearchMatcher,
-    hits: Vec<GlobalHit>,
-    truncated: bool,
 }
 
 /// First bytes hashed for change detection: catches in-place rewrites that keep
@@ -359,11 +357,14 @@ impl NeoLogApp {
         let mut status = String::new();
         let mut restored = false;
         let mut restoring = None;
-        let mut snapshot = config::load_session();
+        let current = config::active_workspace();
+        let mut snapshot = config::load_snapshot(&config::workspace_path(&current));
+        let mut anomalies = Vec::new();
         let mut inspectors = Default::default();
         let mut navigation = navigation::History::default();
         let mut leaves = HashMap::new();
         if let Ok(Some(saved)) = &mut snapshot {
+            anomalies = serde_json::from_value(saved.anomaly_rules.take()).unwrap_or_default();
             inspectors = std::mem::take(&mut saved.mcap_panels);
             navigation.load(std::mem::take(&mut saved.positions));
             leaves.extend(std::mem::take(&mut saved.leaves));
@@ -406,7 +407,9 @@ impl NeoLogApp {
                         status.push_str(&format!(" · {} 个文件不可用", report.missing));
                     }
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    restored = true;
+                }
                 Err(error) => status = format!("会话恢复失败: {error}"),
             },
             Ok(None) => {}
@@ -430,6 +433,8 @@ impl NeoLogApp {
         }
 
         let mut app = Self::with_session(session, active, ui_prefs, config::load_user());
+        app.spaces.current = current;
+        app.cases.rules = anomalies;
         app.snapshots.restored = inspectors;
         app.restoring = restoring;
         app.navigation = navigation;
@@ -487,6 +492,12 @@ impl NeoLogApp {
             status: Default::default(),
             open_requested: false,
             follow: false,
+            monitor: Default::default(),
+            patterns: Default::default(),
+            cases: Default::default(),
+            link: Default::default(),
+            spaces: Default::default(),
+            report: None,
             tail: Default::default(),
             focus_reading: false,
             workbench: Default::default(),
@@ -530,7 +541,7 @@ impl NeoLogApp {
             preset_open: false,
             preset_name: String::new(),
             dir_pop: None,
-            dir_glob: "*.log,*.txt,*.out,*.err,*.jsonl,*.log.*,*.mcap".to_string(),
+            dir_glob: "*.log,*.txt,*.out,*.err,*.jsonl,*.log.*,*.mcap,*.zip,*.gz,*.zst".to_string(),
             watched: Vec::new(),
             watcher: None,
             wrap: false,
@@ -552,7 +563,7 @@ impl NeoLogApp {
             goto_focus: false,
             global_open: false,
             global_focus: false,
-            global_cache: None,
+            analysis: Default::default(),
             global_error: None,
             stats_open: ui_prefs.stats_open.unwrap_or(false),
             stats_cache: stats::StatsCache::default(),
@@ -637,7 +648,11 @@ impl NeoLogApp {
                 .session
                 .docs()
                 .iter()
-                .filter(|d| !d.ephemeral)
+                .filter(|d| {
+                    !d.ephemeral
+                        && d.archive_member.is_none()
+                        && !self.monitor.ignored.contains(&d.id)
+                })
                 .map(|d| {
                     (
                         d.clone(),
@@ -792,7 +807,15 @@ impl NeoLogApp {
             }
         }
         if changed {
-            if !self.tail.paused {
+            self.monitor
+                .record(&self.session, &starts, &mut self.tail.paused);
+            let affected = self.active.last().is_some_and(|&v| {
+                self.session
+                    .view_docs(v)
+                    .iter()
+                    .any(|d| starts.contains_key(d))
+            });
+            if affected && !self.tail.paused {
                 self.selection = None;
             }
             if let Some(line) = self.selected {
@@ -815,7 +838,7 @@ impl NeoLogApp {
                         &starts,
                     );
                 }
-            } else {
+            } else if affected {
                 self.pending_scroll = Some(log_view::Scroll::End);
             }
         }
@@ -872,6 +895,7 @@ impl NeoLogApp {
                 _ => Some(ChangeKind::Rewrite),
             };
             let mode = match kind {
+                Some(_) if session.docs()[doc_id].archive_member.is_some() => ReloadMode::Rewrite,
                 Some(ChangeKind::Rewrite) => ReloadMode::Rewrite,
                 _ => ReloadMode::Append,
             };
@@ -909,14 +933,25 @@ impl NeoLogApp {
 
     fn snapshot(&self) -> SessionSnapshot {
         let mut snapshot = self.session.snapshot();
+        snapshot.anomaly_rules = serde_json::to_value(&self.cases.rules).unwrap_or_default();
         snapshot.mcap_panels = self.snapshots.save(&self.session);
-        snapshot.active = self.active.clone();
+        let kept: HashSet<_> = snapshot.views.iter().map(|v| v.id).collect();
+        snapshot.active = self
+            .active
+            .iter()
+            .copied()
+            .filter(|v| kept.contains(v))
+            .collect();
         snapshot.positions = self.navigation.save(&self.session, self.position());
         snapshot.leaves = self
             .leaves
             .iter()
             .map(|(&root, &leaf)| (root, leaf))
             .collect();
+        snapshot.positions.retain(|p| kept.contains(&p.view));
+        snapshot
+            .leaves
+            .retain(|(a, b)| kept.contains(a) && kept.contains(b));
         snapshot.leaves.sort_unstable();
         snapshot
     }
@@ -933,19 +968,25 @@ impl NeoLogApp {
             .docs()
             .iter()
             .any(|doc| doc.missing || doc.path.is_file());
-        if self.session.docs().is_empty() || docs_blocked || !persistable {
+        if docs_blocked || (!persistable && self.spaces.current.is_empty()) {
             if !quiet {
                 self.status = "示例或内存文档无法持久化，未保存会话".to_string();
             }
             self.saved_structure = rev;
             return;
         }
-        match config::save_session(&self.snapshot()) {
+        match config::save_snapshot(
+            &config::workspace_path(&self.spaces.current),
+            &self.snapshot(),
+        ) {
             Ok(()) => {
                 self.saved_structure = rev;
                 self.save_failed_rev = u64::MAX;
                 if !quiet {
-                    self.status = format!("会话已保存到 {}", config::session_path().display());
+                    self.status = format!(
+                        "会话已保存到 {}",
+                        config::workspace_path(&self.spaces.current).display()
+                    );
                 }
             }
             Err(error) => {
@@ -1031,18 +1072,16 @@ impl NeoLogApp {
 
     fn open_global_search(&mut self) {
         self.global_open = true;
-        self.find_open = true;
         self.global_focus = true;
         self.global_error = None;
-        if !self.find_input.is_empty() {
-            self.run_global_search();
-        }
     }
 
     fn open_goto(&mut self) {
         self.goto_open = true;
         self.goto_focus = true;
         self.goto_input.clear();
+        self.analysis.jump_error.clear();
+        self.analysis.target = None;
     }
 
     fn toggle_selected_bookmark(&mut self) {
@@ -1204,8 +1243,22 @@ impl NeoLogApp {
             self.related = None;
             return;
         }
+        if (self.cases.open || self.spaces.open || self.link.open)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            if self.cases.open {
+                self.cases.open = false
+            } else if self.spaces.open {
+                self.spaces.open = false
+            } else {
+                self.link.open = false
+            }
+            return;
+        }
         if (self.rename_open
             || self.find_open
+            || self.monitor.open
+            || self.analysis.clock.is_some()
             || self.goto_open
             || self.global_open
             || self.help_open
@@ -1214,6 +1267,10 @@ impl NeoLogApp {
         {
             if self.rename_open {
                 self.rename_open = false;
+            } else if self.monitor.open {
+                self.monitor.open = false;
+            } else if self.analysis.clock.is_some() {
+                self.analysis.clock = None;
             } else if self.goto_open {
                 self.goto_open = false;
             } else if self.global_open {
@@ -1314,6 +1371,20 @@ impl NeoLogApp {
             self.highlight_selection();
             return;
         }
+        for (key, tool) in [
+            (Key::I, cases::Tool::Window),
+            (Key::J, cases::Tool::Trace),
+            (Key::M, cases::Tool::Link),
+        ] {
+            if ctx.input_mut(|i| i.consume_key(ctrl_shift, key)) {
+                self.case_open(tool, None);
+                return;
+            }
+        }
+        if ctx.input_mut(|i| i.consume_key(ctrl_shift, Key::T)) {
+            self.open_patterns();
+            return;
+        }
         if ctx.input_mut(|input| input.consume_key(ctrl_shift, Key::O)) {
             self.pick_dir();
             return;
@@ -1335,6 +1406,7 @@ impl NeoLogApp {
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::End)) {
             self.pending_scroll = Some(log_view::Scroll::End);
+            self.monitor.stopped = None;
             self.tail = Default::default();
             self.selection = None;
             self.status = "已跳到底部".to_string();
@@ -1456,51 +1528,53 @@ impl NeoLogApp {
     }
 
     fn run_global_search(&mut self) {
-        self.global_cache = None;
         self.record_history();
         match SearchMatcher::build(&self.find_input, self.find_options) {
             Err(error) => self.global_error = Some(error),
             Ok(None) => self.global_error = Some("请输入搜索内容".to_string()),
-            Ok(Some(matcher)) => {
+            Ok(Some(_)) => {
+                let docs = self
+                    .session
+                    .docs()
+                    .iter()
+                    .filter(|d| {
+                        !d.missing && !d.ephemeral && !self.analysis.excluded.contains(&d.id)
+                    })
+                    .map(|d| d.id)
+                    .collect::<Vec<_>>();
+                if docs.is_empty() {
+                    self.global_error = Some("请至少选择一个文件".into());
+                    return;
+                }
                 self.global_error = None;
-                self.queue_global(matcher);
+                let order = ["time", "file", "level"][self.analysis.sort];
+                let scope = if self.analysis.excluded.is_empty() {
+                    " scope:all"
+                } else {
+                    ""
+                };
+                let term = neolog_core::filter::search_term(&self.find_input, self.find_options);
+                self.start_edit(Edit::Global(
+                    docs,
+                    format!("搜索 · {}", truncate_chars(&self.find_input, 26)),
+                    format!("{term}{scope} order:{order}"),
+                ));
+                self.global_open = false;
+                self.find_open = false;
             }
         }
     }
 
-    /// Switches to a view that shows `doc` and selects `line`. Prefers an
-    /// unfiltered doc tab; falls back to scanning roots, then opens a new tab.
+    /// Reuse an unfiltered document tab or open one at the physical line.
     fn activate_doc_line(&mut self, doc: DocId, line: u32) {
         let unfiltered = self.session.roots().iter().copied().find(|view| {
             self.session.view(*view).is_some_and(|node| {
                 node.filters.is_all() && matches!(node.base, Base::Doc(id) if id == doc)
             })
         });
-        let target = match unfiltered {
-            Some(view) => self
-                .session
-                .row_index_of(view, LineRef { doc, line })
-                .map(|row| (view, row)),
-            None => {
-                let found = self.session.roots().iter().copied().find_map(|view| {
-                    let len = self.session.visible_len(view);
-                    (0..len)
-                        .find(|row| {
-                            self.session
-                                .line_ref(view, *row)
-                                .is_some_and(|lr| lr.doc == doc && lr.line == line)
-                        })
-                        .map(|row| (view, row))
-                });
-                found.or_else(|| {
-                    self.session.create_doc_view(doc).and_then(|view| {
-                        self.session
-                            .row_index_of(view, LineRef { doc, line })
-                            .map(|row| (view, row))
-                    })
-                })
-            }
-        };
+        let target = unfiltered
+            .or_else(|| self.session.create_doc_view(doc))
+            .and_then(|v| Some((v, self.session.row_index_of(v, LineRef { doc, line })?)));
         let Some((view, row)) = target else {
             return;
         };
@@ -1514,39 +1588,12 @@ impl NeoLogApp {
             self.selection = None;
             self.pending_scroll = Some(log_view::Scroll::Row(row));
         }
-        if let Some(cache) = &mut self.global_cache {
-            cache.revision = self.session.revision();
-        }
         let name = self
             .session
             .doc(doc)
             .map(|doc| doc.short_name())
             .unwrap_or_default();
         self.status = format!("已跳到 {name} 第 {} 行", line as usize + 1);
-    }
-
-    fn goto_jump(&mut self) {
-        let Some(view) = self.active.last().copied() else {
-            return;
-        };
-        let total = self.session.visible_len(view);
-        let Ok(value) = self.goto_input.trim().parse::<usize>() else {
-            self.status = format!("请输入行号（1..={total}）");
-            return;
-        };
-        if value == 0 || value > total {
-            self.status = format!("行号超出范围（1..={total}）");
-            return;
-        }
-        let row = value - 1;
-        if let Some(line) = self.session.line_ref(view, row) {
-            self.checkpoint();
-            self.selected = Some(line);
-            self.selection = None;
-            self.pending_scroll = Some(log_view::Scroll::Row(row));
-            self.goto_open = false;
-            self.status = format!("已跳到第 {value} 行 · 共 {total} 行");
-        }
     }
 
     fn find_bar(&mut self, ui: &mut Ui) {
@@ -1643,9 +1690,6 @@ impl NeoLogApp {
                 self.global_open = true;
                 self.global_focus = false;
                 self.global_error = None;
-                if !self.find_input.is_empty() {
-                    self.run_global_search();
-                }
             }
             if ui.button("关闭").clicked() {
                 self.find_open = false;
@@ -1659,7 +1703,7 @@ impl NeoLogApp {
         }
         let mut open = true;
         let mut submit = false;
-        egui::Window::new("跳转到行")
+        egui::Window::new("跳转到行或时间")
             .anchor(Align2::CENTER_TOP, [0.0, 90.0])
             .collapsible(false)
             .resizable(false)
@@ -1667,11 +1711,11 @@ impl NeoLogApp {
             .show(ctx, |ui| {
                 let id = egui::Id::new("goto-input");
                 ui.horizontal(|ui| {
-                    ui.label("行号");
+                    ui.label("位置");
                     let resp = ui.add(
                         TextEdit::singleline(&mut self.goto_input)
                             .id(id)
-                            .desired_width(110.0),
+                            .desired_width(245.0),
                     );
                     if self.goto_focus {
                         ui.memory_mut(|memory| memory.request_focus(id));
@@ -1682,16 +1726,7 @@ impl NeoLogApp {
                         submit = true;
                     }
                 });
-                let total = self
-                    .active
-                    .last()
-                    .map(|view| self.session.visible_len(*view))
-                    .unwrap_or(0);
-                ui.label(
-                    RichText::new(format!("当前视图 1..={total} · Enter 确认"))
-                        .small()
-                        .color(theme::p().dim),
-                );
+                self.jump_options(ui);
             });
         self.goto_open = open;
         if submit {
@@ -1828,7 +1863,11 @@ impl NeoLogApp {
                                 ("F3 / Shift+F3", "下一个 / 上一个命中"),
                                 ("Ctrl+Shift+F", "在所有文件中搜索"),
                                 ("Alt+← / Alt+→", "后退 / 前进，也可使用鼠标侧键"),
-                                ("Ctrl+G", "按当前视图行号跳转"),
+                                ("Ctrl+G", "按行、时间、偏移或百分比跳转"),
+                                ("Ctrl+Shift+T","日志模板分析"),
+                                ("Ctrl+Shift+I","提取故障前后所有文件日志"),
+                                ("Ctrl+Shift+J","调用链与耗时"),
+                                ("Ctrl+Shift+M","联动 MCAP 属性与曲线"),
                                 ("Home / End", "跳到顶部 / 底部"),
                                 ("PgUp / PgDn", "向上 / 向下翻页"),
                             ],
@@ -1903,7 +1942,7 @@ impl NeoLogApp {
             return;
         }
         let mut open = self.about_open;
-        let session_path = config::session_path();
+        let session_path = config::workspace_path(&self.spaces.current);
         let plugins_dir = config::plugins_dir();
         egui::Window::new("关于 NeoLogger")
             .anchor(Align2::CENTER_TOP, [0.0, 140.0])
@@ -1948,11 +1987,10 @@ impl NeoLogApp {
         }
         let mut open = true;
         let mut search = false;
-        let mut jump = None;
         egui::Window::new("全局搜索")
             .open(&mut open)
             .default_pos([240.0, 110.0])
-            .default_size([760.0, 460.0])
+            .default_size([580.0, 260.0])
             .resizable(true)
             .show(ctx, |ui| {
                 let id = egui::Id::new("global-input");
@@ -1989,67 +2027,40 @@ impl NeoLogApp {
                             .color(egui::Color32::from_rgb(255, 120, 120)),
                     );
                 }
-                let Some(cache) = &self.global_cache else {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("输入关键字后按 Enter 搜索所有文件")
-                            .small()
-                            .color(theme::p().dim),
-                    );
-                    return;
-                };
-                let stale = cache.revision != self.session.revision()
-                    || cache.options != self.find_options
-                    || cache.query != self.find_input;
-                let mut header = format!("“{}” · {} 条命中", cache.query, cache.hits.len());
-                if cache.truncated {
-                    header.push_str(" · 已截断");
-                }
-                if stale {
-                    header.push_str(" · 结果基于旧版本，Enter 重新搜索");
-                }
-                ui.label(RichText::new(header).small().color(theme::p().dim));
-                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("排序");
+                    for (i, t) in ["时间", "文件", "级别"].iter().enumerate() {
+                        ui.selectable_value(&mut self.analysis.sort, i, *t);
+                    }
+                    if ui.button("全选").clicked() {
+                        self.analysis.excluded.clear()
+                    }
+                    if ui.button("清空").clicked() {
+                        self.analysis.excluded = self.session.doc_ids().collect()
+                    }
+                });
                 egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show_rows(ui, 18.0, cache.hits.len(), |ui, range| {
-                        for idx in range {
-                            let hit = cache.hits[idx];
-                            let Some(doc) = self.session.doc(hit.doc) else {
-                                continue;
-                            };
-                            let text: &str = &doc.line_text(hit.line as usize);
-                            let snippet = hit_snippet(text, &cache.matcher);
-                            let time = doc
-                                .time_at(hit.line as usize)
-                                .map(format_ts)
-                                .unwrap_or_default();
-                            let label = if time.is_empty() {
-                                format!("{}:{}  {snippet}", doc.short_name(), hit.line as usize + 1)
-                            } else {
-                                format!(
-                                    "{}:{}  {time}  {snippet}",
-                                    doc.short_name(),
-                                    hit.line as usize + 1
-                                )
-                            };
-                            if ui
-                                .selectable_label(
-                                    false,
-                                    RichText::new(label).monospace().size(12.0),
-                                )
-                                .clicked()
-                            {
-                                jump = Some(hit);
+                    .max_height(240.)
+                    .show(ui, |ui| {
+                        for d in self
+                            .session
+                            .docs()
+                            .iter()
+                            .filter(|d| !d.missing && !d.ephemeral)
+                        {
+                            let mut on = !self.analysis.excluded.contains(&d.id);
+                            if ui.checkbox(&mut on, d.path.display().to_string()).changed() {
+                                if on {
+                                    self.analysis.excluded.remove(&d.id);
+                                } else {
+                                    self.analysis.excluded.insert(d.id);
+                                }
                             }
                         }
                     });
+                ui.small("结果在独立标签中打开 · 双击返回原文 · 点击行号旁箭头展开上下文");
             });
         self.global_open = open;
-        if let Some(hit) = jump {
-            self.activate_doc_line(hit.doc, hit.line);
-            self.global_open = false;
-        }
         if search {
             self.run_global_search();
         }
@@ -2172,11 +2183,11 @@ impl NeoLogApp {
         self.find_cache = Default::default();
         for d in docs {
             if self.session.doc(d).is_none() {
+                self.monitor.forget(d);
                 self.invalidate_positions(d);
                 if let Some(flag) = self.merge_selected.get_mut(d as usize) {
                     *flag = false;
                 }
-                self.global_cache = None;
             }
         }
         self.navigation.prune(&self.session, None);
@@ -2216,6 +2227,7 @@ impl NeoLogApp {
         if self.synced_view != active {
             self.filter_input = active
                 .and_then(|view| self.session.view(view))
+                .filter(|v| v.query != "templates:" && v.filters.order.is_none())
                 .map(|view| view.query.clone())
                 .unwrap_or_default();
             self.synced_view = active;
@@ -2305,6 +2317,7 @@ impl NeoLogApp {
 
     fn switch_to(&mut self, path: Vec<ViewId>) {
         if self.active.last() != path.last() {
+            self.monitor.stopped = None;
             self.tail = Default::default();
         }
         self.tabs.reveal = true;
@@ -2372,6 +2385,13 @@ impl NeoLogApp {
         self.wrap_cache = Default::default();
         self.side_wrap = Default::default();
         self.side_fold = Default::default();
+        self.monitor = Default::default();
+        self.patterns = Default::default();
+        self.analysis = Default::default();
+        self.link = Default::default();
+        let rules = std::mem::take(&mut self.cases.rules);
+        self.cases = Default::default();
+        self.cases.rules = rules;
         self.session = Session::new(self.session.plugins().clone());
         self.active.clear();
         self.navigation = navigation::History::default();
@@ -2392,7 +2412,7 @@ impl NeoLogApp {
         self.row_cache = log_view::RowCache::default();
         self.stats_cache = stats::StatsCache::default();
         self.find_cache = FindCache::default();
-        self.global_cache = None;
+
         self.global_error = None;
     }
 
@@ -2465,12 +2485,14 @@ impl NeoLogApp {
             } else {
                 self.closed_paths.remove(&path);
             }
-            if let Some(doc) = self
-                .session
-                .docs()
-                .iter()
-                .find(|doc| !doc.retired && !doc.missing && doc.path == path)
-            {
+            if let Some(doc) = self.session.docs().iter().find(|doc| {
+                !doc.retired
+                    && !doc.missing
+                    && doc.path == path
+                    && result
+                        .as_ref()
+                        .is_ok_and(|n| n.archive_member == doc.archive_member)
+            }) {
                 docs.push(doc.id);
                 continue;
             }
@@ -2551,7 +2573,12 @@ impl NeoLogApp {
 
     fn pick_files(&mut self) {
         if let Some(paths) = rfd::FileDialog::new()
-            .add_filter("日志文件", &["log", "txt", "out", "err", "jsonl", "mcap"])
+            .add_filter(
+                "日志文件",
+                &[
+                    "log", "txt", "out", "err", "jsonl", "mcap", "gz", "zip", "zst", "zstd",
+                ],
+            )
             .add_filter("所有文件", &["*"])
             .pick_files()
         {
@@ -2695,6 +2722,7 @@ impl NeoLogApp {
         } else {
             self.follow = false;
             self.probe = None;
+            self.monitor.stopped = None;
             self.tail = Default::default();
             self.status = "已关闭跟随".into();
         }
@@ -2801,7 +2829,7 @@ impl NeoLogApp {
     fn open_directory(&mut self, dir: PathBuf, glob: &str) {
         let patterns = split_globs(glob);
         let patterns = if patterns.is_empty() {
-            split_globs("*.log,*.txt,*.out,*.err,*.jsonl,*.log.*,*.mcap")
+            split_globs("*.log,*.txt,*.out,*.err,*.jsonl,*.log.*,*.mcap,*.zip,*.gz,*.zst")
         } else {
             patterns
         };
@@ -2980,12 +3008,22 @@ impl NeoLogApp {
                         .is_some_and(|dir| dir.starts_with(&root.path))
                 })
                 .filter_map(|root| root.merge)
+                .chain(
+                    self.session
+                        .views()
+                        .filter(|v| {
+                            v.parent.is_none() && v.filters.all_files && v.filters.order.is_some()
+                        })
+                        .map(|v| v.id),
+                )
                 .collect();
             for view in merges {
                 let _ = self.session.append_merged_doc(view, doc);
             }
         }
         if added > 0 && self.follow {
+            self.monitor
+                .record(&self.session, &starts, &mut self.tail.paused);
             if let Some(&v) = self
                 .active
                 .last()
@@ -3137,7 +3175,11 @@ impl NeoLogApp {
         self.active
             .last()
             .and_then(|&v| self.session.view(v))
-            .is_some_and(|n| n.parent.is_some() || !n.query.is_empty())
+            .is_some_and(|n| {
+                n.filters.order.is_none()
+                    && n.query != "templates:"
+                    && (n.parent.is_some() || !n.query.is_empty())
+            })
     }
 
     fn apply_filter(&mut self) {
@@ -3314,6 +3356,14 @@ impl NeoLogApp {
     }
 
     fn file_menu(&mut self, ui: &mut Ui) {
+        if ui.button("工作区管理…").clicked() {
+            self.spaces.open = true;
+            ui.close_menu()
+        }
+        if ui.button("导出排障报告…").clicked() {
+            self.export_case_report();
+            ui.close_menu()
+        }
         if menu_item(ui, theme::ICON_OPEN_FILE, "打开日志…", Some("Ctrl+O"), true) {
             self.open_requested = true;
         }
@@ -3421,7 +3471,13 @@ impl NeoLogApp {
         ) {
             self.open_global_search();
         }
-        if menu_item(ui, theme::ICON_GOTO, "跳转到行…", Some("Ctrl+G"), true) {
+        if menu_item(
+            ui,
+            theme::ICON_GOTO,
+            "跳转到行或时间…",
+            Some("Ctrl+G"),
+            true,
+        ) {
             self.open_goto();
         }
         ui.separator();
@@ -3495,6 +3551,21 @@ impl NeoLogApp {
     }
 
     fn display_menu(&mut self, ui: &mut Ui) {
+        ui.menu_button("故障分析", |ui| self.case_menu(ui));
+        if menu_item(
+            ui,
+            theme::ICON_FILTER,
+            "日志模板分析",
+            Some("Ctrl+Shift+T"),
+            true,
+        ) {
+            self.open_patterns();
+            ui.close_menu();
+        }
+        if menu_item(ui, theme::ICON_GOTO, "文件时间校准…", None, true) {
+            self.open_clock(None);
+            ui.close_menu();
+        }
         if ui.button("专注阅读    F11").clicked() {
             self.toggle_focus_reading();
             ui.close_menu();
@@ -3578,6 +3649,10 @@ impl NeoLogApp {
         {
             self.set_filter_bar(filter_bar);
         }
+        if menu_item(ui, theme::ICON_FOLLOW, "跟随监控…", None, true) {
+            self.monitor.open = true;
+            ui.close_menu();
+        }
         let mut follow = self.follow;
         if ui
             .checkbox(&mut follow, theme::marked(theme::ICON_FOLLOW, "跟随尾部"))
@@ -3647,6 +3722,7 @@ impl NeoLogApp {
         }
         if menu_item(ui, theme::ICON_FOLLOW, "跳到底部", Some("End"), has_view) {
             self.pending_scroll = Some(log_view::Scroll::End);
+            self.monitor.stopped = None;
             self.tail = Default::default();
             self.selection = None;
             self.status = "已跳到底部".to_string();
@@ -4988,6 +5064,14 @@ impl NeoLogApp {
             return;
         };
 
+        if self
+            .session
+            .view(active)
+            .is_some_and(|n| n.query == "templates:")
+        {
+            self.pattern_table(ui, active);
+            return;
+        }
         let (rows, has_parent) = {
             let Some(view) = self.session.view(active) else {
                 self.empty_state(ui);
@@ -5067,13 +5151,24 @@ impl NeoLogApp {
         let find = if self.find_open {
             self.find_cache.matcher.as_ref()
         } else {
-            None
+            self.active.first().and_then(|&root| {
+                let query = &self.session.view(root)?.filters;
+                match &query.expr {
+                    neolog_core::filter::Expr::Atom(neolog_core::Filter::Search(_, m))
+                        if query.order.is_some() =>
+                    {
+                        Some(m)
+                    }
+                    _ => None,
+                }
+            })
         };
         let response = log_view::show(
             ui,
             &self.session,
             active,
             log_view::Options {
+                result_links: self.has_links(active),
                 prefs: &mut self.read_prefs,
                 selected: self.selected,
                 scroll: self.pending_scroll.take(),
@@ -5100,6 +5195,7 @@ impl NeoLogApp {
             if scrolling && response.bottom && !ui.input(|i| i.pointer.primary_down()) {
                 self.selection = None;
             }
+            let was_paused = self.tail.paused;
             self.tail.observe(
                 self.last_scroll_offset,
                 response.scroll_offset,
@@ -5107,6 +5203,9 @@ impl NeoLogApp {
                 selecting && self.selection.is_some(),
                 scrolling,
             );
+            if was_paused && self.monitor.stopped.is_some() && !scrolling {
+                self.tail.paused = true;
+            }
         }
         if response.retry_end && !self.tail.paused {
             self.pending_scroll = Some(log_view::Scroll::End);
@@ -5201,6 +5300,7 @@ impl NeoLogApp {
             &self.session,
             view,
             log_view::Options {
+                result_links: self.has_links(view),
                 prefs: &mut self.read_prefs,
                 selected: self.side_selected,
                 scroll: self.side_scroll.take(),
@@ -5305,6 +5405,7 @@ impl NeoLogApp {
                 self.status = format!("已设置时间锚点 {} · 第 {} 行", ["A", "B"][i], l.line + 1);
             }
             RowAction::Measure => self.measure(origin),
+            RowAction::Calibrate(l) => self.open_clock(Some(l.doc)),
             RowAction::ClearAnchors => self.anchors = Default::default(),
             RowAction::Context(lr, a, b) => {
                 let pane = if side {
@@ -5329,12 +5430,8 @@ impl NeoLogApp {
                 }
             }
             RowAction::Original(lr) => {
-                if !self.session.roots().iter().any(|&id| {
-                    self.session.view(id).is_some_and(|v| {
-                        matches!(v.base,Base::Doc(doc) if doc==lr.doc) && v.filters.is_all()
-                    })
-                }) {
-                    self.session.create_doc_view(lr.doc);
+                if self.case_jump(lr) {
+                    return;
                 }
                 self.activate_doc_line(lr.doc, lr.line);
             }
@@ -5440,6 +5537,7 @@ impl NeoLogApp {
                 self.fork_from(origin, format!("!({})", module_query(&module)), side)
             }
             RowAction::Correlate { key, value } => self.open_correlation(&key, &value),
+            RowAction::Case(kind, line) => self.case_open(kind, Some(line)),
             RowAction::TimeWindow(line) => self.open_time_window(line),
             RowAction::GlobalSearch(word) => {
                 self.find_input = word;
@@ -5532,6 +5630,7 @@ impl NeoLogApp {
                     .on_hover_text("继续接收日志 · 点击恢复自动滚动 (End)")
                     .clicked()
                 {
+                    self.monitor.stopped = None;
                     self.tail = Default::default();
                     self.selection = None;
                     self.pending_scroll = Some(log_view::Scroll::End);
@@ -6174,6 +6273,8 @@ impl NeoLogApp {
         let mut filter_level = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            self.case_status(ui);
+            self.monitor_status(ui);
             self.measure_status(ui);
             let status_color = if self.filter_error.is_some() {
                 theme::ink(Severity::Error.color())
@@ -6292,6 +6393,9 @@ impl eframe::App for NeoLogApp {
             self.save_session(true);
         }
         self.poll_tasks(ctx);
+        self.poll_freeze(ctx);
+        self.poll_cases(ctx);
+        self.poll_report(ctx);
         self.handle_drops(ctx);
         self.handle_shortcuts(ctx);
         self.fix_active();
@@ -6306,6 +6410,8 @@ impl eframe::App for NeoLogApp {
             self.save_ui_prefs();
         }
         self.notes.dialog(ctx, &mut self.session);
+        self.case_window(ctx);
+        self.spaces_window(ctx);
         if self.focus_reading {
             let body = ctx.available_rect();
             egui::CentralPanel::default()
@@ -6314,6 +6420,8 @@ impl eframe::App for NeoLogApp {
             self.follow_hint(ctx, body);
             self.find_overlay(ctx, body);
             self.goto_window(ctx);
+            self.clock_window(ctx);
+            self.monitor_window(ctx);
             self.global_window(ctx);
             self.help_window(ctx);
             self.payload_window(ctx);
@@ -6391,8 +6499,8 @@ impl eframe::App for NeoLogApp {
                 }
             }
         }
+        self.link_panel(ctx);
         let body = ctx.available_rect();
-
         let log_panel = egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -6457,6 +6565,8 @@ impl eframe::App for NeoLogApp {
         self.highlight_window(ctx);
 
         self.goto_window(ctx);
+        self.clock_window(ctx);
+        self.monitor_window(ctx);
         self.global_window(ctx);
         self.rename_window(ctx);
         self.help_window(ctx);
@@ -6599,25 +6709,7 @@ fn sync_row(s: &Session, from: ViewId, row: usize, to: ViewId) -> usize {
 }
 
 fn row_at_time(session: &Session, view: ViewId, time: i64) -> usize {
-    let len = session.visible_len(view);
-    if len == 0 {
-        return 0;
-    }
-    let mut lo = 0;
-    let mut hi = len;
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        let stamp = session
-            .line_ref(view, mid)
-            .and_then(|lr| session.line_time(lr))
-            .unwrap_or(i64::MAX);
-        if stamp < time {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    lo.min(len - 1)
+    analysis::nearest(session, view, time).unwrap_or(0)
 }
 
 fn split_globs(text: &str) -> Vec<String> {
@@ -6869,29 +6961,6 @@ fn floor_char(text: &str, mut idx: usize) -> usize {
     idx
 }
 
-fn hit_snippet(text: &str, matcher: &SearchMatcher) -> String {
-    let mut ranges = Vec::new();
-    matcher.find_all(text, &mut ranges);
-    let (start, end) = ranges.first().copied().unwrap_or((0, 0));
-    let mut from = start.saturating_sub(36);
-    while from > 0 && !text.is_char_boundary(from) {
-        from -= 1;
-    }
-    let mut to = (end + 140).min(text.len());
-    while to < text.len() && !text.is_char_boundary(to) {
-        to += 1;
-    }
-    let mut out = String::new();
-    if from > 0 {
-        out.push('…');
-    }
-    out.push_str(text[from..to].trim_end());
-    if to < text.len() {
-        out.push('…');
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6957,6 +7026,70 @@ mod tests {
         ));
         std::fs::write(&path, content).unwrap();
         path
+    }
+
+    #[test]
+    fn search_sort_export_append_and_restore_calibration() {
+        use std::io::Write;
+        let path = temp_log(
+            "calibrated",
+            &"2026-12-28 10:00:02 WARN found\n".repeat(5001),
+        );
+        let other = temp_log("other", "2026-12-28 10:00:03 ERROR found\n  stack\n");
+        let mut s = Session::new(PluginRegistry::new(builtin_plugins()));
+        let a = s.open_path(&path).unwrap();
+        let b = s.open_path(&other).unwrap();
+        s.unpin_doc(a).unwrap();
+        let q = neolog_core::filter::search_term("found", Default::default());
+        let search = |s: &mut Session, mode: &str| {
+            s.search_view(&[a, b], "search", &format!("{q} order:{mode}"))
+                .unwrap()
+        };
+        let by_time = search(&mut s, "time");
+        let by_file = search(&mut s, "file");
+        let by_level = search(&mut s, "level");
+        let filtered = s.fork_view(by_time, "time:10:00:00..10:00:02").unwrap();
+        assert_eq!(s.visible_len(filtered), 0);
+        assert_eq!(s.visible_len(by_time), 5003);
+        assert_eq!(s.line_ref(by_time, 0).unwrap().doc, a);
+        assert_eq!(s.line_ref(by_level, 0).unwrap().doc, b);
+        assert_eq!(s.line_ref(by_level, 1).unwrap().line, 1);
+        s.calibrate(b, -2_000_000_000, 0).unwrap();
+        assert_eq!(s.line_ref(by_time, 0).unwrap().doc, b);
+        assert_eq!(s.line_ref(by_file, 0).unwrap().doc, a);
+        assert_eq!(s.visible_len(filtered), 2);
+        let mut out = vec![];
+        export::stream(
+            &s,
+            by_time,
+            export::ExportFormat::JsonLines,
+            &mut out,
+            |_, _| true,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().lines().count(), 5003);
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap(),
+            "2026-12-28 10:00:05 FATAL found"
+        )
+        .unwrap();
+        s.reload_doc(a, ReloadMode::Append).unwrap();
+        assert_eq!(s.line_ref(by_level, 0).unwrap(), LineRef::new(a, 5001));
+        assert_eq!(s.line_ref(by_file, 5001).unwrap().doc, a);
+        assert_eq!(s.visible_len(by_time), 5004);
+        let snap = SessionSnapshot::from_json(&s.snapshot().to_json().unwrap()).unwrap();
+        let mut restored = Session::new(PluginRegistry::new(builtin_plugins()));
+        restored.restore(&snap).unwrap();
+        assert_eq!(restored.doc(b).unwrap().offset_ns, -2_000_000_000);
+        assert_eq!(restored.visible_len(filtered), 2);
+        assert_eq!(restored.line_ref(by_level, 0).unwrap().line, 5001);
+        drop(s);
+        drop(restored);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(other).unwrap();
     }
 
     #[test]

@@ -5,7 +5,13 @@ use std::path::PathBuf;
 use neolog_core::{Rgb, SessionSnapshot};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+thread_local! { pub static TEST_CONFIG:std::cell::RefCell<Option<PathBuf>>=const{std::cell::RefCell::new(None)}; }
 pub fn config_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = TEST_CONFIG.with(|p| p.borrow().clone()) {
+        return p;
+    }
     if let Some(appdata) = env::var_os("APPDATA") {
         return PathBuf::from(appdata).join("neo-log");
     }
@@ -16,10 +22,6 @@ pub fn config_dir() -> PathBuf {
         return PathBuf::from(home).join(".config").join("neo-log");
     }
     PathBuf::from(".neo-log")
-}
-
-pub fn session_path() -> PathBuf {
-    config_dir().join("session.json")
 }
 
 pub fn plugins_dir() -> PathBuf {
@@ -201,6 +203,69 @@ pub fn save_ui(prefs: &UiPrefs) -> Result<(), String> {
     fs::write(&path, text).map_err(|error| format!("写入界面配置失败: {error}"))
 }
 
+pub fn load_snapshot(path: &std::path::Path) -> Result<Option<SessionSnapshot>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("读取会话失败: {error}")),
+    };
+    SessionSnapshot::from_json(&text).map(Some)
+}
+
+pub fn save_snapshot(path: &std::path::Path, snapshot: &SessionSnapshot) -> Result<(), String> {
+    save_atomic(path, &snapshot.to_json()?)
+}
+pub fn save_atomic(path: &std::path::Path, json: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败: {error}"))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json).map_err(|error| format!("写入会话失败: {error}"))?;
+    let bak = path.with_extension("json.bak");
+    if path.exists() {
+        if bak.exists() {
+            let _ = fs::remove_file(&bak);
+        }
+        if let Err(error) = fs::rename(path, &bak) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("写入会话失败: {error}"));
+        }
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        if bak.exists() {
+            let _ = fs::rename(&bak, path);
+        }
+        return Err(format!("写入会话失败: {error}"));
+    }
+    if bak.exists() {
+        let _ = fs::remove_file(&bak);
+    }
+    Ok(())
+}
+
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 48
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' '))
+}
+pub fn active_workspace() -> String {
+    fs::read_to_string(config_dir().join("current.txt"))
+        .ok()
+        .filter(|n| valid_name(n))
+        .unwrap_or_default()
+}
+pub fn workspace_path(name: &str) -> PathBuf {
+    if valid_name(name) {
+        config_dir()
+            .join("workspaces")
+            .join(format!("ws-{name}.json"))
+    } else {
+        config_dir().join("session.json")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,44 +320,4 @@ mod tests {
         assert_eq!(prefs.sidebar_open, None);
         assert_eq!(prefs.stats_open, None);
     }
-}
-
-pub fn load_session() -> Result<Option<SessionSnapshot>, String> {
-    let path = session_path();
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("读取会话失败: {error}")),
-    };
-    SessionSnapshot::from_json(&text).map(Some)
-}
-
-pub fn save_session(snapshot: &SessionSnapshot) -> Result<(), String> {
-    let path = session_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败: {error}"))?;
-    }
-    let json = snapshot.to_json()?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json).map_err(|error| format!("写入会话失败: {error}"))?;
-    let bak = path.with_extension("json.bak");
-    if path.exists() {
-        if bak.exists() {
-            let _ = fs::remove_file(&bak);
-        }
-        if let Err(error) = fs::rename(&path, &bak) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("写入会话失败: {error}"));
-        }
-    }
-    if let Err(error) = fs::rename(&tmp, &path) {
-        if bak.exists() {
-            let _ = fs::rename(&bak, &path);
-        }
-        return Err(format!("写入会话失败: {error}"));
-    }
-    if bak.exists() {
-        let _ = fs::remove_file(&bak);
-    }
-    Ok(())
 }

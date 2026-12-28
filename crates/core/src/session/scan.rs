@@ -48,7 +48,36 @@ impl Session {
             }
             Base::Merged(ids) => {
                 let docs: Vec<_> = ids.iter().filter_map(|d| self.doc(*d)).collect();
-                Rows::List(Arc::new(merge_docs(&docs)))
+                use crate::filter::SearchOrder;
+                let rows = match query.order {
+                    Some(SearchOrder::File) => docs
+                        .iter()
+                        .flat_map(|d| (0..d.len()).map(|i| LineRef::new(d.id, i)))
+                        .collect(),
+                    Some(SearchOrder::Level) => {
+                        let mut levels: [Vec<LineRef>; 7] = Default::default();
+                        for doc in docs {
+                            let plugin = self.plugin_for(doc.id);
+                            let mut i = 0;
+                            while i < doc.len() {
+                                if self.scan_cancelled() {
+                                    break;
+                                }
+                                let end = doc.event_bounds(i).1.max(i + 1);
+                                let level = doc
+                                    .indexed_fields(i)
+                                    .map(|f| f.0)
+                                    .unwrap_or_else(|| plugin.severity(&doc.line_text(i)));
+                                let bucket = level.map_or(6, |l| 5 - l as usize);
+                                levels[bucket].extend((i..end).map(|j| LineRef::new(doc.id, j)));
+                                i = end;
+                            }
+                        }
+                        levels.into_iter().flatten().collect()
+                    }
+                    _ => merge_docs(&docs),
+                };
+                Rows::List(Arc::new(rows))
             }
             Base::View(parent) => self
                 .view(*parent)
@@ -113,6 +142,7 @@ impl Session {
         let highlights = query.uses_highlights();
         let scans = query.scans_text();
         let metadata = query.expr.metadata_only();
+        let templates = query.expr.uses_template();
         let mut filled = rank(from);
         let mut visit = |idx: usize, pos: usize| {
             if idx % 1024 == 0 {
@@ -140,7 +170,12 @@ impl Session {
                 } else {
                     doc.line_text(line)
                 };
+                let head = templates
+                    .then(|| doc.event_bounds(line).0)
+                    .filter(|&h| h != line)
+                    .map(|h| doc.line_text(h));
                 let ctx = MatchCtx {
+                    event_head: head.as_deref(),
                     highlighted: highlights && self.rules_for(lr).any(|r| r.is_match(&text)),
                     text: &text,
                     plugin: plugins[lr.doc as usize].as_ref(),
@@ -241,6 +276,13 @@ impl Session {
             let input = match &self.view(root).unwrap().base {
                 Base::Doc(_) => Rows::Doc(doc),
                 Base::Merged(ids) => {
+                    if matches!(
+                        self.view(root).unwrap().filters.order,
+                        Some(crate::filter::SearchOrder::File | crate::filter::SearchOrder::Level)
+                    ) {
+                        self.recompute_subtree(root);
+                        continue;
+                    }
                     let ids = ids.clone();
                     let prior = match &self.view(root).unwrap().rows {
                         Rows::List(v) => v,

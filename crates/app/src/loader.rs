@@ -105,28 +105,42 @@ impl Loader {
                         );
                         !state.cancel.load(Ordering::Relaxed)
                     };
-                    let doc = if follow {
-                        LogDoc::open_follow_progress(0, &path, None, &mut report)
-                    } else {
-                        LogDoc::open_progress(0, &path, None, &mut report)
-                    };
-                    let doc = doc.and_then(|mut doc| {
-                        if !neolog_core::Session::prepare_document(
-                            &mut doc,
-                            &plugins,
-                            |at, total| {
-                                state.percent.store(
-                                    at.saturating_mul(100) / total.max(1),
-                                    Ordering::Relaxed,
-                                );
-                                !state.cancel.load(Ordering::Relaxed)
-                            },
-                        ) {
-                            return Err(std::io::ErrorKind::Interrupted.into());
+                    let entries = match LogDoc::archive_entries(&path) {
+                        Ok(entries) => entries,
+                        Err(e) => {
+                            docs.push((path, Err(e)));
+                            continue;
                         }
-                        Ok(doc)
-                    });
-                    docs.push((path, doc));
+                    };
+                    for member in entries {
+                        if state.cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let doc = if LogDoc::compressed(&path) {
+                            LogDoc::open_member(0, &path, member.as_deref(), None, &mut report)
+                        } else if follow {
+                            LogDoc::open_follow_progress(0, &path, None, &mut report)
+                        } else {
+                            LogDoc::open_progress(0, &path, None, &mut report)
+                        };
+                        let doc = doc.and_then(|mut doc| {
+                            if !neolog_core::Session::prepare_document(
+                                &mut doc,
+                                &plugins,
+                                |at, total| {
+                                    state.percent.store(
+                                        at.saturating_mul(100) / total.max(1),
+                                        Ordering::Relaxed,
+                                    );
+                                    !state.cancel.load(Ordering::Relaxed)
+                                },
+                            ) {
+                                return Err(std::io::ErrorKind::Interrupted.into());
+                            }
+                            Ok(doc)
+                        });
+                        docs.push((path.clone(), doc));
+                    }
                 }
                 docs
             });

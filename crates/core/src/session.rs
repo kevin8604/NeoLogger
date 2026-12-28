@@ -380,9 +380,12 @@ impl Session {
                     _ => return true,
                 };
                 list.len() >= limit
-                    && list.last().is_some_and(|&lr| {
+                    && (matches!(
+                        root.filters.order,
+                        Some(crate::filter::SearchOrder::Level | crate::filter::SearchOrder::File)
+                    ) || list.last().is_some_and(|&lr| {
                         !doc.strictly_after(patch, self.line_time(lr).unwrap_or(0))
-                    })
+                    }))
             })
     }
 
@@ -429,9 +432,11 @@ impl Session {
         let path = old.path.clone();
         let plugin_id = old.plugin_id.clone();
         let day_base = old.day_base;
+        let (offset, zone) = (old.offset_ns, old.zone_minutes);
         let encoding = old.encoding;
         let unmapped = old.unmapped;
-        if matches!(mode, ReloadMode::Append) {
+        let member = old.archive_member.clone();
+        if member.is_none() && matches!(mode, ReloadMode::Append) {
             if self.docs[doc_id as usize].bag().is_none() {
                 let plugin = self.plugins.by_id(&plugin_id);
                 if !self.docs[doc_id as usize].missing
@@ -451,12 +456,22 @@ impl Session {
                 }
             }
         }
-        let mut doc = if unmapped {
+        let mut doc = if member.is_some() {
+            LogDoc::open_member(
+                doc_id,
+                &path,
+                member.as_deref(),
+                Some(encoding),
+                &mut |_, _| true,
+            )?
+        } else if unmapped {
             LogDoc::open_owned(doc_id, &path, Some(encoding))?
         } else {
             LogDoc::open_with(doc_id, &path, Some(encoding))?
         };
         doc.day_base = day_base;
+        doc.offset_ns = offset;
+        doc.zone_minutes = zone;
         doc.missing = false;
         doc.unmapped |= unmapped;
         let plugin = self.plugins.by_id(if doc.bag().is_some() {
@@ -517,13 +532,24 @@ impl Session {
         let path = old.path.clone();
         let plugin_id = old.plugin_id.clone();
         let day_base = old.day_base;
+        let (offset, zone) = (old.offset_ns, old.zone_minutes);
         let unmapped = old.unmapped;
-        let mut doc = if unmapped {
+        let mut doc = if old.archive_member.is_some() {
+            LogDoc::open_member(
+                doc_id,
+                &path,
+                old.archive_member.as_deref(),
+                Some(encoding),
+                &mut |_, _| true,
+            )?
+        } else if unmapped {
             LogDoc::open_owned(doc_id, &path, Some(encoding))?
         } else {
             LogDoc::open_with(doc_id, &path, Some(encoding))?
         };
         doc.day_base = day_base;
+        doc.offset_ns = offset;
+        doc.zone_minutes = zone;
         doc.unmapped |= unmapped;
         let plugin = self.plugins.by_id(if doc.bag().is_some() {
             "mcap"
@@ -562,7 +588,7 @@ impl Session {
         let Some(doc) = self.docs.get_mut(doc_id as usize) else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "文档不存在"));
         };
-        if doc.missing || !doc.path.is_file() {
+        if doc.missing || doc.archive_member.is_some() || !doc.path.is_file() {
             return Ok(ReloadReport {
                 lines: doc.len(),
                 dropped_bookmarks: 0,
@@ -632,6 +658,23 @@ impl Session {
         self.docs.push(doc);
         self.touch();
         id
+    }
+
+    pub fn calibrate(&mut self, id: DocId, offset: i64, zone: i32) -> Result<(), String> {
+        let d = self.docs.get_mut(id as usize).ok_or("文件不存在")?;
+        if !(-840..=840).contains(&zone) || d.bag().is_some() {
+            return Err("仅支持普通日志，时区范围 ±14 小时".into());
+        }
+        d.offset_ns = offset;
+        if d.zone_minutes != zone {
+            d.zone_minutes = zone;
+            let plugin = d.plugin_id.clone();
+            self.set_doc_plugin(id, &plugin);
+        } else {
+            self.rebuild_doc(id);
+            self.touch();
+        }
+        Ok(())
     }
 
     pub fn set_doc_plugin(&mut self, doc_id: DocId, plugin_id: &str) -> bool {
@@ -1024,6 +1067,15 @@ impl Session {
         docs: &[DocId],
         title: impl Into<String>,
     ) -> Result<ViewId, String> {
+        self.search_view(docs, title, "")
+    }
+    pub fn search_view(
+        &mut self,
+        docs: &[DocId],
+        title: impl Into<String>,
+        query: &str,
+    ) -> Result<ViewId, String> {
+        let filters = parse_query(query)?;
         if docs.is_empty() {
             return Err("没有选择要合并的日志文件".to_string());
         }
@@ -1038,7 +1090,7 @@ impl Session {
             }
         }
         let base = Base::Merged(ordered.clone());
-        let rows = self.compute_rows(&base, &Query::all());
+        let rows = self.compute_rows(&base, &filters);
         let title = title.into();
         let title = if title.is_empty() {
             format!("合并 · {} 个文件", ordered.len())
@@ -1050,9 +1102,9 @@ impl Session {
             id,
             title,
             note: String::new(),
-            query: String::new(),
+            query: query.into(),
             base,
-            filters: Query::all(),
+            filters,
             rows,
             parent: None,
             children: Vec::new(),

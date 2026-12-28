@@ -10,6 +10,8 @@ pub(super) enum Edit {
     Invert(ViewId, String),
     Named(ViewId, String, String, String, bool),
     Follow,
+    Calibrate(DocId, i64, i32),
+    Global(Vec<DocId>, String, String),
     Merge(Vec<DocId>),
     Correlate(Vec<DocId>, String, String, String),
     Plugin(DocId, String),
@@ -20,6 +22,8 @@ pub(super) enum Edit {
 impl Edit {
     fn apply(&mut self, s: &mut Session) -> Result<Option<ViewId>, String> {
         match self {
+            Self::Calibrate(id, offset, zone) => s.calibrate(*id, *offset, *zone).map(|_| None),
+            Self::Global(docs, title, q) => s.search_view(docs, &*title, q).map(Some),
             Self::Refresh(w, invalid, msg) => {
                 (*invalid, *msg) = NeoLogApp::refresh_files(s, w);
                 Ok(None)
@@ -84,6 +88,8 @@ impl Edit {
     fn title(&self) -> &str {
         match self {
             Self::Follow => "正在开启跟随",
+            Self::Calibrate(..) => "正在校准时间",
+            Self::Global(..) => "全局搜索",
             Self::Merge(..) | Self::Correlate(..) => "正在合并日志",
             Self::Plugin(..) | Self::Encoding(..) => "正在重建索引",
             Self::Reload(..) | Self::Refresh(..) => "正在更新日志",
@@ -110,7 +116,6 @@ pub(super) struct Background {
     export: Option<Job<std::io::Result<export::Staged>>>,
     find: Option<Job<neolog_core::RowSet>>,
     step: Option<bool>,
-    global: Option<Job<GlobalCache>>,
 }
 
 impl NeoLogApp {
@@ -184,6 +189,20 @@ impl NeoLogApp {
                 self.status = msg.clone();
                 return;
             }
+            Edit::Calibrate(..) => {
+                self.status = "时间已校准 · 原文件未修改".into();
+                return;
+            }
+            Edit::Global(..) => {
+                if let Some(v) = child {
+                    self.activate_root(v);
+                    self.status = format!(
+                        "搜索结果 · {} 行 · 双击返回原文",
+                        self.session.visible_len(v)
+                    );
+                }
+                return;
+            }
             Edit::Plugin(_, plugin) => {
                 self.status = format!("已切换插件 {plugin}（时间轴已重建）");
                 return;
@@ -209,6 +228,7 @@ impl NeoLogApp {
             }
             Edit::Follow => {
                 self.follow = true;
+                self.monitor.begin();
                 self.tail = Default::default();
                 self.arm_watch();
                 self.ensure_watcher();
@@ -228,7 +248,12 @@ impl NeoLogApp {
                     }
                     self.tail.rotated = self.tail.paused;
                 }
-                if !self.tail.paused {
+                if !self.tail.paused
+                    && self
+                        .active
+                        .last()
+                        .is_some_and(|&v| self.session.view_docs(v).contains(d))
+                {
                     self.pending_scroll = Some(log_view::Scroll::End);
                 }
                 self.status = "日志已更新".into();
@@ -290,16 +315,14 @@ impl NeoLogApp {
             .map(|j| j.label("正在导出"))
             .or_else(|| bg.edit.as_ref().map(|e| e.job.label(e.op.title())))
             .or_else(|| bg.find.as_ref().map(|j| j.label("正在查找")))
-            .or_else(|| bg.global.as_ref().map(|j| j.label("全局搜索")))
     }
     pub(super) fn cancel_task(&mut self) {
-        if self.background.export.take().is_none() && self.background.edit.take().is_none() {
-            if self.background.find.take().is_some() {
-                self.background.step = None;
-                self.find_cache.error = Some("已取消，修改条件后重试".into());
-            } else {
-                self.background.global = None;
-            }
+        if self.background.export.take().is_none()
+            && self.background.edit.take().is_none()
+            && self.background.find.take().is_some()
+        {
+            self.background.step = None;
+            self.find_cache.error = Some("已取消，修改条件后重试".into());
         }
         self.status = "任务已取消".into();
     }
@@ -324,6 +347,18 @@ impl NeoLogApp {
                 let p = self.background.edit.take().unwrap();
                 match result.and_then(|r| r) {
                     Ok((s, child, op)) => {
+                        if let Edit::Reload(d, mode, _) = &op {
+                            let start = if *mode == ReloadMode::Rewrite {
+                                0
+                            } else {
+                                self.session.doc(*d).map_or(0, |d| d.len())
+                            };
+                            self.monitor.record(
+                                &s,
+                                &HashMap::from([(*d, start)]),
+                                &mut self.tail.paused,
+                            );
+                        }
                         if let (true, Some(&v), Edit::Reload(d, mode, _)) =
                             (self.tail.paused, self.active.last(), &op)
                         {
@@ -374,23 +409,6 @@ impl NeoLogApp {
                 }
             }
         }
-        if let Some(job) = &self.background.global {
-            if let Some(result) = job.poll(ctx) {
-                self.background.global = None;
-                match result {
-                    Ok(cache)
-                        if cache.revision == self.session.revision()
-                            && cache.query == self.find_input
-                            && cache.options == self.find_options =>
-                    {
-                        self.status = format!("全局搜索 · {} 条命中", cache.hits.len());
-                        self.global_cache = Some(cache);
-                    }
-                    Ok(_) => self.global_error = Some("条件已改变，请重新搜索".into()),
-                    Err(e) => self.global_error = Some(e),
-                }
-            }
-        }
     }
     pub(super) fn search_pending(&mut self, step: Option<bool>) -> bool {
         if self.background.find.is_none() {
@@ -425,46 +443,6 @@ impl NeoLogApp {
     pub(super) fn clear_find_job(&mut self) {
         self.background.find = None;
         self.background.step = None;
-    }
-    pub(super) fn queue_global(&mut self, matcher: SearchMatcher) {
-        let s = self.session.clone();
-        let query = self.find_input.clone();
-        let options = self.find_options;
-        self.background.global = Some(Job::start(move |token| {
-            let mut hits = Vec::new();
-            let mut truncated = false;
-            let total = s.total_lines();
-            let mut scanned = 0;
-            'docs: for doc in s.docs() {
-                for line in 0..doc.len() {
-                    if line % 1024 == 0 {
-                        token.report(scanned + line, total);
-                        if token.cancelled() {
-                            break 'docs;
-                        }
-                    }
-                    if matcher.is_match(&doc.line_text(line)) {
-                        if hits.len() >= 5000 {
-                            truncated = true;
-                            break 'docs;
-                        }
-                        hits.push(GlobalHit {
-                            doc: doc.id,
-                            line: line as u32,
-                        });
-                    }
-                }
-                scanned += doc.len();
-            }
-            GlobalCache {
-                options,
-                query,
-                revision: s.revision(),
-                matcher,
-                hits,
-                truncated,
-            }
-        }));
     }
 }
 

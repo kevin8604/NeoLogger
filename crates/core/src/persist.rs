@@ -38,6 +38,8 @@ pub struct SessionSnapshot {
     pub positions: Vec<ViewPosition>,
     #[serde(default)]
     pub leaves: Vec<(ViewId, ViewId)>,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub anomaly_rules: serde_json::Value,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub mcap_panels: std::collections::BTreeMap<std::path::PathBuf, serde_json::Value>,
 }
@@ -52,9 +54,15 @@ pub struct ViewPosition {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DocSnapshot {
+    #[serde(default)]
+    pub archive_member: Option<String>,
     pub path: PathBuf,
     pub plugin_id: String,
     pub day_base: i64,
+    #[serde(default)]
+    pub offset_ns: i64,
+    #[serde(default)]
+    pub zone_minutes: i32,
     #[serde(default)]
     pub encoding: String,
     #[serde(default)]
@@ -145,19 +153,37 @@ impl Session {
             }
             doc_map[index] = Some(docs.len() as u32);
             docs.push(DocSnapshot {
+                archive_member: doc.archive_member.clone(),
                 path: doc.path.clone(),
                 plugin_id: doc.plugin_id.clone(),
                 day_base: doc.day_base,
+                offset_ns: doc.offset_ns,
+                zone_minutes: doc.zone_minutes,
                 encoding: doc.encoding.id().to_string(),
                 missing: doc.missing,
             });
         }
+        // A frozen root and its entire branch are session-local. MCAP history
+        // children of real roots are still restored via their query.
+        let keep = |v: crate::ViewId| {
+            self.view_path(v)
+                .first()
+                .and_then(|id| self.view(*id))
+                .is_some_and(|n| match &n.base {
+                    Base::Doc(id) => self.doc(*id).is_some_and(|d| !d.ephemeral),
+                    Base::Merged(ids) => ids
+                        .iter()
+                        .all(|&id| self.doc(id).is_some_and(|d| !d.ephemeral)),
+                    _ => true,
+                })
+        };
         let map_doc = |id: crate::DocId| doc_map.get(id as usize).copied().flatten().unwrap_or(id);
         SessionSnapshot {
             version: VERSION,
             docs,
             views: self
                 .ordered_tabs()
+                .filter(|v| keep(v.id))
                 .map(|view| ViewSnapshot {
                     pinned: view.pinned,
                     id: view.id,
@@ -177,7 +203,12 @@ impl Session {
                     parent: view.parent,
                 })
                 .collect(),
-            roots: self.roots().to_vec(),
+            roots: self
+                .roots()
+                .iter()
+                .copied()
+                .filter(|&id| keep(id))
+                .collect(),
             bookmarks: self
                 .doc_ids()
                 .filter_map(|doc| {
@@ -219,6 +250,7 @@ impl Session {
             active: Vec::new(),
             positions: Vec::new(),
             leaves: Vec::new(),
+            anomaly_rules: Default::default(),
             mcap_panels: Default::default(),
         }
     }
@@ -243,9 +275,17 @@ impl Session {
         for saved in &snapshot.docs {
             let encoding = TextEncoding::parse(&saved.encoding);
             let id = self.docs.len() as DocId;
-            match crate::LogDoc::open_with(id, &saved.path, encoding) {
+            match crate::LogDoc::open_member(
+                id,
+                &saved.path,
+                saved.archive_member.as_deref(),
+                encoding,
+                &mut |_, _| true,
+            ) {
                 Ok(mut doc) => {
                     doc.day_base = saved.day_base;
+                    doc.offset_ns = saved.offset_ns;
+                    doc.zone_minutes = saved.zone_minutes.clamp(-840, 840);
                     if let Some(plugin) = self
                         .plugins
                         .all()
@@ -260,6 +300,9 @@ impl Session {
                 }
                 Err(_) => {
                     self.push_unavailable(&saved.path, &saved.plugin_id, saved.day_base, encoding);
+                    self.docs[id as usize].archive_member = saved.archive_member.clone();
+                    self.docs[id as usize].offset_ns = saved.offset_ns;
+                    self.docs[id as usize].zone_minutes = saved.zone_minutes.clamp(-840, 840);
                     missing += 1;
                 }
             }
@@ -586,16 +629,22 @@ mod tests {
             version: VERSION,
             docs: vec![
                 DocSnapshot {
+                    archive_member: None,
                     path: a.clone(),
                     plugin_id: "plain".to_string(),
                     day_base: 0,
+                    offset_ns: 0,
+                    zone_minutes: 0,
                     encoding: "utf-8".to_string(),
                     missing: false,
                 },
                 DocSnapshot {
+                    archive_member: None,
                     path: PathBuf::from("definitely-missing-neolog.log"),
                     plugin_id: "plain".to_string(),
                     day_base: 0,
+                    offset_ns: 0,
+                    zone_minutes: 0,
                     encoding: String::new(),
                     missing: false,
                 },
@@ -627,9 +676,12 @@ mod tests {
         let snapshot = SessionSnapshot {
             version: VERSION,
             docs: vec![DocSnapshot {
+                archive_member: None,
                 path: PathBuf::from("definitely-missing-neolog.log"),
                 plugin_id: "plain".to_string(),
                 day_base: 0,
+                offset_ns: 0,
+                zone_minutes: 0,
                 encoding: String::new(),
                 missing: false,
             }],
