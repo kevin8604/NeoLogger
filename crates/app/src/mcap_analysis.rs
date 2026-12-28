@@ -135,7 +135,7 @@ pub enum AnalysisAction {
     },
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Debug)]
 pub enum Dock {
     #[default]
     Bottom,
@@ -143,7 +143,7 @@ pub enum Dock {
     Float,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct PanelLayout {
     mode: Dock,

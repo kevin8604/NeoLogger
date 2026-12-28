@@ -11,7 +11,7 @@ struct Key {
     topic: String,
     field: String,
     time: i64,
-    seconds: u32,
+    pub(super) seconds: u32,
 }
 #[derive(Clone, Default)]
 pub(super) struct Sample {
@@ -30,7 +30,7 @@ pub(super) struct Linked {
     node: String,
     topic: String,
     field: String,
-    seconds: u32,
+    pub(super) seconds: u32,
     origin: Option<ViewId>,
     line: Option<LineRef>,
     last: Option<LineRef>,

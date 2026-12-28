@@ -223,6 +223,8 @@ pub struct Response {
     pub retry_end: bool,
     pub filtered: bool,
     search_result: bool,
+    numbers: bool,
+    delta: bool,
 }
 
 /// Row commands offered by the log context menu. The view only describes the
@@ -928,7 +930,12 @@ pub fn show(
     let font_size = opts.font_size.clamp(8.0, 32.0);
     let font = FontId::monospace(font_size);
     let char_w = ui.fonts(|fonts| fonts.glyph_width(&font, 'M'));
-    let row_h = row_height(ui.ctx(), font_size);
+    let row_h = row_height(ui.ctx(), font_size)
+        + match opts.prefs.density {
+            -1 => -1.5,
+            1 => 4.,
+            _ => 0.,
+        };
     let digits = session
         .view_docs(view)
         .iter()
@@ -939,8 +946,13 @@ pub fn show(
         .to_string()
         .len()
         .max(3);
-    let gutter_w =
-        if context.filtered { 14. } else { 0. } + 6.0 + 16.0 + char_w * digits as f32 + 10.0;
+    let gutter_w = if context.filtered { 14. } else { 0. }
+        + 6.0
+        + 16.0
+        + char_w
+            * ((if opts.prefs.line_numbers { digits } else { 0 })
+                + if opts.prefs.delta { 12 } else { 0 }) as f32
+        + 10.0;
     let find = opts.find;
     let rows_key = Some((view, session.rows_rev(view)));
     if row_cache.rows_key != rows_key {
@@ -950,6 +962,8 @@ pub fn show(
     row_cache.begin(session, font_size, find);
 
     let mut out = Response {
+        numbers: opts.prefs.line_numbers,
+        delta: opts.prefs.delta,
         filtered: context.filtered,
         search_result: opts.result_links
             || session
@@ -1645,7 +1659,21 @@ fn draw_row(
     painter.text(
         pos2(rect.left() + gutter_w - 8.0, rect.center().y),
         Align2::RIGHT_CENTER,
-        (lr.line as usize + 1).to_string(),
+        {
+            let number = if out.numbers {
+                (lr.line as usize + 1).to_string()
+            } else {
+                String::new()
+            };
+            if out.delta {
+                let prev = idx
+                    .checked_sub(1)
+                    .and_then(|i| context.line(session, view, i));
+                format!("{}  {number}", crate::columns::delta(session, lr, prev))
+            } else {
+                number
+            }
+        },
         FontId::monospace(font_size - 1.0),
         if out.selected == Some(lr) {
             theme::p().accent_strong
@@ -1925,7 +1953,21 @@ fn draw_columns_row(
     painter.text(
         pos2(rect.left() + gutter_w - 8.0, rect.center().y),
         Align2::RIGHT_CENTER,
-        (lr.line as usize + 1).to_string(),
+        {
+            let number = if out.numbers {
+                (lr.line as usize + 1).to_string()
+            } else {
+                String::new()
+            };
+            if out.delta {
+                let prev = idx
+                    .checked_sub(1)
+                    .and_then(|i| context.line(session, view, i));
+                format!("{}  {number}", crate::columns::delta(session, lr, prev))
+            } else {
+                number
+            }
+        },
         FontId::monospace(font_size - 1.0),
         if out.selected == Some(lr) {
             theme::p().accent_strong
@@ -2342,7 +2384,21 @@ fn draw_wrapped_row(
     painter.text(
         pos2(rect.left() + gutter_w - 8.0, rect.top() + row_h * 0.5),
         Align2::RIGHT_CENTER,
-        (lr.line as usize + 1).to_string(),
+        {
+            let number = if out.numbers {
+                (lr.line as usize + 1).to_string()
+            } else {
+                String::new()
+            };
+            if out.delta {
+                let prev = idx
+                    .checked_sub(1)
+                    .and_then(|i| context.line(session, view, i));
+                format!("{}  {number}", crate::columns::delta(session, lr, prev))
+            } else {
+                number
+            }
+        },
         FontId::monospace(font_size - 1.0),
         if out.selected == Some(lr) {
             theme::p().accent_strong

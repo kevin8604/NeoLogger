@@ -136,6 +136,7 @@ pub struct LogDoc {
     /// and are left out of the saved session.
     pub ephemeral: bool,
     pub retired: bool,
+    pub(crate) memory_only: bool,
 }
 
 /// Only the unterminated line and the newly added bytes are parsed.
@@ -248,13 +249,15 @@ impl LogDoc {
     }
 
     pub fn from_string(id: DocId, name: impl Into<PathBuf>, content: impl Into<String>) -> Self {
-        Self::from_text(
+        let mut doc = Self::from_text(
             id,
             name.into(),
             Text::Owned(Arc::new(content.into())),
             TextEncoding::Utf8,
             false,
-        )
+        );
+        doc.memory_only = true;
+        doc
     }
 
     fn from_text(
@@ -294,6 +297,7 @@ impl LogDoc {
             bag: None,
             ephemeral: false,
             retired: false,
+            memory_only: false,
         }
     }
 

@@ -79,6 +79,47 @@ impl NeoLogApp {
         self.status = format!("已定位到第 {} 行", line.line as usize + 1);
     }
 
+    pub(super) fn step_event(&mut self, forward: bool) {
+        let side = self.side_focused();
+        let Some(v) = (if side {
+            self.side_view
+        } else {
+            self.active.last().copied()
+        }) else {
+            return;
+        };
+        let top = if side { self.side_top } else { self.top_row };
+        let current = self
+            .focused_line()
+            .and_then(|l| self.session.row_index_of(v, l));
+        let row = current.map_or(top, |i| {
+            if forward {
+                i.saturating_add(1)
+            } else {
+                i.saturating_sub(1)
+            }
+        });
+        if row >= self.session.visible_len(v) {
+            return;
+        }
+        let end = if side {
+            self.side_bottom
+        } else {
+            self.bottom_row
+        };
+        if row < top || row >= end {
+            self.jump_row(v, row, side);
+        } else if side {
+            self.side_selected = self.session.line_ref(v, row);
+            self.side_selection = None;
+        } else {
+            if self.follow {
+                self.tail.paused = true;
+            }
+            self.selected = self.session.line_ref(v, row);
+            self.selection = None;
+        }
+    }
     pub(super) fn step_mark(&mut self, marks: bool, forward: bool) {
         let side = self.side_focused();
         let Some(v) = (if side {
@@ -332,6 +373,14 @@ impl NeoLogApp {
                 self.details.side = false;
                 self.step_mark(true, true);
             }
+            if ui
+                .small_button("清空全部书签")
+                .on_hover_text("工作区全部书签和备注 · Ctrl+Z 可撤销")
+                .clicked()
+            {
+                self.session.restore_marks(&Default::default());
+                self.status = "已清空书签 · Ctrl+Z 撤销".into();
+            }
             if ui.small_button("仅书签").clicked() {
                 self.fork_bookmarks();
             }
@@ -340,6 +389,15 @@ impl NeoLogApp {
         match self.notes.panel(ui, &self.session, v, self.selected) {
             Some(NoteAction::Jump(i)) => {
                 self.jump_row(v, i, false);
+                if !self.sidebar_pinned {
+                    self.set_sidebar(false);
+                }
+            }
+            Some(NoteAction::Anchor(l, i)) => {
+                self.anchors.lines[i] = Some(l);
+            }
+            Some(NoteAction::Locate(l)) => {
+                self.activate_doc_line(l.doc, l.line);
                 if !self.sidebar_pinned {
                     self.set_sidebar(false);
                 }

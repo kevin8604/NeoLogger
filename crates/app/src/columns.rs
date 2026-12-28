@@ -29,7 +29,7 @@ impl Kind {
         }
     }
 }
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Profile {
     order: Vec<Kind>,
     hidden: HashSet<Kind>,

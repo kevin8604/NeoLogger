@@ -24,6 +24,8 @@ struct Progress {
     cancel: AtomicBool,
     current: AtomicUsize,
     percent: AtomicUsize,
+    bytes: AtomicUsize,
+    total: AtomicUsize,
 }
 
 pub type Loaded = Vec<(PathBuf, std::io::Result<LogDoc>)>;
@@ -32,6 +34,7 @@ struct Running {
     job: Batch,
     progress: Arc<Progress>,
     worker: JoinHandle<Loaded>,
+    started: std::time::Instant,
 }
 
 #[derive(Default)]
@@ -63,8 +66,20 @@ impl Loader {
         let r = self.running.as_ref()?;
         let i = r.progress.current.load(Ordering::Relaxed);
         let name = r.job.paths.get(i)?.file_name()?.to_string_lossy();
+        let bytes = r.progress.bytes.load(Ordering::Relaxed);
+        let total = r.progress.total.load(Ordering::Relaxed);
+        let rate = bytes as f64 / r.started.elapsed().as_secs_f64().max(0.1) / 1048576.;
+        let extra = if total > 0 && r.job.paths.len() == 1 {
+            format!(
+                " · {:.1}/{:.1} MiB · {rate:.1} MiB/s",
+                bytes as f64 / 1048576.,
+                total as f64 / 1048576.
+            )
+        } else {
+            String::new()
+        };
         Some(format!(
-            "索引 {} / {} · {} · {}%",
+            "索引 {} / {} · {} · {}%{extra}",
             i + 1,
             r.job.paths.len(),
             name,
@@ -72,6 +87,14 @@ impl Loader {
         ))
     }
 
+    pub fn fraction(&self) -> Option<f32> {
+        let r = self.running.as_ref()?;
+        Some(
+            (r.progress.current.load(Ordering::Relaxed) as f32
+                + r.progress.percent.load(Ordering::Relaxed) as f32 / 100.)
+                / r.job.paths.len().max(1) as f32,
+        )
+    }
     pub fn cancel(&self) {
         if let Some(r) = &self.running {
             r.progress.cancel.store(true, Ordering::Relaxed);
@@ -99,6 +122,8 @@ impl Loader {
                     state.current.store(i, Ordering::Relaxed);
                     state.percent.store(0, Ordering::Relaxed);
                     let mut report = |offset: u64, size: u64| {
+                        state.bytes.store(offset as usize, Ordering::Relaxed);
+                        state.total.store(size as usize, Ordering::Relaxed);
                         state.percent.store(
                             (offset.saturating_mul(100) / size.max(1)) as usize,
                             Ordering::Relaxed,
@@ -145,6 +170,7 @@ impl Loader {
                 docs
             });
             self.running = Some(Running {
+                started: std::time::Instant::now(),
                 job,
                 progress,
                 worker,

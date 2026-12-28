@@ -48,8 +48,14 @@ pub struct TopicPreset {
     pub topics: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UserState {
+    #[serde(default)]
+    pub layouts: Vec<(String, crate::app::workspace_ui::Preset)>,
+    #[serde(default)]
+    pub recent_files: Vec<std::path::PathBuf>,
+    #[serde(default)]
+    pub commands: Vec<String>,
     #[serde(default)]
     pub schemes: Vec<crate::annotations::Scheme>,
     #[serde(default)]

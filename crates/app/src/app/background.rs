@@ -10,6 +10,13 @@ pub(super) enum Edit {
     Invert(ViewId, String),
     Named(ViewId, String, String, String, bool),
     Follow,
+    History(Box<undo::Change>, bool),
+    Relocate(DocId, PathBuf),
+    Reopen(
+        std::sync::Arc<neolog_core::session::ClosedTab>,
+        bool,
+        ViewId,
+    ),
     Calibrate(DocId, i64, i32),
     Global(Vec<DocId>, String, String),
     Merge(Vec<DocId>),
@@ -22,6 +29,9 @@ pub(super) enum Edit {
 impl Edit {
     fn apply(&mut self, s: &mut Session) -> Result<Option<ViewId>, String> {
         match self {
+            Self::History(change, _) => change.apply(s).map(|_| None),
+            Self::Relocate(d, p) => s.relocate(*d, p.clone()).map(|_| None),
+            Self::Reopen(tab, follow, _) => s.reopen_tab(tab, *follow).map(Some),
             Self::Calibrate(id, offset, zone) => s.calibrate(*id, *offset, *zone).map(|_| None),
             Self::Global(docs, title, q) => s.search_view(docs, &*title, q).map(Some),
             Self::Refresh(w, invalid, msg) => {
@@ -87,6 +97,9 @@ impl Edit {
 
     fn title(&self) -> &str {
         match self {
+            Self::History(..) => "正在恢复操作",
+            Self::Relocate(..) => "正在重新定位文件",
+            Self::Reopen(..) => "正在恢复标签",
             Self::Follow => "正在开启跟随",
             Self::Calibrate(..) => "正在校准时间",
             Self::Global(..) => "全局搜索",
@@ -104,11 +117,12 @@ impl Edit {
                 || matches!(self, Edit::Reload(..) | Edit::Follow | Edit::Refresh(..)))
     }
 }
+type EditResult = Result<(Session, Option<ViewId>, Edit), String>;
 struct Pending {
     op: Edit,
     revision: u64,
     active: Option<ViewId>,
-    job: Job<Result<(Session, Option<ViewId>, Edit), String>>,
+    job: Job<EditResult>,
 }
 #[derive(Default)]
 pub(super) struct Background {
@@ -136,7 +150,13 @@ impl NeoLogApp {
             _ => true,
         };
         if !large {
+            let change = undo::History::before_edit(&self.session, &op);
             let result = op.apply(&mut self.session);
+            if result.is_ok() {
+                if let Some(c) = change {
+                    self.history.record(c);
+                }
+            }
             self.finish_edit(op, result);
             return;
         }
@@ -171,7 +191,37 @@ impl NeoLogApp {
             }
         };
         match &op {
+            Edit::History(inverse, redo) => {
+                self.finish_history(*inverse.clone(), *redo);
+                return;
+            }
+            Edit::Relocate(..) => {
+                self.history = Default::default();
+                self.arm_watch();
+                self.status = "已重新定位文件".into();
+                return;
+            }
+            Edit::Reopen(tab, _, leaf) => {
+                self.history.forget(tab);
+                self.history.reset_cache();
+                self.tabs
+                    .closed
+                    .retain(|(t, _)| !std::sync::Arc::ptr_eq(t, tab));
+                for d in self.session.docs().iter().filter(|d| !d.retired) {
+                    self.closed_paths.remove(&d.path);
+                }
+                if self.follow {
+                    self.arm_watch();
+                    self.ensure_watcher();
+                }
+                self.set_active_path(self.session.view_path(*leaf));
+                self.status = "已恢复关闭的标签及其子视图".into();
+                return;
+            }
             Edit::Refresh(w, invalid, msg) => {
+                if !invalid.is_empty() {
+                    self.history = Default::default();
+                }
                 self.watch = w.clone();
                 if self.watch.len() != self.session.docs().len() {
                     self.arm_watch();
@@ -208,6 +258,7 @@ impl NeoLogApp {
                 return;
             }
             Edit::Encoding(doc, encoding) => {
+                self.history = Default::default();
                 self.invalidate_positions(*doc);
                 self.status = format!("已按 {} 重新读取", encoding.label());
                 return;
@@ -242,6 +293,7 @@ impl NeoLogApp {
                     w.missing = false;
                 }
                 if *mode == ReloadMode::Rewrite {
+                    self.history = Default::default();
                     self.invalidate_positions(*d);
                     if self.selected.is_some_and(|l| l.doc == *d) {
                         self.selected = None;
@@ -299,6 +351,32 @@ impl NeoLogApp {
         let s = self.session.clone();
         self.background.export = Some(Job::start(move |ctl| request.prepare(&s, id, path, &ctl)));
     }
+    pub(super) fn export_interval(&mut self, v: ViewId, a: i64, b: i64) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("interval.csv")
+            .save_file()
+        else {
+            return;
+        };
+        let mut s = self.session.clone();
+        self.background.export = Some(Job::start(move |token| {
+            s.set_scan_control(Some(token.clone()));
+            let child = s
+                .derive_range(
+                    v,
+                    a,
+                    b.saturating_add(1),
+                    &[],
+                    neolog_core::McapClock::LogTime,
+                    None,
+                )
+                .map_err(std::io::Error::other)?;
+            export::Staged::prepare(&s, child, export::ExportFormat::Csv, path, |i, n| {
+                token.report(i, n);
+                !token.cancelled()
+            })
+        }));
+    }
     pub(super) fn queue_export(&mut self, v: ViewId, format: export::ExportFormat, path: PathBuf) {
         let s = self.session.clone();
         self.background.export = Some(Job::start(move |token| {
@@ -307,6 +385,25 @@ impl NeoLogApp {
                 !token.cancelled()
             })
         }));
+    }
+    pub(super) fn pending_tasks(&self) -> Vec<String> {
+        let mut tasks = vec![];
+        if let Some(t) = &self.background.edit {
+            tasks.push(t.job.label(t.op.title()));
+        }
+        if let Some(t) = &self.background.find {
+            tasks.push(t.label("查找"));
+        }
+        if let Some(t) = &self.background.export {
+            tasks.push(t.label("导出"));
+        }
+        if let Some(t) = &self.report {
+            tasks.push(t.label("生成报告"));
+        }
+        if let Some(t) = self.loader.status() {
+            tasks.push(t);
+        }
+        tasks
     }
     pub(super) fn task_status(&self) -> Option<String> {
         let bg = &self.background;
@@ -375,6 +472,9 @@ impl NeoLogApp {
                                 rewrite,
                                 &HashMap::from([(*d, old)]),
                             );
+                        }
+                        if let Some(c) = undo::History::before_edit(&self.session, &op) {
+                            self.history.record(c);
                         }
                         self.session = s;
                         self.finish_edit(op, Ok(child));

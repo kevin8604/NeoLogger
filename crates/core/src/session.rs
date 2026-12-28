@@ -124,6 +124,7 @@ mod ordinary_tests;
 mod scan;
 mod tabs;
 pub use scan::ScanControl;
+pub use tabs::{ClosedTab, Marks};
 
 #[derive(Clone)]
 pub struct Session {

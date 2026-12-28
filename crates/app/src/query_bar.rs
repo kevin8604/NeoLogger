@@ -99,36 +99,17 @@ pub fn sample_fields(s: &Session, v: ViewId) -> Vec<String> {
     fields.into_iter().collect()
 }
 
-fn simple(query: &str) -> Option<Vec<(bool, String)>> {
-    if query.contains(['(', ')', '"', '|']) {
-        return None;
-    }
-    let mut terms = vec![];
-    for t in query.split_whitespace() {
-        if ["AND", "OR", "NOT", "!"]
-            .iter()
-            .any(|op| t.eq_ignore_ascii_case(op))
-        {
-            return None;
-        }
-        if parse_query(t).is_err() {
-            return None;
-        }
-        terms.push((true, t.to_owned()));
-    }
-    Some(terms)
-}
+include!("query_visual.rs");
 #[derive(Default)]
 pub struct Bar {
     pub history: Vec<String>,
     previous: String,
     choice: usize,
     owner: Option<ViewId>,
-    parts: Option<Vec<(bool, String)>>,
+    visual: Visual,
     fields: Vec<String>,
     sampled: Option<(ViewId, u64)>,
     parsed: Option<(String, Result<neolog_core::Query, String>)>,
-    preview: Option<(ViewId, u64, String)>,
 }
 impl Bar {
     pub fn new(history: Vec<String>) -> Self {
@@ -136,6 +117,10 @@ impl Bar {
             history,
             ..Default::default()
         }
+    }
+    pub fn reset_visual(&mut self) {
+        self.owner = None;
+        self.visual.draft = None;
     }
     pub fn remember(&mut self, q: &str) {
         let q = q.trim();
@@ -149,47 +134,20 @@ impl Bar {
     fn parse(&mut self, q: &str) {
         if self.parsed.as_ref().is_none_or(|(last, _)| last != q) {
             self.parsed = Some((q.to_string(), parse_query(q)));
-            self.preview = None;
         }
     }
-    fn estimate(&mut self, s: &Session, v: ViewId) -> String {
-        if let Some((id, rev, label)) = &self.preview {
-            if *id == v && *rev == s.rows_rev(v).max(s.highlight_rev()).max(s.bookmark_rev()) {
-                return label.clone();
-            }
-        }
-        let Some((_, Ok(q))) = &self.parsed else {
-            return String::new();
+    pub fn feedback(&mut self, ui: &mut Ui, s: &Session, v: ViewId, q: &str, width: f32) {
+        let label = match &self.parsed {
+            Some((_, Err(e))) if !q.is_empty() => e.clone(),
+            _ => self.visual.preview.poll(ui.ctx(), s, v, q),
         };
-        let n = s.visible_len(v);
-        let mut total = 0;
-        let mut hits = 0;
-        for i in (0..n).step_by(n.div_ceil(512).max(1)) {
-            let Some(lr) = s.line_ref(v, i) else { continue };
-            if s.doc(lr.doc).is_some_and(|d| d.bag().is_some()) {
-                return "录包请派生后查看实际命中数".into();
-            }
-            let text = s.line_text(lr);
-            total += 1;
-            hits += usize::from(q.matches(&MatchCtx {
-                event_head: None,
-                text: &text,
-                plugin: s.plugin_for(lr.doc),
-                time: s.line_time(lr).unwrap_or(0),
-                highlighted: q.uses_highlights() && s.rules_for(lr).any(|r| r.is_match(&text)),
-                bookmarked: s.is_bookmarked(lr),
-            }));
-        }
-        let label = format!(
-            "采样 {total} 行，预计直接命中约 {} 行（不计上下文与堆栈扩展）",
-            hits * n / total.max(1)
-        );
-        self.preview = Some((
-            v,
-            s.rows_rev(v).max(s.highlight_rev()).max(s.bookmark_rev()),
-            label.clone(),
+        ui.add_sized(
+            [width, 18.],
+            egui::Label::new(egui::RichText::new(&label).size(11.)).truncate(),
+        )
+        .on_hover_text(format!(
+            "{label}\n当前视图内直接命中，不计额外上下文与堆栈扩展。大文件最多抽样 1024 行。"
         ));
-        label
     }
     #[allow(clippy::too_many_arguments)]
     pub fn editor(
@@ -204,10 +162,34 @@ impl Bar {
     ) -> egui::Response {
         if self.previous != *q || view != self.owner {
             self.owner = view;
-            self.parts = simple(q);
+            self.visual.parts = simple(q);
+            self.visual.draft = None;
             self.previous = q.clone();
         }
         self.parse(q);
+        if focus {
+            self.visual.enabled = false;
+        }
+        let visual = self.visual.enabled && self.visual.parts.is_some();
+        let toggle = ui
+            .add_enabled(
+                self.visual.parts.is_some(),
+                egui::Button::new(if visual { "表达式" } else { "条件" }),
+            )
+            .on_disabled_hover_text("包含分组、引号等复杂语法，保留原表达式")
+            .on_hover_text("切换条件标签 / 表达式");
+        if toggle.clicked() {
+            self.visual.enabled = !visual;
+            self.visual.draft = None;
+        }
+        if self.visual.enabled && self.visual.parts.is_some() {
+            if let Some(v) = view {
+                let r = self.visual.chips(ui, width, q, s, v);
+                self.previous = q.clone();
+                self.parse(q);
+                return r;
+            }
+        }
         let invalid = matches!(self.parsed, Some((_, Err(_))));
         let mut layout = |ui: &Ui, text: &str, _: f32| {
             let mut job = LayoutJob::default();
@@ -259,14 +241,6 @@ impl Bar {
             self.parse(q);
         }
         if let Some(v) = view {
-            if r.hovered() && !q.trim().is_empty() {
-                let label = if let Some((_, Err(e))) = &self.parsed {
-                    e.clone()
-                } else {
-                    self.estimate(s, v)
-                };
-                r.clone().on_hover_text(label);
-            }
             let id = r.id.with("completion");
             let active = ui.memory(|m| m.is_popup_open(id));
             let prefix = q
@@ -368,54 +342,6 @@ impl Bar {
                 ui.memory_mut(|m| m.close_popup());
             }
         }
-        let label = self
-            .parts
-            .as_ref()
-            .filter(|p| !p.is_empty())
-            .map(|p| format!("条件 {}/{} ▾", p.iter().filter(|p| p.0).count(), p.len()))
-            .unwrap_or_else(|| "条件 ▾".into());
-        ui.menu_button(label, |ui| {
-            if let Some(parts) = &mut self.parts {
-                let mut remove = None;
-                let mut changed = false;
-                for (i, (on, label)) in parts.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        changed |= ui.checkbox(on, label.as_str()).changed();
-                        if ui.small_button("×").clicked() {
-                            remove = Some(i);
-                        }
-                    });
-                }
-                if let Some(i) = remove {
-                    parts.remove(i);
-                    changed = true;
-                }
-                if changed {
-                    *q = parts
-                        .iter()
-                        .filter(|t| t.0)
-                        .map(|t| t.1.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    self.previous = q.clone();
-                }
-            } else {
-                ui.weak("复杂表达式请在输入框中编辑");
-            }
-            ui.separator();
-            ui.menu_button("查询历史", |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(280.)
-                    .show(ui, |ui| {
-                        for item in &self.history {
-                            if ui.button(item).clicked() {
-                                replace = Some(item.clone());
-                                ui.close_menu();
-                            }
-                        }
-                    });
-            });
-        });
         if let Some(value) = replace {
             *q = value;
             edit.state
@@ -483,7 +409,7 @@ mod tests {
         let doc = s.open_text("data.log", "id=abc x=5\n{\"request\":{\"cost\":25}}\n");
         let v = s.create_doc_view(doc).unwrap();
         assert_eq!(sample_fields(&s, v), ["id", "request.cost", "x"]);
-        assert!(simple("error OR timeout").is_none());
+        assert!(simple("error OR timeout").is_some());
         assert!(simple("error !debug").is_some());
         assert_eq!(append("a OR b", "c", Join::Not), "(a OR b) !(c)");
         assert!(parse_query("level:error").is_ok());

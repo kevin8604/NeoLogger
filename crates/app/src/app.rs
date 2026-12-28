@@ -1,12 +1,16 @@
 mod analysis;
 mod background;
 pub(crate) mod cases;
+mod chrome;
 mod linked;
 mod monitor;
 mod patterns;
+mod quick;
 mod report;
 mod spaces;
 mod tabs;
+mod undo;
+pub(crate) mod workspace_ui;
 use background::Edit;
 mod text_tools;
 use std::collections::{HashMap, HashSet};
@@ -43,6 +47,9 @@ pub struct NeoLogApp {
     session: Session,
     active: Vec<ViewId>,
     tabs: tabs::TabState,
+    chrome: chrome::Chrome,
+    tools: workspace_ui::Tools,
+    history: undo::History,
     /// Last destination of each file and each independently visited branch.
     leaves: HashMap<ViewId, ViewId>,
     filter_focus: bool,
@@ -66,6 +73,7 @@ pub struct NeoLogApp {
     cases: cases::Cases,
     link: linked::Linked,
     spaces: spaces::Spaces,
+    report_options: Option<(ViewId, report::Options)>,
     report: Option<crate::jobs::Job<Result<PathBuf, String>>>,
     tail: crate::ordinary::Follow,
     focus_reading: bool,
@@ -89,6 +97,7 @@ pub struct NeoLogApp {
     side_scroll: Option<log_view::Scroll>,
     side_offset: f32,
     side_top: usize,
+    side_bottom: usize,
     bottom_row: usize,
     split_ratio: f32,
     side_wrap: log_view::WrapCache,
@@ -263,7 +272,7 @@ struct PendingHighlight {
     word: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 enum Reading {
     Plain,
     Wrap,
@@ -413,7 +422,7 @@ impl NeoLogApp {
                 Err(error) => status = format!("会话恢复失败: {error}"),
             },
             Ok(None) => {}
-            Err(error) => status = format!("{error}"),
+            Err(error) => status = error.to_string(),
         }
 
         if !restored {
@@ -476,6 +485,16 @@ impl NeoLogApp {
             active,
             leaves: Default::default(),
             tabs: Default::default(),
+            history: Default::default(),
+            tools: workspace_ui::Tools {
+                layouts: user.layouts,
+                ..Default::default()
+            },
+            chrome: chrome::Chrome {
+                recent: user.recent_files,
+                commands: user.commands,
+                ..Default::default()
+            },
             filter_focus: false,
             filter_error: None,
             filter_help: false,
@@ -497,6 +516,7 @@ impl NeoLogApp {
             cases: Default::default(),
             link: Default::default(),
             spaces: Default::default(),
+            report_options: None,
             report: None,
             tail: Default::default(),
             focus_reading: false,
@@ -528,6 +548,7 @@ impl NeoLogApp {
             side_scroll: None,
             side_offset: 0.0,
             side_top: 0,
+            side_bottom: 0,
             bottom_row: 0,
             split_ratio: 0.5,
             side_wrap: log_view::WrapCache::default(),
@@ -676,7 +697,7 @@ impl NeoLogApp {
                         if watch.missing || watch.stamp.is_none() {
                             return Some(ChangeKind::Rewrite);
                         }
-                        change_kind(&doc.path, &watch.stamp.unwrap(), &stamp).or_else(|| {
+                        change_kind(&doc.path, &watch.stamp.unwrap(), &stamp).or({
                             if indexed < stamp.len {
                                 Some(ChangeKind::Append)
                             } else if indexed > stamp.len {
@@ -795,6 +816,7 @@ impl NeoLogApp {
                             report.lines.saturating_sub(old_lines)
                         )),
                         ChangeKind::Rewrite => {
+                            self.history = Default::default();
                             rewritten.push(doc_id as DocId);
                             notes.push(format!(
                                 "{name} 已轮转/重写（{} 行，丢弃 {} 个书签）",
@@ -1136,6 +1158,42 @@ impl NeoLogApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.palette_keys(ctx) {
+            return;
+        }
+        if !ctx.wants_keyboard_input() {
+            for (key, redo) in [(Key::Z, false), (Key::Y, true)] {
+                if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, key)) {
+                    self.undo_change(redo);
+                    return;
+                }
+            }
+        }
+        if self.tools.peek.is_some()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.tools.peek = None;
+            return;
+        }
+        if !ctx.wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::Enter))
+        {
+            self.tools.peek = self.focused_line();
+            if self.tools.peek.is_none() {
+                self.status = "请先选择要预览的事件".into();
+            }
+            return;
+        }
+        if self.chrome.quick.is_some()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.chrome.quick = None;
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::ALT, Key::T)) {
+            self.reopen_closed();
+            return;
+        }
         if self.tab_shortcut(ctx) {
             return;
         }
@@ -1340,7 +1398,24 @@ impl NeoLogApp {
         if ctx.wants_keyboard_input() {
             return;
         }
+        if self.details.open && self.snapshot_doc().is_none() && !ctx.memory(|m| m.any_popup_open())
+        {
+            for (key, forward) in [(Key::ArrowUp, false), (Key::ArrowDown, true)] {
+                if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+                    self.step_event(forward);
+                    return;
+                }
+            }
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::W)) {
+            self.close_active_view();
+            return;
+        }
         if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::W)) {
+            if self.active.len() > 1 {
+                self.remove_active_level();
+                return;
+            }
             self.close_active_view();
             return;
         }
@@ -1471,6 +1546,9 @@ impl NeoLogApp {
 
     fn save_user_state(&mut self) {
         let state = config::UserState {
+            layouts: self.tools.layouts.clone(),
+            recent_files: self.chrome.recent.clone(),
+            commands: self.chrome.commands.clone(),
             schemes: self.schemes.clone(),
             query_history: self.query_bar.history.clone(),
             find_history: self.find_history.clone(),
@@ -1884,7 +1962,11 @@ impl NeoLogApp {
                                 ("F2 / Shift+F2","下一 / 上一书签"),
                                 ("Ctrl+H","高亮所选文字"),
                                 ("Ctrl+F3 / Ctrl+Shift+F3","下一 / 上一高亮"),
-                                ("Ctrl+W", "关闭当前标签页（含其派生视图）"),
+                                ("Ctrl+W", "关闭当前层标签及子分支"),
+                                ("Ctrl+Shift+W","关闭整个文件标签"),
+                                ("Ctrl+Alt+T","恢复最近关闭的标签"),
+                                ("Ctrl+P / Ctrl+Shift+P","切换视图 / 命令面板"),
+                                ("Alt+Enter","原文预览 · Esc 收起"),
                                 ("Alt+F2", "重命名当前视图 / 写备注"),
                                 ("Ctrl+C", "复制选区；无选区时复制当前行"),
                                 ("Ctrl+A", "选择当前视图的全部日志行"),
@@ -1920,7 +2002,7 @@ impl NeoLogApp {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "点击「全部」回到对应父视图。切换分支会恢复上次查看的位置。过滤标签最多占两行，更早的层级可从视图树进入。固定标签后，其所在分支会保留到取消固定。",
+                                "点击「全部」回到对应父视图。切换分支会恢复上次查看的位置。过滤标签只占一行，点击路径箭头切换分支。固定标签后，其所在分支会保留到取消固定。",
                             )
                             .size(10.5)
                             .color(theme::p().faint),
@@ -2170,7 +2252,7 @@ impl NeoLogApp {
                     .map(|d| (id, d.path.clone()))
             })
             .collect();
-        self.session.remove_view(root);
+        self.remember_closed(root);
         for (id, path) in paths {
             if self.session.doc(id).is_none() && (self.watcher.is_some() || self.follow) {
                 self.closed_paths.insert(path);
@@ -2397,6 +2479,7 @@ impl NeoLogApp {
         self.navigation = navigation::History::default();
         self.leaves.clear();
         self.tabs = Default::default();
+        self.history = Default::default();
         self.tab_mru.clear();
         self.side_view = None;
         self.side_scroll = None;
@@ -2478,6 +2561,11 @@ impl NeoLogApp {
         let mut errors = Vec::new();
         let mut added = Vec::new();
         for (path, result) in loaded {
+            if result.is_ok() && !matches!(destination, Destination::Follow) {
+                self.chrome.recent.retain(|p| p != &path);
+                self.chrome.recent.insert(0, path.clone());
+                self.chrome.recent.truncate(16);
+            }
             if matches!(destination, Destination::Follow) {
                 if self.closed_paths.contains(&path) {
                     continue;
@@ -2656,7 +2744,7 @@ impl NeoLogApp {
             return;
         }
         self.forget_tabs(id);
-        self.session.remove_view(id);
+        self.remember_closed(id);
         self.navigation.prune(&self.session, None);
         if showing {
             self.set_active_path(self.session.view_path(parent));
@@ -3415,6 +3503,15 @@ impl NeoLogApp {
     }
 
     fn edit_menu(&mut self, ui: &mut Ui) {
+        if ui.button("撤销    Ctrl+Z").clicked() {
+            self.undo_change(false);
+            ui.close_menu();
+        }
+        if ui.button("重做    Ctrl+Y").clicked() {
+            self.undo_change(true);
+            ui.close_menu();
+        }
+        ui.separator();
         let has_selection = self
             .selection
             .is_some_and(|selection| !selection.is_empty())
@@ -3551,6 +3648,8 @@ impl NeoLogApp {
     }
 
     fn display_menu(&mut self, ui: &mut Ui) {
+        ui.menu_button("工作区布局", |ui| self.layout_menu(ui));
+        ui.menu_button("阅读密度", |ui| self.density_menu(ui));
         ui.menu_button("故障分析", |ui| self.case_menu(ui));
         if menu_item(
             ui,
@@ -3571,6 +3670,7 @@ impl NeoLogApp {
             ui.close_menu();
         }
         ui.checkbox(&mut self.read_prefs.ruler, "普通日志行概览");
+        ui.checkbox(&mut self.read_prefs.quick_actions, "选中文字显示快捷操作");
         ui.menu_button("折叠设置", |ui| {
             ui.checkbox(&mut self.read_prefs.stacks, "多行事件与堆栈");
             ui.checkbox(&mut self.read_prefs.repeats, "连续相同文本");
@@ -3772,16 +3872,22 @@ impl NeoLogApp {
             .and_then(|id| self.session.view(id))
             .and_then(|view| view.parent)
             .is_some();
-        if menu_item(ui, theme::ICON_CLOSE, "关闭当前子标签", None, has_parent) {
+        if menu_item(
+            ui,
+            theme::ICON_CLOSE,
+            "关闭当前子标签",
+            Some("Ctrl+W"),
+            has_parent,
+        ) {
             self.remove_active_level();
         }
         ui.separator();
         if menu_item(
             ui,
             theme::ICON_CLOSE,
-            "关闭当前标签页",
-            Some("Ctrl+W"),
-            self.active.first().is_some(),
+            "关闭整个文件标签",
+            Some("Ctrl+Shift+W"),
+            !self.active.is_empty(),
         ) {
             self.close_active_view();
         }
@@ -3974,116 +4080,111 @@ impl NeoLogApp {
                     }
                 }
             }
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(theme::marked(theme::ICON_OPEN_FILE, "打开"))
-                            .size(12.0)
-                            .color(p.text),
-                    )
-                    .frame(false)
-                    .min_size(egui::Vec2::new(0.0, 22.0)),
-                )
-                .on_hover_text("打开日志文件 (Ctrl+O)")
-                .clicked()
-            {
-                self.open_requested = true;
-            }
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(theme::marked(theme::ICON_FIND, "查找"))
-                            .size(12.0)
-                            .color(if self.find_open {
-                                p.accent_strong
-                            } else {
-                                p.text
-                            }),
-                    )
-                    .frame(false)
-                    .min_size(egui::Vec2::new(0.0, 22.0)),
-                )
-                .on_hover_text("在当前视图查找，浮在日志右上角 (Ctrl+F)")
-                .clicked()
-            {
-                if self.find_open {
-                    self.find_open = false;
-                } else {
-                    self.open_find();
-                }
-            }
-            let (line, _) =
-                ui.allocate_exact_size(egui::Vec2::new(1.0, 16.0), egui::Sense::hover());
-            ui.painter().rect_filled(line, 0.0, p.border_soft);
-
             action = self.file_tabs(ui);
         });
         self.nested_rows(ui, action);
     }
 
     fn filter_bar(&mut self, ui: &mut Ui) {
+        let Some(&v) = self.active.last() else {
+            return;
+        };
         let focus = std::mem::take(&mut self.filter_focus);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(
-                RichText::new(theme::marked(theme::ICON_FILTER, "过滤"))
-                    .size(11.0)
-                    .color(theme::p().faint),
-            );
-            let width = (ui.available_width() - 440.).clamp(120., 680.);
-            let view = self.active.last().copied();
-            let levels = view
-                .map(|v| stats::cached_levels(&mut self.stats_cache, &self.session, v, ui.ctx()))
-                .unwrap_or_default();
-            let resp = self.query_bar.editor(
+            ui.spacing_mut().item_spacing.x = 4.;
+            ui.spacing_mut().button_padding.x = 5.;
+            let space = ui.available_width();
+            let info = if space > 920. {
+                205.
+            } else if space > 630. {
+                105.
+            } else {
+                0.
+            };
+            let width = (space - info - 200.).max(60.);
+            let levels = stats::cached_levels(&mut self.stats_cache, &self.session, v, ui.ctx());
+            let before = self.filter_input.clone();
+            let r = self.query_bar.editor(
                 ui,
                 &mut self.filter_input,
                 &self.session,
-                view,
+                Some(v),
                 width,
                 levels,
                 focus,
             );
-            if resp.changed() {
+            if r.changed() {
                 self.filter_error = None;
+                if !r.has_focus() && before != self.filter_input {
+                    self.history.record(undo::Change::Draft(v, before));
+                }
             }
-            let enter = resp.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+            if info > 0. {
+                self.query_bar
+                    .feedback(ui, &self.session, v, &self.filter_input, info);
+            }
             if ui
-                .button(theme::marked(theme::ICON_DERIVE, "派生"))
-                .on_hover_text("在当前视图下新开一个子标签，父视图还在")
+                .button(theme::marked(theme::ICON_FILTER, "过滤"))
+                .on_hover_text("新建过滤子视图 · Enter")
                 .clicked()
-                || enter
+                || r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
             {
                 self.fork_active();
             }
-            if ui
-                .button(theme::marked(theme::ICON_CLEAR, "反过滤"))
-                .on_hover_text("新开一个子标签，显示被当前条件排除的行。再点一次回到原条件")
-                .clicked()
-            {
-                self.invert_active();
-            }
-            if ui
-                .add_enabled(
+            ui.menu_button("▾", |ui| {
+                if menu_item(
+                    ui,
+                    theme::ICON_DERIVE,
+                    "新建过滤子视图",
+                    Some("Enter"),
+                    true,
+                ) {
+                    self.fork_active();
+                }
+                if menu_item(
+                    ui,
+                    theme::ICON_REPLACE,
+                    "更新当前视图",
+                    None,
                     self.can_replace(),
-                    egui::Button::new(theme::marked(theme::ICON_REPLACE, "替换当前")),
-                )
-                .on_disabled_hover_text("保留完整日志，请用派生创建子标签")
-                .on_hover_text("改写这一级的过滤，不新增层级")
-                .clicked()
-            {
-                self.apply_filter();
-            }
+                ) {
+                    self.apply_filter();
+                }
+                if menu_item(ui, theme::ICON_CLEAR, "排除匹配结果", None, true) {
+                    self.invert_active();
+                }
+                if menu_item(ui, theme::ICON_COMPARE, "在右侧对照打开", None, true) {
+                    self.fork_from(v, self.filter_input.clone(), true);
+                }
+                ui.separator();
+                if menu_item(ui, theme::ICON_PRESET, "保存或使用预设", None, true) {
+                    self.preset_name = truncate_chars(self.filter_input.trim(), 24);
+                    self.preset_open = true;
+                }
+                ui.menu_button("最近的查询", |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(280.)
+                        .show(ui, |ui| {
+                            for item in &self.query_bar.history {
+                                if ui
+                                    .button(truncate_chars(item, 48))
+                                    .on_hover_text(item)
+                                    .clicked()
+                                {
+                                    self.filter_input = item.clone();
+                                    self.filter_error = None;
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                });
+                if menu_item(ui, theme::ICON_HELP, "过滤语法", None, true) {
+                    self.filter_help = true;
+                }
+            });
             if ui
-                .button(theme::ICON_HELP.to_string())
-                .on_hover_text("过滤语法")
-                .clicked()
-            {
-                self.filter_help = !self.filter_help;
-            }
-            if ui
-                .button(theme::marked(theme::ICON_PRESET, "预设"))
-                .on_hover_text("保存或套用查询")
+                .small_button(theme::ICON_PRESET.to_string())
+                .on_hover_text("查询预设")
                 .clicked()
             {
                 self.preset_name = truncate_chars(self.filter_input.trim(), 24);
@@ -4091,11 +4192,7 @@ impl NeoLogApp {
             }
         });
         if let Some(error) = &self.filter_error {
-            ui.label(
-                RichText::new(error)
-                    .size(11.0)
-                    .color(theme::ink(Severity::Error.color())),
-            );
+            ui.colored_label(theme::ink(Severity::Error.color()), error);
         }
     }
 
@@ -4188,6 +4285,15 @@ impl NeoLogApp {
                 .unwrap_or_default()
         };
         match action {
+            Action::Query(q) => {
+                if let Some(v) = self
+                    .side_view
+                    .filter(|_| self.details.side)
+                    .or_else(|| self.active.last().copied())
+                {
+                    self.fork_from(v, q, self.details.side && self.side_view.is_some());
+                }
+            }
             Action::Raw(line) => self.inspect_payload(line),
             Action::Related(line) => self.open_time_window(line),
             Action::History(line, field) => self.open_mcap_history(
@@ -4549,16 +4655,7 @@ impl NeoLogApp {
     }
 
     fn files_panel(&mut self, ui: &mut Ui) {
-        let docs: Vec<(
-            DocId,
-            String,
-            usize,
-            String,
-            String,
-            usize,
-            TextEncoding,
-            bool,
-        )> = self
+        let docs: Vec<_> = self
             .session
             .docs()
             .iter()
@@ -4643,7 +4740,9 @@ impl NeoLogApp {
                 });
                 ui.horizontal(|ui| {
                     ui.add_space(24.0);
-                    if self.session.doc(*doc_id).is_some_and(|d| d.bag().is_some()) {
+                    if *missing {
+                        self.relocate_button(ui, *doc_id);
+                    } else if self.session.doc(*doc_id).is_some_and(|d| d.bag().is_some()) {
                         ui.label(RichText::new("MCAP · 二进制").size(11.0));
                     } else {
                         egui::ComboBox::from_id_salt(("plugin", *doc_id))
@@ -4978,6 +5077,7 @@ impl NeoLogApp {
             }
             return;
         }
+        self.split_frame(ui.ctx());
         let applying_main = self.pending_scroll.is_some();
         let applying_side = self.side_scroll.is_some();
         if self.side_view.is_none() || self.focus_reading {
@@ -4995,6 +5095,20 @@ impl NeoLogApp {
         }
         let area = ui.available_rect_before_wrap();
         let w = area.width().max(1.0);
+        if let Some(right) = self.tools.split.maximized {
+            let mut pane = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("compare", right))
+                    .max_rect(area),
+            );
+            self.pane_header(&mut pane, right);
+            if right {
+                self.paint_side(&mut pane);
+            } else {
+                self.paint_active(&mut pane);
+            }
+            return;
+        }
         let x = area.left() + w * self.split_ratio;
         let handle = egui::Rect::from_min_max(
             egui::pos2(x - 3.0, area.top()),
@@ -5040,10 +5154,42 @@ impl NeoLogApp {
             if pane.rect_contains_pointer(rect) && pane.input(|i| i.pointer.any_pressed()) {
                 self.details.side = right;
             }
+            self.pane_header(&mut pane, right);
+            let old = if right {
+                self.side_selected
+            } else {
+                self.selected
+            };
             if right {
                 self.paint_side(&mut pane);
             } else {
                 self.paint_active(&mut pane);
+            }
+            if self.details.side == right {
+                pane.painter()
+                    .rect_stroke(rect, 0., egui::Stroke::new(1.0_f32, theme::p().accent));
+            }
+            let new = if right {
+                self.side_selected
+            } else {
+                self.selected
+            };
+            if old != new {
+                if let Some(l) = new {
+                    if let Some(other) = if right {
+                        self.active.last().copied()
+                    } else {
+                        self.side_view
+                    } {
+                        if self.session.row_index_of(other, l).is_some() {
+                            if right {
+                                self.selected = Some(l);
+                            } else {
+                                self.side_selected = Some(l);
+                            }
+                        }
+                    }
+                }
             }
         }
         self.finish_sync(applying_main, applying_side);
@@ -5081,6 +5227,37 @@ impl NeoLogApp {
         };
 
         if rows == 0 {
+            if let Some(id) = self
+                .session
+                .view_docs(active)
+                .into_iter()
+                .find(|&id| self.session.doc(id).is_some_and(|d| d.missing))
+            {
+                let path = self.session.doc(id).unwrap().path.display().to_string();
+                ui.add_space(48.);
+                ui.vertical_centered(|ui| {
+                    ui.heading("文件不可用");
+                    ui.label(&path);
+                    self.relocate_button(ui, id);
+                    if ui.button("重试原路径").clicked() {
+                        self.reload_all();
+                    }
+                    if ui.button("复制诊断信息").clicked() {
+                        ui.ctx().copy_text(format!("文件不可用 · {path}"));
+                    }
+                    if ui.button("暂时忽略并切换文件").clicked() {
+                        if let Some(&v) = self
+                            .session
+                            .roots()
+                            .iter()
+                            .find(|&&v| self.session.visible_len(v) > 0)
+                        {
+                            self.activate_root(v);
+                        }
+                    }
+                });
+                return;
+            }
             if let Some(doc) = self.active_bag() {
                 let log = self
                     .session
@@ -5121,6 +5298,27 @@ impl NeoLogApp {
                         .color(theme::p().dim),
                 );
                 ui.add_space(8.0);
+                if let Some(n) = self.session.view(active) {
+                    if !n.query.is_empty() {
+                        ui.label(format!("本层条件 · {}", truncate_chars(&n.query, 70)));
+                        if let Some(parent) = n.parent {
+                            ui.weak(format!(
+                                "上层 {} 行 · 可禁用部分条件或缩短关键词",
+                                self.session.visible_len(parent)
+                            ));
+                            if let Some(q) = crate::query_bar::relax(&n.query) {
+                                if ui
+                                    .button(format!("尝试放宽 · {}", truncate_chars(&q, 48)))
+                                    .clicked()
+                                {
+                                    self.fork_from(parent, q, false);
+                                }
+                            }
+                        }
+                    } else {
+                        ui.weak("文件可能为空或尚未写入，可尝试重新加载或开启跟随");
+                    }
+                }
                 if ui
                     .button(theme::marked(theme::ICON_REPLACE, "编辑条件"))
                     .clicked()
@@ -5188,6 +5386,7 @@ impl NeoLogApp {
             self.details.side = false;
         }
         self.selected = response.selected;
+        self.offer_selection(ui, active, false, response.selection);
         self.selection = response.selection;
         if self.follow {
             let scrolling = ui.ui_contains_pointer() && ui.input(|i| i.raw_scroll_delta.y < 0.);
@@ -5248,53 +5447,13 @@ impl NeoLogApp {
             return;
         };
         let view = root;
-        ui.horizontal_wrapped(|ui| {
-            let title = self
-                .session
-                .view(view)
-                .map(|node| node.title.clone())
-                .unwrap_or_default();
-            ui.label(
-                RichText::new(truncate_chars(&title, 28))
-                    .size(11.0)
-                    .strong(),
-            );
-            let mut sync = self.side_sync;
-            if ui.checkbox(&mut sync, "同步滚动").changed() {
-                self.side_sync = sync;
-                if sync {
-                    if let Some(&main) = self.active.last() {
-                        self.side_scroll = Some(log_view::Scroll::Row(sync_row(
-                            &self.session,
-                            main,
-                            self.top_row,
-                            view,
-                        )));
-                    }
-                }
-            }
-            if ui
-                .small_button(theme::marked(theme::ICON_CLOSE, "关闭"))
-                .clicked()
-            {
-                self.side_view = None;
-                self.side_scroll = None;
-            }
-        });
-        if self.side_view.is_none() {
-            return;
-        }
         let rows = self.session.visible_len(view);
         if rows == 0 {
             self.side_scroll = None;
             ui.label(RichText::new("这一侧没有匹配的日志行").color(theme::p().dim));
             return;
         }
-        let find = if self.find_open {
-            self.find_cache.matcher.as_ref()
-        } else {
-            None
-        };
+        let find = self.tools.split.matcher.as_ref();
         let response = log_view::show(
             ui,
             &self.session,
@@ -5320,9 +5479,11 @@ impl NeoLogApp {
             self.details.side = true;
         }
         self.side_selected = response.selected;
+        self.offer_selection(ui, view, true, response.selection);
         self.side_selection = response.selection;
         self.side_offset = response.scroll_offset;
         self.side_top = response.top_row;
+        self.side_bottom = response.bottom_row;
         if let Some(group) = response.toggle_fold {
             self.side_fold.toggle(group);
             self.side_selection = None;
@@ -5379,14 +5540,9 @@ impl NeoLogApp {
         let Some(target_view) = target_view else {
             return;
         };
-        let target = sync_row(&self.session, from, row, target_view);
-        if to_side {
-            self.side_scroll = Some(log_view::Scroll::Row(target));
-            self.sync_main = self.last_scroll_offset;
-        } else {
-            self.pending_scroll = Some(log_view::Scroll::Row(target));
-            self.sync_side = self.side_offset;
-        }
+        self.align_split(from, row, target_view, to_side);
+        self.sync_main = self.last_scroll_offset;
+        self.sync_side = self.side_offset;
     }
 
     fn handle_row_action(
@@ -5592,6 +5748,29 @@ impl NeoLogApp {
             {
                 self.load_demo();
             }
+            if ui.button("打开目录…").clicked() {
+                self.pick_dir();
+            }
+            if ui.button("切换工作区…").clicked() {
+                self.spaces.open = true;
+            }
+            for path in self.chrome.recent.clone().into_iter().take(5) {
+                if ui
+                    .link(truncate_chars(&path.display().to_string(), 65))
+                    .clicked()
+                {
+                    self.open_paths(vec![path]);
+                }
+            }
+            if let Some(dir) = self.chrome.recent.first().and_then(|p| p.parent()) {
+                if ui
+                    .button("打开最近的目录…")
+                    .on_hover_text(dir.display().to_string())
+                    .clicked()
+                {
+                    self.dir_pop = Some(dir.to_owned());
+                }
+            }
             ui.add_space(12.0);
             theme::chip(
                 ui,
@@ -5630,10 +5809,7 @@ impl NeoLogApp {
                     .on_hover_text("继续接收日志 · 点击恢复自动滚动 (End)")
                     .clicked()
                 {
-                    self.monitor.stopped = None;
-                    self.tail = Default::default();
-                    self.selection = None;
-                    self.pending_scroll = Some(log_view::Scroll::End);
+                    self.resume_tail();
                 }
             });
     }
@@ -6273,50 +6449,9 @@ impl NeoLogApp {
         let mut filter_level = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            self.case_status(ui);
-            self.monitor_status(ui);
-            self.measure_status(ui);
-            let status_color = if self.filter_error.is_some() {
-                theme::ink(Severity::Error.color())
-            } else {
-                theme::p().dim
-            };
-            if let Some(label) = self.task_status() {
-                ui.spinner();
-                ui.small(label);
-                if ui.small_button("取消").clicked() {
-                    self.cancel_task();
-                }
-            } else if let Some(progress) = self.loader.status() {
-                ui.spinner();
-                ui.label(RichText::new(progress).size(10.5));
-                if ui.small_button("取消加载").clicked() {
-                    self.loader.cancel();
-                }
-            } else {
-                ui.label(RichText::new(&self.status).size(10.5).color(status_color));
-            }
-            if let Some(line) = self.selected {
-                ui.label(RichText::new("│").size(10.0).color(theme::p().border));
-                let doc = self
-                    .session
-                    .doc(line.doc)
-                    .map(|doc| doc.short_name())
-                    .unwrap_or_default();
-                ui.label(
-                    RichText::new(format!("{doc}:{}", line.line as usize + 1))
-                        .monospace()
-                        .size(10.0)
-                        .color(theme::p().text),
-                );
-                if let Some(time) = self.session.line_time(line) {
-                    ui.label(
-                        RichText::new(format_ts(time))
-                            .monospace()
-                            .size(10.0)
-                            .color(theme::p().faint),
-                    );
-                }
+            self.status_controls(ui);
+            if ui.available_width() < 160. {
+                return;
             }
             if let Some(levels) = levels {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -6329,7 +6464,7 @@ impl NeoLogApp {
                         Severity::Trace,
                     ] {
                         let count = levels[level as usize];
-                        if count == 0 {
+                        if count == 0 || ui.available_width() < 70. {
                             continue;
                         }
                         let short = match level {
@@ -6377,6 +6512,7 @@ impl eframe::App for NeoLogApp {
             self.save_user_state();
             self.save_session(true);
         }
+        self.observe_history(ctx);
         self.poll_discovery(ctx);
         let kicked = self
             .watcher
@@ -6396,6 +6532,7 @@ impl eframe::App for NeoLogApp {
         self.poll_freeze(ctx);
         self.poll_cases(ctx);
         self.poll_report(ctx);
+        self.report_dialog(ctx);
         self.handle_drops(ctx);
         self.handle_shortcuts(ctx);
         self.fix_active();
@@ -6417,6 +6554,9 @@ impl eframe::App for NeoLogApp {
             egui::CentralPanel::default()
                 .frame(egui::Frame::none().fill(theme::p().bg))
                 .show(ctx, |ui| self.main_view(ui));
+            self.show_peek(ctx);
+            self.palette_ui(ctx);
+            self.quick_ui(ctx, body);
             self.follow_hint(ctx, body);
             self.find_overlay(ctx, body);
             self.goto_window(ctx);
@@ -6462,7 +6602,10 @@ impl eframe::App for NeoLogApp {
                 self.save_ui_prefs();
             }
         }
+        let dock = egui::Id::new("dock-details");
+        ctx.data_mut(|d| d.insert_temp(dock, self.read_prefs.dock_details));
         self.message_panel(ctx);
+        self.read_prefs.dock_details = ctx.data(|d| d.get_temp(dock)).unwrap_or_default();
         self.text_panel(ctx);
         let layout = self.mcap_analysis.layout;
         let analysis_actions = self.mcap_analysis.show(ctx, &self.session, self.selected);
@@ -6470,7 +6613,12 @@ impl eframe::App for NeoLogApp {
         if self.mcap_analysis.layout != layout {
             self.save_ui_prefs();
         }
-        if self.timeline.open && self.snapshot_doc().is_none() {
+        let span = self.anchors.times(&self.session);
+        if span != self.tools.span {
+            self.tools.span = span;
+            self.timeline.selection = span.map(|(a, b)| (a.min(b), a.max(b)));
+        }
+        if self.timeline.open {
             if let Some(&view) = self.active.last() {
                 let result = egui::TopBottomPanel::top("time-overview")
                     .exact_height(43.)
@@ -6492,6 +6640,41 @@ impl eframe::App for NeoLogApp {
                         self.selection = None;
                         self.pending_scroll = Some(log_view::Scroll::Row(row));
                     }
+                    Some(crate::timeline::Action::Across(a, b)) => {
+                        let docs = self
+                            .session
+                            .docs()
+                            .iter()
+                            .filter(|d| !d.missing && !d.ephemeral)
+                            .map(|d| d.id)
+                            .collect();
+                        let q = neolog_core::time_range_query(
+                            a,
+                            b.saturating_add(1),
+                            &[],
+                            neolog_core::McapClock::LogTime,
+                        );
+                        self.start_edit(Edit::Global(
+                            docs,
+                            "跨文件 A–B".into(),
+                            format!("{q} order:time"),
+                        ));
+                    }
+                    Some(crate::timeline::Action::Anchors(a, b)) => {
+                        self.anchors.lines = [a, b].map(|t| {
+                            analysis::nearest(&self.session, view, t)
+                                .and_then(|i| self.session.line_ref(view, i))
+                        });
+                    }
+                    Some(crate::timeline::Action::Link(a, b)) => {
+                        let center = a.midpoint(b);
+                        let at = analysis::nearest(&self.session, view, center)
+                            .and_then(|i| self.session.line_ref(view, i));
+                        self.show_link(at);
+                        self.link.seconds =
+                            (a.abs_diff(b).div_ceil(2_000_000_000)).clamp(1, 3600) as u32;
+                    }
+                    Some(crate::timeline::Action::Export(a, b)) => self.export_interval(view, a, b),
                     Some(crate::timeline::Action::Range(start, end)) => {
                         self.start_edit(Edit::Range(view, start, end))
                     }
@@ -6550,8 +6733,11 @@ impl eframe::App for NeoLogApp {
                 self.open_curves((*drag).clone(), false, false);
             }
         }
+        self.quick_ui(ctx, body);
         self.follow_hint(ctx, body);
         self.find_overlay(ctx, body);
+        self.show_peek(ctx);
+        self.palette_ui(ctx);
         self.stats_window(ctx);
         self.filter_help_window(ctx);
         self.level_color_window(ctx);
@@ -6758,26 +6944,6 @@ fn glob_match(name: &str, pattern: &str) -> bool {
             && rec(&name[1..], &pattern[1..])
     }
     rec(name.as_bytes(), pattern.as_bytes())
-}
-
-fn mode_button(ui: &mut Ui, icon: char, label: &str, on: bool) -> bool {
-    let p = theme::p();
-    ui.add(
-        egui::Button::new(
-            RichText::new(theme::marked(icon, label))
-                .size(11.0)
-                .color(if on { p.accent_strong } else { p.dim }),
-        )
-        .frame(true)
-        .fill(if on {
-            p.accent_soft
-        } else {
-            egui::Color32::TRANSPARENT
-        })
-        .stroke(egui::Stroke::NONE)
-        .min_size(egui::Vec2::new(0.0, 18.0)),
-    )
-    .clicked()
 }
 
 fn menu_item(ui: &mut Ui, icon: char, label: &str, shortcut: Option<&str>, enabled: bool) -> bool {

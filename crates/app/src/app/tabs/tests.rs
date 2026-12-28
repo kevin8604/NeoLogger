@@ -58,7 +58,7 @@ fn levels_collapse_without_empty_strips_and_tree_preserves_branches() {
     let plain = s.duplicate_view(root).unwrap();
     assert!(levels(s, &[plain]).is_empty());
     assert_eq!(levels(s, &[root]), [root]);
-    assert_eq!(levels(s, &[root, error, timeout]), [root, error]);
+    assert_eq!(levels(s, &[root, error, timeout]), [error]);
     assert_eq!(
         visible_tree(s, root, &HashSet::from([error])),
         [(root, 0), (error, 1), (warn, 1), (retry, 2)]
@@ -78,10 +78,10 @@ fn levels_collapse_without_empty_strips_and_tree_preserves_branches() {
     for _ in 0..12 {
         let child = s.fork_view(parent, "camera").unwrap();
         let path = s.view_path(child);
-        assert_eq!(levels(s, &path), &path[path.len() - 3..path.len() - 1]);
+        assert_eq!(levels(s, &path), &path[path.len() - 2..path.len() - 1]);
         assert_eq!(
             levels(s, &s.view_path(parent)),
-            &path[path.len() - 3..path.len() - 1]
+            &path[path.len() - 2..path.len() - 1]
         );
         parent = child;
     }
@@ -237,7 +237,7 @@ fn headless_nested_tabs_keyboard_tree_and_middle_click() {
     ui.click(&mut app, "timeout", PointerButton::Primary);
     assert_eq!(app.active, [root, error, timeout]);
     assert!(
-        ui.height > shallow && ui.height <= shallow + 33.,
+        (ui.height - shallow).abs() < 2.,
         "{} -> {}",
         shallow,
         ui.height
@@ -317,7 +317,7 @@ fn headless_deep_navigation_and_tree_in_a_narrow_window() {
         ui.frame(&mut app, vec![]);
     }
     assert!(
-        ui.height + 35. < nested_height,
+        ui.height + 18. < nested_height,
         "empty {}, nested {}",
         ui.height,
         nested_height
@@ -362,4 +362,124 @@ fn selecting_active_file_returns_to_all_and_plus_targets_its_own_level() {
     assert!(app.filter_focus && app.filter_input.is_empty());
     assert_eq!(app.session.view(error).unwrap().query, "ERROR");
     assert_eq!(app.session.view(timeout).unwrap().parent, Some(error));
+}
+#[test]
+fn close_shortcuts_rebuild_only_the_intended_branch() {
+    let (mut app, [root, error, warn, timeout, ..]) = workspace();
+    let mut ui = UiTest::default();
+    app.perform_tab(Action::Exact(timeout));
+    ui.key(&mut app, Key::W, Modifiers::CTRL);
+    assert_eq!(app.active, [root, error]);
+    assert!(app.session.view(warn).is_some());
+    assert!(app.session.view(timeout).is_none());
+    let (tab, leaf) = app.tabs.closed.pop().unwrap();
+    assert_eq!(app.session.reopen_tab(&tab, false).unwrap(), timeout);
+    assert_eq!(leaf, timeout);
+    assert_eq!(app.session.visible_len(timeout), 1);
+    ui.key(&mut app, Key::W, Modifiers::CTRL | Modifiers::SHIFT);
+    assert!(app.active.is_empty());
+    let (tab, _) = app.tabs.closed.pop().unwrap();
+    assert_eq!(app.session.reopen_tab(&tab, false).unwrap(), root);
+    assert_eq!(app.session.view_path(timeout), [root, error, timeout]);
+    assert_eq!(app.session.visible_len(timeout), 1);
+}
+#[test]
+fn palette_and_peek_do_not_add_chrome_rows() {
+    let (mut app, [root, ..]) = workspace();
+    let mut ui = UiTest {
+        width: Some(680.),
+        ..Default::default()
+    };
+    ui.frame(&mut app, vec![]);
+    let height = ui.height;
+    ui.key(&mut app, Key::P, Modifiers::CTRL | Modifiers::SHIFT);
+    assert!(app.chrome.palette.is_some());
+    ui.key(&mut app, Key::Escape, Modifiers::NONE);
+    app.selected = app.session.line_ref(root, 0);
+    ui.key(&mut app, Key::Enter, Modifiers::ALT);
+    assert_eq!(app.tools.peek, app.selected);
+    assert_eq!(height, ui.height);
+    ui.key(&mut app, Key::Escape, Modifiers::NONE);
+    assert!(app.tools.peek.is_none());
+}
+#[test]
+fn panel_layout_and_narrow_status_can_render_together() {
+    let (mut app, [root, error, _, timeout, ..]) = workspace();
+    app.filter_bar_open = true;
+    app.perform_tab(Action::Exact(timeout));
+    app.selected = app.session.line_ref(root, 0);
+    app.place_side(error);
+    app.details.open = true;
+    app.tools.peek = app.selected;
+    let ctx = egui::Context::default();
+    for width in [620., 1280., 720.] {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 650.))),
+                ..Default::default()
+            },
+            |ctx| {
+                app.top_bar(ctx);
+                egui::TopBottomPanel::bottom("status-test").show(ctx, |ui| app.status_bar(ui));
+                app.message_panel(ctx);
+                assert!(ctx.available_rect().height() > 525.);
+                assert!(ctx.available_rect().width() >= width - 1.);
+                egui::CentralPanel::default().show(ctx, |ui| app.main_view(ui));
+                app.show_peek(ctx);
+            },
+        );
+    }
+}
+#[test]
+fn inspector_steps_in_focused_pane_and_ratio_sync_respects_ends() {
+    let (mut app, [root, error, ..]) = workspace();
+    app.details.open = true;
+    let mut ui = UiTest::default();
+    app.selected = app.session.line_ref(root, 0);
+    ui.key(&mut app, Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(app.selected, app.session.line_ref(root, 1));
+    app.place_side(error);
+    app.details.side = true;
+    app.side_selected = app.session.line_ref(error, 1);
+    ui.key(&mut app, Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(app.side_selected, app.session.line_ref(error, 0));
+    assert_eq!(app.selected, app.session.line_ref(root, 1));
+    app.tools.split.mode = workspace_ui::Sync::Ratio;
+    app.align_split(root, app.session.visible_len(root) - 1, error, true);
+    assert!(matches!(app.side_scroll, Some(log_view::Scroll::Row(1))));
+}
+
+#[test]
+fn keyboard_palette_opens_a_command_and_navigates_to_a_filtered_tab() {
+    let (mut app, [_, _, _, timeout, ..]) = workspace();
+    let ctx = egui::Context::default();
+    let frame = |app: &mut NeoLogApp, events: Vec<Event>| {
+        let _ = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                app.handle_shortcuts(ctx);
+                app.palette_ui(ctx);
+            },
+        );
+    };
+    let enter = Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    app.launch_palette(false);
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![Event::Text("columns".into())]);
+    frame(&mut app, vec![enter.clone()]);
+    assert!(app.columns);
+    app.launch_palette(true);
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![Event::Text("timeout".into())]);
+    frame(&mut app, vec![enter]);
+    assert_eq!(app.active.last(), Some(&timeout));
 }

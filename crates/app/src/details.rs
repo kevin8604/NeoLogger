@@ -21,6 +21,7 @@ enum Page {
 }
 
 pub enum Action {
+    Query(String),
     Raw(LineRef),
     History(LineRef, String),
     Plot(LineRef, String),
@@ -173,215 +174,226 @@ impl Details {
         if !self.open {
             return None;
         }
-        let max = (ctx.available_rect().width() * 0.42).max(1.);
-        egui::SidePanel::right("message-details")
-            .resizable(true)
-            .default_width(365f32.min(max))
-            .width_range(245f32.min(max)..=max)
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong("消息详情");
-                    if self.pinned.is_some() {
-                        if ui.small_button("取消固定").clicked() {
-                            self.pinned = None;
-                        }
-                    } else if let Some(lr) =
-                        selection.filter(|lr| s.doc(lr.doc).is_some_and(|d| d.bag().is_some()))
+        crate::details::shell(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("消息详情");
+                if self.pinned.is_some() {
+                    if ui.small_button("取消固定").clicked() {
+                        self.pinned = None;
+                    }
+                } else if let Some(lr) =
+                    selection.filter(|lr| s.doc(lr.doc).is_some_and(|d| d.bag().is_some()))
+                {
+                    if ui
+                        .small_button("固定当前")
+                        .on_hover_text("固定详情；对比页将该消息作为基准")
+                        .clicked()
                     {
-                        if ui
-                            .small_button("固定当前")
-                            .on_hover_text("固定详情；对比页将该消息作为基准")
-                            .clicked()
-                        {
-                            self.pinned = Some(lr);
-                        }
+                        self.pinned = Some(lr);
                     }
-                    if ui.small_button("收起").on_hover_text("F8").clicked() {
-                        self.open = false;
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    for (page, label) in [
-                        (Page::Tree, "结构"),
-                        (Page::Text, "原文"),
-                        (Page::Hex, "Hex"),
-                        (Page::Diff, "对比"),
+                }
+                if ui.small_button("收起").on_hover_text("F8").clicked() {
+                    self.open = false;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for (page, label) in [
+                    (Page::Tree, "结构"),
+                    (Page::Text, "原文"),
+                    (Page::Hex, "Hex"),
+                    (Page::Diff, "对比"),
+                ] {
+                    ui.selectable_value(&mut self.page, page, label);
+                }
+            });
+            let compare = self.page == Page::Diff;
+            let target = if compare {
+                selection
+            } else {
+                self.pinned.or(selection)
+            };
+            let Some((line, bag)) = target
+                .and_then(|lr| Some((lr, s.doc(lr.doc)?.bag()?)))
+                .filter(|(lr, b)| (lr.line as usize) < b.len())
+            else {
+                ui.weak("在日志区选择一条 MCAP 消息");
+                return None;
+            };
+            Record::ensure(&mut self.current, bag, line);
+            let record = self.current.as_mut()?;
+            let i = line.line as usize;
+            let topic = bag.topic(i);
+            let mut action = None;
+            egui::ScrollArea::vertical()
+                .id_salt(("details", self.page as u8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(topic);
+                        ui.weak(format!("#{} · {} B", i + 1, record.size));
+                    });
+                    ui.label(format!(
+                        "节点  {}   ·   Schema  {}",
+                        bag.node(i),
+                        bag.schema_name(i)
+                    ));
+                    for (name, t) in [
+                        ("录制", record.times.0),
+                        ("发布", record.times.1),
+                        ("stamp", record.times.2),
                     ] {
-                        ui.selectable_value(&mut self.page, page, label);
+                        ui.label(
+                            RichText::new(format!("{name}  {}", stamp(t)))
+                                .small()
+                                .color(theme::p().dim),
+                        );
                     }
-                });
-                let compare = self.page == Page::Diff;
-                let target = if compare {
-                    selection
-                } else {
-                    self.pinned.or(selection)
-                };
-                let Some((line, bag)) = target
-                    .and_then(|lr| Some((lr, s.doc(lr.doc)?.bag()?)))
-                    .filter(|(lr, b)| (lr.line as usize) < b.len())
-                else {
-                    ui.weak("在日志区选择一条 MCAP 消息");
-                    return None;
-                };
-                Record::ensure(&mut self.current, bag, line);
-                let record = self.current.as_mut()?;
-                let i = line.line as usize;
-                let topic = bag.topic(i);
-                let mut action = None;
-                egui::ScrollArea::vertical()
-                    .id_salt(("details", self.page as u8))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(topic);
-                            ui.weak(format!("#{} · {} B", i + 1, record.size));
-                        });
-                        ui.label(format!(
-                            "节点  {}   ·   Schema  {}",
-                            bag.node(i),
-                            bag.schema_name(i)
-                        ));
-                        for (name, t) in [
-                            ("录制", record.times.0),
-                            ("发布", record.times.1),
-                            ("stamp", record.times.2),
-                        ] {
-                            ui.label(
-                                RichText::new(format!("{name}  {}", stamp(t)))
-                                    .small()
-                                    .color(theme::p().dim),
-                            );
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("完整载荷…").clicked() {
+                            action = Some(Action::Raw(line));
                         }
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.small_button("完整载荷…").clicked() {
-                                action = Some(Action::Raw(line));
-                            }
-                            if ui.small_button("时间关联…").clicked() {
-                                action = Some(Action::Related(line));
-                            }
-                        });
-                        ui.separator();
-                        if let Some(e) = &record.error {
-                            ui.colored_label(ui.visuals().error_fg_color, e);
-                            return;
-                        }
-                        if record.limited {
-                            ui.weak("预览受限，结构与差异仅涵盖已解析字段");
-                        }
-                        if self.page == Page::Text || self.page == Page::Hex {
-                            let text = if self.page == Page::Text {
-                                record.text.get_or_insert_with(|| {
-                                    String::from_utf8_lossy(&record.data).into_owned()
-                                })
-                            } else {
-                                record.hex.get_or_insert_with(|| {
-                                    payload::hex_preview(&record.data, 16 * 1024)
-                                })
-                            };
-                            egui::ScrollArea::horizontal().show(ui, |ui| {
-                                ui.monospace(text.as_str());
-                            });
-                            return;
-                        }
-                        let mut old = None;
-                        if compare {
-                            let baseline = self.pinned.or_else(|| {
-                                bag.previous_message(i).map(|id| LineRef {
-                                    doc: line.doc,
-                                    line: id as u32,
-                                })
-                            });
-                            let Some(base) = baseline else {
-                                ui.weak("这是该 Topic 的第一条消息，可固定其他消息作为基准");
-                                return;
-                            };
-                            let Some(prev_bag) = s
-                                .doc(base.doc)
-                                .and_then(|d| d.bag())
-                                .filter(|b| (base.line as usize) < b.len())
-                            else {
-                                ui.weak("基准消息不可用");
-                                return;
-                            };
-                            Record::ensure(&mut self.previous, prev_bag, base);
-                            let prev = self.previous.as_ref().unwrap();
-                            ui.label(format!(
-                                "{} #{}  {}  →  当前",
-                                if self.pinned.is_some() {
-                                    "固定"
-                                } else {
-                                    "同 Topic 上一条"
-                                },
-                                base.line as usize + 1,
-                                prev_bag.topic(base.line as usize)
-                            ))
-                            .on_hover_text(stamp(prev.times.0));
-                            if let Some(e) = &prev.error {
-                                ui.weak(e);
-                                return;
-                            }
-                            if prev.limited {
-                                ui.weak("基准消息仅比较已解析字段");
-                            }
-                            if base == line {
-                                ui.weak("已固定基准，请选择另一条消息");
-                            }
-                            ui.checkbox(&mut self.only_changes, "只看变化");
-                            old = Some(&prev.fields);
-                        }
-                        let names = keys(&record.fields, old, compare && self.only_changes);
-                        if names.is_empty() {
-                            ui.weak(if compare {
-                                "没有字段变化"
-                            } else {
-                                "没有已解析字段"
-                            });
-                        }
-                        let props = bag
-                            .catalog()
-                            .topics
-                            .iter()
-                            .find(|t| t.name == topic)
-                            .map(|t| t.props.as_slice())
-                            .unwrap_or_default();
-                        let mut draw = |ui: &mut Ui, path: &str, name: &str| {
-                            let value = record.fields.get(path);
-                            let before = old.and_then(|o| o.get(path));
-                            let changed = compare && before != value;
-                            let color = if changed {
-                                theme::p().accent_strong
-                            } else {
-                                theme::p().text
-                            };
-                            ui.horizontal_wrapped(|ui| {
-                                ui.colored_label(color, name).on_hover_text(path);
-                                if let Some(prop) = props.iter().find(|p| p.path == path) {
-                                    if ui.small_button("历史").clicked() {
-                                        action = Some(Action::History(line, path.to_owned()));
-                                    }
-                                    if prop.numeric && ui.small_button("曲线").clicked() {
-                                        action = Some(Action::Plot(line, path.to_owned()));
-                                    }
-                                }
-                                if changed {
-                                    ui.colored_label(
-                                        color,
-                                        format!("{} →", before.map_or("新增", String::as_str)),
-                                    );
-                                }
-                                ui.colored_label(color, value.map_or("已删除", String::as_str));
-                            });
-                        };
-                        if compare {
-                            for name in names {
-                                draw(ui, name, name);
-                            }
-                        } else {
-                            tree(ui, &names, "", &mut draw);
+                        if ui.small_button("时间关联…").clicked() {
+                            action = Some(Action::Related(line));
                         }
                     });
-                action
-            })
-            .inner
+                    ui.separator();
+                    if let Some(e) = &record.error {
+                        ui.colored_label(ui.visuals().error_fg_color, e);
+                        return;
+                    }
+                    if record.limited {
+                        ui.weak("预览受限，结构与差异仅涵盖已解析字段");
+                    }
+                    if self.page == Page::Text || self.page == Page::Hex {
+                        let text = if self.page == Page::Text {
+                            record.text.get_or_insert_with(|| {
+                                String::from_utf8_lossy(&record.data).into_owned()
+                            })
+                        } else {
+                            record.hex.get_or_insert_with(|| {
+                                payload::hex_preview(&record.data, 16 * 1024)
+                            })
+                        };
+                        egui::ScrollArea::horizontal().show(ui, |ui| {
+                            ui.monospace(text.as_str());
+                        });
+                        return;
+                    }
+                    let mut old = None;
+                    if compare {
+                        let baseline = self.pinned.or_else(|| {
+                            bag.previous_message(i).map(|id| LineRef {
+                                doc: line.doc,
+                                line: id as u32,
+                            })
+                        });
+                        let Some(base) = baseline else {
+                            ui.weak("这是该 Topic 的第一条消息，可固定其他消息作为基准");
+                            return;
+                        };
+                        let Some(prev_bag) = s
+                            .doc(base.doc)
+                            .and_then(|d| d.bag())
+                            .filter(|b| (base.line as usize) < b.len())
+                        else {
+                            ui.weak("基准消息不可用");
+                            return;
+                        };
+                        Record::ensure(&mut self.previous, prev_bag, base);
+                        let prev = self.previous.as_ref().unwrap();
+                        ui.label(format!(
+                            "{} #{}  {}  →  当前",
+                            if self.pinned.is_some() {
+                                "固定"
+                            } else {
+                                "同 Topic 上一条"
+                            },
+                            base.line as usize + 1,
+                            prev_bag.topic(base.line as usize)
+                        ))
+                        .on_hover_text(stamp(prev.times.0));
+                        if let Some(e) = &prev.error {
+                            ui.weak(e);
+                            return;
+                        }
+                        if prev.limited {
+                            ui.weak("基准消息仅比较已解析字段");
+                        }
+                        if base == line {
+                            ui.weak("已固定基准，请选择另一条消息");
+                        }
+                        ui.checkbox(&mut self.only_changes, "只看变化");
+                        old = Some(&prev.fields);
+                    }
+                    let names = keys(&record.fields, old, compare && self.only_changes);
+                    if names.is_empty() {
+                        ui.weak(if compare {
+                            "没有字段变化"
+                        } else {
+                            "没有已解析字段"
+                        });
+                    }
+                    let props = bag
+                        .catalog()
+                        .topics
+                        .iter()
+                        .find(|t| t.name == topic)
+                        .map(|t| t.props.as_slice())
+                        .unwrap_or_default();
+                    let mut draw = |ui: &mut Ui, path: &str, name: &str| {
+                        let value = record.fields.get(path);
+                        let before = old.and_then(|o| o.get(path));
+                        let changed = compare && before != value;
+                        let color = if changed {
+                            theme::p().accent_strong
+                        } else {
+                            theme::p().text
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(color, name).on_hover_text(path);
+                            if let Some(prop) = props.iter().find(|p| p.path == path) {
+                                if ui.small_button("历史").clicked() {
+                                    action = Some(Action::History(line, path.to_owned()));
+                                }
+                                if prop.numeric && ui.small_button("曲线").clicked() {
+                                    action = Some(Action::Plot(line, path.to_owned()));
+                                }
+                            }
+                            if changed {
+                                ui.colored_label(
+                                    color,
+                                    format!("{} →", before.map_or("新增", String::as_str)),
+                                );
+                            }
+                            if let Some(value) = value {
+                                if ui.small_button("复制").clicked() {
+                                    ui.ctx().copy_text(value.clone());
+                                }
+                                if props.iter().any(|p| p.path == path)
+                                    && value.parse::<f64>().is_ok_and(f64::is_finite)
+                                {
+                                    for (name, q) in [
+                                        ("筛选", format!("field:{path}={value}")),
+                                        ("排除", format!("!(field:{path}={value})")),
+                                    ] {
+                                        if ui.small_button(name).clicked() {
+                                            action = Some(Action::Query(q));
+                                        }
+                                    }
+                                }
+                            }
+                            ui.colored_label(color, value.map_or("已删除", String::as_str));
+                        });
+                    };
+                    if compare {
+                        for name in names {
+                            draw(ui, name, name);
+                        }
+                    } else {
+                        tree(ui, &names, "", &mut draw);
+                    }
+                });
+            action
+        })
     }
 }
 
@@ -406,6 +418,43 @@ fn tree(ui: &mut Ui, paths: &[&str], prefix: &str, draw: &mut impl FnMut(&mut Ui
             draw(ui, path, name);
             rest = &rest[1..];
         }
+    }
+}
+
+/// Both inspectors share docking and window geometry but keep their own data.
+pub(crate) fn shell<T>(
+    ctx: &egui::Context,
+    body: impl FnOnce(&mut egui::Ui) -> Option<T>,
+) -> Option<T> {
+    let key = egui::Id::new("dock-details");
+    let dock = ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    let size = ctx.available_rect().size();
+    let width = (size.x * 0.44).max(1.);
+    let panel = |ui: &mut egui::Ui| {
+        if ui
+            .small_button(if dock { "浮动" } else { "停靠右侧" })
+            .clicked()
+        {
+            ui.data_mut(|d| d.insert_temp(key, !dock));
+        }
+        body(ui)
+    };
+    if dock {
+        egui::SidePanel::right("event-dock")
+            .resizable(true)
+            .default_width(width.min(365.))
+            .width_range(220f32.min(width)..=width)
+            .show(ctx, panel)
+            .inner
+    } else {
+        egui::Window::new("事件检查器")
+            .default_pos(ctx.available_rect().right_top() - egui::vec2(width.min(395.), -5.))
+            .default_size(egui::vec2(width.min(365.), (size.y * 0.7).min(570.)))
+            .resizable(true)
+            .collapsible(false)
+            .show(ctx, panel)
+            .and_then(|r| r.inner)
+            .flatten()
     }
 }
 

@@ -65,6 +65,11 @@ impl Anchors {
 
 #[derive(Default)]
 pub struct Notes {
+    all: bool,
+    search: String,
+    sort: usize,
+    picked: BTreeSet<LineRef>,
+    list: Option<(ViewId, u64, std::sync::Arc<Vec<LineRef>>)>,
     pub edit: Option<(LineRef, BookmarkNote)>,
     cached: Option<(ViewId, u64, u64)>,
     rows: std::sync::Arc<neolog_core::RowSet>,
@@ -74,6 +79,8 @@ pub struct Notes {
 }
 pub enum NoteAction {
     Jump(usize),
+    Locate(LineRef),
+    Anchor(LineRef, usize),
     Export,
     Delete(LineRef),
 }
@@ -201,6 +208,61 @@ impl Notes {
         self.filtered = Some((group.clone(), rows.clone()));
         rows
     }
+    fn listing(&mut self, s: &Session, v: ViewId) -> std::sync::Arc<Vec<LineRef>> {
+        if let Some((view, rev, lines)) = &self.list {
+            if *view == v && *rev == s.revision() {
+                return lines.clone();
+            }
+        }
+        let mut lines: Vec<_> = if self.all {
+            s.doc_ids()
+                .flat_map(|doc| {
+                    s.bookmark_list(doc)
+                        .into_iter()
+                        .map(move |line| LineRef { doc, line })
+                })
+                .collect()
+        } else {
+            self.visible(s, v)
+                .iter()
+                .filter_map(|i| s.line_ref(v, i))
+                .collect()
+        };
+        let needle = self.search.trim().to_lowercase();
+        lines.retain(|&l| {
+            let n = s.note(l);
+            if self
+                .group
+                .as_ref()
+                .is_some_and(|g| g != n.map_or("", |x| x.group.as_str()))
+            {
+                return false;
+            }
+            needle.is_empty()
+                || n.is_some_and(|x| {
+                    x.label.to_lowercase().contains(&needle)
+                        || x.group.to_lowercase().contains(&needle)
+                })
+                || s.doc(l.doc)
+                    .is_some_and(|d| d.short_name().to_lowercase().contains(&needle))
+                || s.line_text(l).to_lowercase().contains(&needle)
+        });
+        match self.sort {
+            1 => lines.sort_by_key(|&l| s.line_time(l)),
+            2 => lines
+                .sort_by_cached_key(|l| (s.doc(l.doc).unwrap().short_name().to_owned(), l.line)),
+            3 => lines.sort_by_key(|&l| {
+                s.note(l)
+                    .and_then(|n| n.color)
+                    .map(|Rgb(r, g, b)| (r, g, b))
+            }),
+            4 => lines.sort_by_cached_key(|&l| s.note(l).map(|n| n.group.clone())),
+            _ => {}
+        }
+        let lines = std::sync::Arc::new(lines);
+        self.list = Some((v, s.revision(), lines.clone()));
+        lines
+    }
     pub fn panel(
         &mut self,
         ui: &mut Ui,
@@ -210,6 +272,34 @@ impl Notes {
     ) -> Option<NoteAction> {
         self.ensure(s, v);
         let mut action = None;
+        let old = (self.all, self.sort, self.group.clone());
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("搜索书签、备注、文件、分组和内容"),
+            )
+            .changed()
+        {
+            self.list = None;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.all, "跨文件");
+            let modes = ["原顺序", "时间", "文件", "颜色", "分组"];
+            egui::ComboBox::from_id_salt("mark-sort")
+                .selected_text(modes[self.sort])
+                .show_ui(ui, |ui| {
+                    for (i, name) in modes.iter().enumerate() {
+                        ui.selectable_value(&mut self.sort, i, *name);
+                    }
+                });
+            if !self.picked.is_empty()
+                && ui
+                    .small_button(format!("清除勾选 {}", self.picked.len()))
+                    .clicked()
+            {
+                self.picked.clear();
+            }
+        });
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("mark-groups")
                 .selected_text(
@@ -220,12 +310,20 @@ impl Notes {
                 )
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.group, None, "全部分组");
-                    let groups: BTreeSet<_> = self
+                    let mut groups: BTreeSet<_> = self
                         .rows
                         .iter()
                         .filter_map(|i| s.line_ref(v, i))
                         .map(|lr| s.note(lr).map_or("", |n| n.group.as_str()))
                         .collect();
+                    if self.all {
+                        for doc in s.doc_ids() {
+                            for line in s.bookmark_list(doc) {
+                                groups
+                                    .insert(s.note(LineRef { doc, line }).map_or("", |n| &n.group));
+                            }
+                        }
+                    }
                     for g in groups {
                         ui.selectable_value(
                             &mut self.group,
@@ -245,13 +343,23 @@ impl Notes {
                     ui.add(egui::DragValue::new(&mut self.context).range(0..=100));
                     ui.label("行");
                 });
-                if ui.button("导出本组书签与上下文").clicked() {
+                if ui
+                    .button(if self.picked.is_empty() {
+                        "导出筛选结果与上下文"
+                    } else {
+                        "仅导出勾选项与上下文"
+                    })
+                    .clicked()
+                {
                     action = Some(NoteAction::Export);
                     ui.close_menu();
                 }
             });
         });
-        let rows = self.visible(s, v);
+        if old != (self.all, self.sort, self.group.clone()) {
+            self.list = None;
+        }
+        let rows = self.listing(s, v);
         ui.weak(format!("{} 条 · F2 下一条 · Shift+F2 上一条", rows.len()));
         if rows.is_empty() {
             ui.weak("按 Ctrl+F2 或点行号旁的圆点添加书签");
@@ -262,8 +370,7 @@ impl Notes {
             rows.len(),
             |ui, range| {
                 for i in range {
-                    let row = rows.get(i).unwrap();
-                    let lr = s.line_ref(v, row).unwrap();
+                    let lr = rows[i];
                     let note = s.note(lr);
                     let label = note.map(|n| n.label.as_str()).filter(|t| !t.is_empty());
                     let color = note
@@ -273,7 +380,7 @@ impl Notes {
                     let time = s.line_time(lr);
                     let diff = i
                         .checked_sub(1)
-                        .and_then(|p| s.line_ref(v, rows.get(p)?))
+                        .and_then(|p| rows.get(p).copied())
                         .and_then(|l| s.line_time(l))
                         .zip(time)
                         .map(|(a, b)| delta(a, b))
@@ -281,9 +388,22 @@ impl Notes {
                     let doc = s.doc(lr.doc).unwrap().short_name();
                     let text = s.line_text(lr);
                     let short: String = label.unwrap_or(&text).chars().take(100).collect();
-                    ui.push_id(("mark", row), |ui| {
+                    ui.push_id(("mark", lr), |ui| {
                         ui.horizontal(|ui| {
+                            let mut picked = self.picked.contains(&lr);
+                            if ui.checkbox(&mut picked, "").changed() {
+                                if picked {
+                                    self.picked.insert(lr);
+                                } else {
+                                    self.picked.remove(&lr);
+                                }
+                            }
                             ui.colored_label(color, "●");
+                            for (i, label) in ["A", "B"].iter().enumerate() {
+                                if ui.small_button(*label).clicked() {
+                                    action = Some(NoteAction::Anchor(lr, i));
+                                }
+                            }
                             if ui.small_button("编辑").clicked() {
                                 self.start(s, lr);
                             }
@@ -310,10 +430,26 @@ impl Notes {
                                     .frame(false)
                                     .truncate(),
                             )
-                            .on_hover_text(label.unwrap_or(&text))
+                            .on_hover_ui(|ui| {
+                                if let Some(label) = label {
+                                    ui.label(label);
+                                }
+                                ui.label(format!(
+                                    "{} · {}",
+                                    time.map(format_ts).unwrap_or_default(),
+                                    note.map_or("", |n| n.group.as_str())
+                                ));
+                                ui.monospace(
+                                    s.event_text(lr).chars().take(1500).collect::<String>(),
+                                );
+                            })
                             .clicked()
                         {
-                            action = Some(NoteAction::Jump(row));
+                            action = if self.all {
+                                Some(NoteAction::Locate(lr))
+                            } else {
+                                s.row_index_of(v, lr).map(NoteAction::Jump)
+                            };
                         }
                     });
                 }
@@ -324,8 +460,10 @@ impl Notes {
     pub fn write(&mut self, s: &Session, v: ViewId, mut w: impl Write) -> std::io::Result<()> {
         self.ensure(s, v);
         let mut prev = None;
-        for row in self.visible(s, v).iter() {
-            let lr = s.line_ref(v, row).unwrap();
+        for &lr in self.listing(s, v).iter() {
+            if !self.picked.is_empty() && !self.picked.contains(&lr) {
+                continue;
+            }
             let doc = s.doc(lr.doc).unwrap();
             let note = s.note(lr).cloned().unwrap_or_default();
             let now = s.line_time(lr);

@@ -559,6 +559,10 @@ fn scan_rules(
     Ok(state)
 }
 impl NeoLogApp {
+    pub(super) fn trace_selection(&mut self, lr: LineRef, value: String) {
+        self.case_open(Tool::Trace, Some(lr));
+        self.cases.trace = value;
+    }
     pub(super) fn case_open(&mut self, tool: Tool, at: Option<LineRef>) {
         if tool == Tool::Link {
             self.show_link(at);

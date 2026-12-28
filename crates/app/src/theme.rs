@@ -487,8 +487,8 @@ pub fn apply_style(ctx: &egui::Context) {
 
     style.visuals = visuals;
 
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(10.0, 4.0);
+    style.spacing.item_spacing = Vec2::new(6.0, 4.0);
+    style.spacing.button_padding = Vec2::new(8.0, 3.0);
     style.spacing.window_margin = Margin::symmetric(12.0, 10.0);
     style.spacing.menu_margin = Margin::symmetric(6.0, 5.0);
     style.spacing.indent = 14.0;

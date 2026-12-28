@@ -318,9 +318,14 @@ impl Ruler {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct Preferences {
+    pub density: i8,
+    pub dock_details: bool,
+    pub line_numbers: bool,
+    pub delta: bool,
+    pub quick_actions: bool,
     pub ruler: bool,
     pub marks: [bool; 5],
     pub stacks: bool,
@@ -331,6 +336,11 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            density: 0,
+            dock_details: false,
+            line_numbers: true,
+            delta: false,
+            quick_actions: true,
             ruler: true,
             marks: [true; 5],
             stacks: true,

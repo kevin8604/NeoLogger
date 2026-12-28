@@ -23,7 +23,7 @@ pub struct Timeline {
     marks_rev: u64,
     bounds: Option<Span>,
     window: Option<Span>,
-    selection: Option<Span>,
+    pub selection: Option<Span>,
     anchor: Option<i64>,
     sorted: bool,
     cursor: usize,
@@ -34,6 +34,10 @@ pub struct Timeline {
 pub enum Action {
     Jump(usize),
     Range(i64, i64),
+    Across(i64, i64),
+    Export(i64, i64),
+    Link(i64, i64),
+    Anchors(i64, i64),
 }
 
 fn fraction((lo, hi): Span, t: i64) -> f32 {
@@ -109,7 +113,7 @@ impl Timeline {
             } else {
                 None
             };
-            let selection = if keep { self.selection } else { None };
+            let selection = self.selection;
             *self = Self {
                 key,
                 marks_rev: s.bookmark_rev(),
@@ -295,6 +299,22 @@ impl Timeline {
         }
         if let Some((a, b)) = self.selection {
             fill(a, b, palette.accent.gamma_multiply(0.4));
+            for (t, name) in [(a, "A"), (b, "B")] {
+                if (w.0..=w.1).contains(&t) {
+                    p.vline(
+                        x(t),
+                        r.y_range(),
+                        Stroke::new(1.0_f32, palette.accent_strong),
+                    );
+                    p.text(
+                        pos2(x(t), r.top()),
+                        egui::Align2::LEFT_TOP,
+                        name,
+                        egui::FontId::monospace(11.),
+                        palette.accent_strong,
+                    );
+                }
+            }
         }
         let current = selected
             .and_then(|lr| s.line_time(lr))
@@ -315,7 +335,7 @@ impl Timeline {
                 if !ready {
                     "统计中…".into()
                 } else if let Some((a, b)) = self.selection {
-                    format!("选区 {:.3} ms · 右键派生", (b - a) as f64 / 1e6)
+                    format!("A–B {:.3} ms · 右键操作", b.abs_diff(a) as f64 / 1e6)
                 } else {
                     current.map(format_ts).unwrap_or_default()
                 },
@@ -378,6 +398,22 @@ impl Timeline {
         }
         resp.context_menu(|ui| {
             if let Some((a, b)) = self.selection {
+                ui.label(format!("{} — {}", format_ts(a), format_ts(b)));
+                if a < b && ui.button("放大选区").clicked() {
+                    next = Some((a, b));
+                    ui.close_menu();
+                }
+                for (name, event) in [
+                    ("设为 A/B 锚点", Action::Anchors(a, b)),
+                    ("跨文件关联", Action::Across(a, b)),
+                    ("MCAP 对照", Action::Link(a, b)),
+                    ("导出选区 CSV", Action::Export(a, b)),
+                ] {
+                    if ui.button(name).clicked() {
+                        *action = Some(event);
+                        ui.close_menu();
+                    }
+                }
                 if ui.button("从选区创建子视图").clicked() {
                     *action = Some(Action::Range(a, b.saturating_add(1)));
                     ui.close_menu();

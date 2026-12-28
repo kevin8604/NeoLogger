@@ -981,6 +981,31 @@ impl Panel {
                 self.update_order(s);
                 let cells = self.data.table.as_ref().unwrap().rows.clone();
                 if cells.is_empty() {
+                    if self.changed_only || !self.search.is_empty() {
+                        if ui.small_button("清除属性筛选").clicked() {
+                            self.search.clear();
+                            self.changed_only = false;
+                        }
+                    } else if let Some(ids) = f.ix.nodes.get(&self.node) {
+                        let t = f.ix.time(f.b, self.row);
+                        let nearest = ids
+                            .iter()
+                            .filter_map(|&id| {
+                                let i = f.ix.sample(f.b, id, self.row, Align::Nearest)?;
+                                let row = f.ix.streams[id].rows[i];
+                                let at = f.ix.time(f.b, row);
+                                Some((t.abs_diff(at), row, at))
+                            })
+                            .min();
+                        if let Some((_, row, at)) = nearest.filter(|(_, r, _)| *r != self.row) {
+                            if ui
+                                .button(format!("定位最近采样 {} · {}", short(at), delta(t, at)))
+                                .clicked()
+                            {
+                                self.jump(row);
+                            }
+                        }
+                    }
                     ui.weak(if self.changed_only {
                         if ab {
                             "A 和 B 没有差异"

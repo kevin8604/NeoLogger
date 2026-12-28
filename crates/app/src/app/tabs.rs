@@ -1,4 +1,4 @@
-//! A file row, at most two sibling rows, and an on-demand tree.
+//! A file row, a single breadcrumb row, and an on-demand tree.
 use super::*;
 use egui::{vec2, Id, Sense};
 
@@ -7,6 +7,7 @@ pub(super) struct TabState {
     collapsed: HashSet<ViewId>,
     pub(super) reveal: bool,
     locate: bool,
+    pub(super) closed: Vec<(std::sync::Arc<neolog_core::session::ClosedTab>, ViewId)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,7 +63,7 @@ fn levels<'a>(s: &Session, path: &'a [ViewId]) -> &'a [ViewId] {
                 .and_then(|&v| s.view(v))
                 .is_some_and(|n| n.children.is_empty()),
         );
-    &path[end.saturating_sub(2)..end]
+    &path[end.saturating_sub(1)..end]
 }
 
 fn adjacent(s: &Session, id: ViewId, reverse: bool) -> Option<ViewId> {
@@ -74,14 +75,14 @@ fn adjacent(s: &Session, id: ViewId, reverse: bool) -> Option<ViewId> {
 
 // egui counts clicks by time across the entire window. Fast clicks on a
 // parent and then its child must navigate, not open a rename dialog.
-fn rename_click(r: &egui::Response) -> bool {
+fn rename_click(r: &egui::Response, tab: ViewId) -> bool {
     if !r.clicked() {
         return false;
     }
     let key = Id::new("last-clicked-tab");
     let same = r.ctx.data_mut(|data| {
-        let same = data.get_temp::<Id>(key) == Some(r.id);
-        data.insert_temp(key, r.id);
+        let same = data.get_temp::<ViewId>(key) == Some(tab);
+        data.insert_temp(key, tab);
         same
     });
     same && (r.double_clicked() || r.triple_clicked())
@@ -92,6 +93,31 @@ fn tree_id() -> Id {
 }
 
 impl NeoLogApp {
+    pub(super) fn remember_closed(&mut self, id: ViewId) {
+        let leaf = if self.active.contains(&id) {
+            *self.active.last().unwrap()
+        } else {
+            id
+        };
+        if let Some(tab) = self.session.close_for_undo(id) {
+            if self.tabs.closed.len() >= 12 {
+                let (old, _) = self.tabs.closed.remove(0);
+                self.history.forget(&old);
+            }
+            let tab = std::sync::Arc::new(tab);
+            self.history.reset_cache();
+            self.history
+                .record(undo::Change::Closed(tab.clone(), leaf, self.follow));
+            self.tabs.closed.push((tab, leaf));
+        }
+    }
+    pub(super) fn reopen_closed(&mut self) {
+        if let Some((tab, leaf)) = self.tabs.closed.last().cloned() {
+            self.start_edit(Edit::Reopen(tab, self.follow, leaf));
+        } else {
+            self.status = "没有可恢复的标签".into();
+        }
+    }
     pub(super) fn tab_shortcut(&mut self, ctx: &egui::Context) -> bool {
         if ctx.memory(|m| m.is_popup_open(tree_id()))
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
@@ -462,7 +488,7 @@ impl Strip<'_> {
                             )
                         })
                         .inner;
-                    if rename_click(&response) {
+                    if rename_click(&response, id) {
                         self.action = Some(Action::Rename(id));
                     } else if response.middle_clicked() {
                         self.action = Some(Action::Close(id));
@@ -563,7 +589,7 @@ impl Strip<'_> {
         );
     }
 
-    fn parent_button(&mut self, ui: &mut Ui, id: ViewId, full: bool) {
+    fn parent_button(&mut self, ui: &mut Ui, id: ViewId) {
         let Some(node) = self.session.view(id) else {
             return;
         };
@@ -574,8 +600,6 @@ impl Strip<'_> {
             } else {
                 "根视图".to_string()
             }
-        } else if full {
-            format!("全部 {}", short_name(&node.title, 12))
         } else {
             short_name(&node.title, 9)
         };
@@ -592,7 +616,7 @@ impl Strip<'_> {
         if r.clicked() {
             self.action = Some(Action::Exact(id));
         }
-        if rename_click(&r) {
+        if rename_click(&r, id) {
             self.action = Some(Action::Rename(id));
         }
         r.on_hover_ui(|ui| {
@@ -602,38 +626,56 @@ impl Strip<'_> {
         .context_menu(|ui| menu(ui, self.session, id, &mut self.action));
     }
 
-    fn level(&mut self, ui: &mut Ui, parent: ViewId, second: bool) {
+    fn level(&mut self, ui: &mut Ui, parent: ViewId) {
         let s = self.session;
         ui.push_id(("level", parent), |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.;
                 ui.spacing_mut().button_padding = vec2(5., 1.);
-                if second {
-                    ui.add_space(13.);
-                    ui.label(RichText::new("↳").size(12.).color(theme::p().faint));
-                } else if self.active.first() != Some(&parent) {
-                    // Only the leading row carries the compressed path.
-                    let path = s.view_path(parent);
-                    self.parent_button(ui, path[0], false);
-                    let room = ui.available_width();
-                    if path.len() > 2 {
-                        if path.len() > 3 || room < 650. {
-                            if ui
-                                .small_button("…")
-                                .on_hover_text(path_text(s, parent))
-                                .clicked()
-                            {
-                                self.action = Some(Action::Tree);
-                            }
-                        }
-                        if room >= 650. {
-                            ui.weak("›");
-                            self.parent_button(ui, path[path.len() - 2], false);
-                        }
-                    }
-                    ui.weak("›");
+                let path = s.view_path(parent);
+                self.parent_button(ui, path[0]);
+                let max = if ui.available_width() > 780. { 3 } else { 1 };
+                let skip = path.len().saturating_sub(1 + max);
+                if skip > 0
+                    && ui
+                        .small_button("…")
+                        .on_hover_text(path_text(s, parent))
+                        .clicked()
+                {
+                    self.action = Some(Action::Tree);
                 }
-                self.parent_button(ui, parent, true);
+                for &part in path.iter().skip(1 + skip) {
+                    ui.push_id(part, |ui| {
+                        ui.menu_button("›", |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(320.)
+                                .show(ui, |ui| {
+                                    for &sib in s.siblings(part) {
+                                        if let Some(n) = s.view(sib) {
+                                            if ui
+                                                .selectable_label(
+                                                    sib == part,
+                                                    format!(
+                                                        "{}   {}",
+                                                        short_name(&n.title, 28),
+                                                        s.visible_len(sib)
+                                                    ),
+                                                )
+                                                .on_hover_text(hint(s, sib))
+                                                .clicked()
+                                            {
+                                                self.action = Some(Action::Select(sib));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    }
+                                });
+                        })
+                        .response
+                        .on_hover_text("切换同级分支");
+                        self.parent_button(ui, part);
+                    });
+                }
                 ui.separator();
                 self.group(ui, Some(parent), ui.available_width() - 32.);
                 if ui
@@ -800,83 +842,15 @@ impl NeoLogApp {
         self.tabs.locate = true;
     }
 
-    /// Keep reading modes in the file row even when no filters exist.
-    fn reading_controls(&mut self, ui: &mut Ui, compact: bool) {
-        let mode = self.reading();
-        let choices = [
-            (Reading::Plain, theme::ICON_PLAIN, "原文"),
-            (Reading::Wrap, theme::ICON_WRAP, "换行"),
-            (Reading::Fold, theme::ICON_FOLD, "折叠"),
-            (Reading::Columns, theme::ICON_COLUMNS, "分列"),
-        ];
-        let mut buttons = |ui: &mut Ui| {
-            ui.spacing_mut().item_spacing.x = 2.;
-            ui.spacing_mut().button_padding.x = 4.;
-            for (choice, icon, label) in choices {
-                if mode_button(ui, icon, label, mode == choice) {
-                    self.set_reading(choice);
-                    if compact {
-                        ui.close_menu();
-                    }
-                }
-            }
-            let follow = if self.follow && self.tail.paused {
-                "暂停滚动"
-            } else {
-                "跟随"
-            };
-            if mode_button(ui, theme::ICON_FOLLOW, follow, self.follow) {
-                self.set_follow(!self.follow);
-                if compact {
-                    ui.close_menu();
-                }
-            }
-        };
-        if compact {
-            ui.menu_button(theme::ICON_DISPLAY.to_string(), buttons)
-                .response
-                .on_hover_text("阅读方式和跟随");
-        } else {
-            ui.scope(|ui| buttons(ui));
-        }
-        if let (Some(&id), Some(&root)) = (self.active.last(), self.active.first()) {
-            let total = self
-                .session
-                .view_docs(root)
-                .iter()
-                .filter_map(|&d| self.session.doc(d))
-                .map(|d| d.len())
-                .sum::<usize>();
-            let count = self.session.visible_len(id);
-            if ui.available_width() > 65. {
-                ui.label(
-                    RichText::new(if compact || count == total {
-                        format!("{count} 行")
-                    } else {
-                        format!("{count}/{total}")
-                    })
-                    .size(10.5)
-                    .color(theme::p().dim),
-                )
-                .on_hover_ui(|ui| {
-                    ui.label(format!(
-                        "{}\n当前 {count} 行 · 文件共 {total} 行",
-                        path_text(&self.session, id)
-                    ));
-                });
-            }
-        }
-    }
-
     pub(super) fn file_tabs(&mut self, ui: &mut Ui) -> Option<Action> {
         let tree = self.tree_button(ui);
-        let compact = ui.available_width() < 670.;
+        let compact = ui.available_width() < 760.;
         let controls = if self.active.is_empty() {
-            0.
+            85.
         } else if compact {
-            45.
+            176.
         } else {
-            405.
+            302.
         };
         let mut strip = Strip {
             session: &self.session,
@@ -884,18 +858,9 @@ impl NeoLogApp {
             reveal: self.tabs.reveal,
             action: tree,
         };
-        strip.group(ui, None, ui.available_width() - controls - 32.);
-        if ui
-            .add(egui::Button::new("＋").frame(false))
-            .on_hover_text("打开日志文件 · Ctrl+O")
-            .clicked()
-        {
-            self.open_requested = true;
-        }
+        strip.group(ui, None, ui.available_width() - controls);
         let action = strip.action;
-        if !self.active.is_empty() {
-            self.reading_controls(ui, compact);
-        }
+        self.toolbar_actions(ui, compact);
         action
     }
 
@@ -906,8 +871,8 @@ impl NeoLogApp {
             reveal: std::mem::take(&mut self.tabs.reveal),
             action,
         };
-        for (i, &id) in levels(&self.session, &self.active).iter().enumerate() {
-            strip.level(ui, id, i > 0);
+        for &id in levels(&self.session, &self.active) {
+            strip.level(ui, id);
         }
         match strip.action {
             Some(Action::Tree) => {

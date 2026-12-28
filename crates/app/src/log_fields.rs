@@ -44,7 +44,7 @@ fn flatten(value: &serde_json::Value, path: &str, fields: &mut Fields, depth: us
         }
     }
 }
-fn fields(s: &Session, lr: LineRef, details: bool) -> Fields {
+pub(crate) fn fields(s: &Session, lr: LineRef, details: bool) -> Fields {
     let line = s.line_text(lr);
     let p = s.plugin_for(lr.doc);
     let mut fields = Fields::new();
@@ -462,171 +462,164 @@ impl Inspector {
         selected: Option<LineRef>,
         open: &mut bool,
     ) -> Option<Action> {
-        let width = (ctx.available_rect().width() * 0.42).max(1.);
-        egui::SidePanel::right("text-inspector")
-            .resizable(true)
-            .default_width(360f32.min(width))
-            .width_range(220f32.min(width)..=width)
-            .show(ctx, |ui| {
-                let mut action = None;
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong("日志详情");
-                    if self.pin.is_some() {
-                        if ui.small_button("取消固定").clicked() {
-                            self.pin = None;
-                            self.page = Page::Fields;
+        crate::details::shell(ctx, |ui| {
+            let mut action = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("日志详情");
+                if self.pin.is_some() {
+                    if ui.small_button("取消固定").clicked() {
+                        self.pin = None;
+                        self.page = Page::Fields;
+                    }
+                } else if let Some(l) = selected {
+                    if ui
+                        .small_button("固定当前")
+                        .on_hover_text("在对比页选择另一条日志")
+                        .clicked()
+                    {
+                        self.pin = Some(l);
+                    }
+                }
+                if ui.small_button("收起").clicked() {
+                    *open = false;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.page, Page::Fields, "字段");
+                ui.selectable_value(&mut self.page, Page::Raw, "原文");
+                ui.selectable_value(&mut self.page, Page::Compare, "对比");
+            });
+            let compare = self.comparing();
+            let Some(l) = (if compare {
+                selected
+            } else {
+                self.pin.or(selected)
+            })
+            .filter(|l| {
+                s.doc(l.doc)
+                    .is_some_and(|d| d.bag().is_none() && (l.line as usize) < d.len())
+            }) else {
+                ui.weak("请选择普通日志行");
+                return None;
+            };
+            Self::load(&mut self.cache, s, l);
+            let map = &self.cache.as_ref().unwrap().2;
+            egui::ScrollArea::vertical()
+                .id_salt("detail-content")
+                .show(ui, |ui| {
+                    ui.label(format!(
+                        "{} · #{}  {}",
+                        s.doc(l.doc).unwrap().short_name(),
+                        l.line as usize + 1,
+                        s.line_time(l).map(format_ts).unwrap_or_default()
+                    ));
+                    if ui.small_button("定位原文").clicked() {
+                        action = Some(Action::Locate(l));
+                    }
+                    if self.page == Page::Raw {
+                        let text = s.event_text(l);
+                        if ui.small_button("复制完整事件").clicked() {
+                            ctx.copy_text(text.clone());
                         }
-                    } else if let Some(l) = selected {
-                        if ui
-                            .small_button("固定当前")
-                            .on_hover_text("在对比页选择另一条日志")
-                            .clicked()
+                        ui.monospace(text);
+                        return;
+                    }
+                    let mut old = None;
+                    if compare {
+                        let Some(base) = self.pin else {
+                            ui.weak("先固定一条日志作为基准，再选择另一条");
+                            return;
+                        };
+                        if !s
+                            .doc(base.doc)
+                            .is_some_and(|d| (base.line as usize) < d.len())
                         {
-                            self.pin = Some(l);
-                        }
-                    }
-                    if ui.small_button("收起").clicked() {
-                        *open = false;
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.page, Page::Fields, "字段");
-                    ui.selectable_value(&mut self.page, Page::Raw, "原文");
-                    ui.selectable_value(&mut self.page, Page::Compare, "对比");
-                });
-                let compare = self.comparing();
-                let Some(l) = (if compare {
-                    selected
-                } else {
-                    self.pin.or(selected)
-                })
-                .filter(|l| {
-                    s.doc(l.doc)
-                        .is_some_and(|d| d.bag().is_none() && (l.line as usize) < d.len())
-                }) else {
-                    ui.weak("请选择普通日志行");
-                    return None;
-                };
-                Self::load(&mut self.cache, s, l);
-                let map = &self.cache.as_ref().unwrap().2;
-                egui::ScrollArea::vertical()
-                    .id_salt("detail-content")
-                    .show(ui, |ui| {
-                        ui.label(format!(
-                            "{} · #{}  {}",
-                            s.doc(l.doc).unwrap().short_name(),
-                            l.line as usize + 1,
-                            s.line_time(l).map(format_ts).unwrap_or_default()
-                        ));
-                        if ui.small_button("定位原文").clicked() {
-                            action = Some(Action::Locate(l));
-                        }
-                        if self.page == Page::Raw {
-                            let text = s.event_text(l);
-                            if ui.small_button("复制完整事件").clicked() {
-                                ctx.copy_text(text.clone());
-                            }
-                            ui.monospace(text);
+                            ui.weak("固定行已失效");
                             return;
                         }
-                        let mut old = None;
-                        if compare {
-                            let Some(base) = self.pin else {
-                                ui.weak("先固定一条日志作为基准，再选择另一条");
-                                return;
-                            };
-                            if !s
-                                .doc(base.doc)
-                                .is_some_and(|d| (base.line as usize) < d.len())
-                            {
-                                ui.weak("固定行已失效");
-                                return;
-                            }
-                            Self::load(&mut self.base, s, base);
-                            old = Some(&self.base.as_ref().unwrap().2);
-                            ui.label(format!(
-                                "基准 {} #{} → 当前",
-                                s.doc(base.doc).unwrap().short_name(),
-                                base.line as usize + 1
-                            ));
-                            ui.checkbox(&mut self.changed, "只显示变化");
+                        Self::load(&mut self.base, s, base);
+                        old = Some(&self.base.as_ref().unwrap().2);
+                        ui.label(format!(
+                            "基准 {} #{} → 当前",
+                            s.doc(base.doc).unwrap().short_name(),
+                            base.line as usize + 1
+                        ));
+                        ui.checkbox(&mut self.changed, "只显示变化");
+                    }
+                    let keys: BTreeSet<_> = map
+                        .keys()
+                        .chain(old.into_iter().flat_map(|m| m.keys()))
+                        .collect();
+                    if keys.is_empty() {
+                        ui.weak("未解析出字段");
+                    }
+                    let mut count = 0;
+                    for k in keys {
+                        let val = map.get(k);
+                        let prev = old.and_then(|m| m.get(k));
+                        let changed = compare && prev != val;
+                        if compare && self.changed && !changed {
+                            continue;
                         }
-                        let keys: BTreeSet<_> = map
-                            .keys()
-                            .chain(old.into_iter().flat_map(|m| m.keys()))
-                            .collect();
-                        if keys.is_empty() {
-                            ui.weak("未解析出字段");
-                        }
-                        let mut count = 0;
-                        for k in keys {
-                            let val = map.get(k);
-                            let prev = old.and_then(|m| m.get(k));
-                            let changed = compare && prev != val;
-                            if compare && self.changed && !changed {
-                                continue;
-                            }
-                            count += 1;
-                            ui.separator();
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.link(title(k)).on_hover_text("复制字段路径").clicked() {
-                                    ctx.copy_text(k.clone());
-                                }
-                                if ui.small_button("历史").clicked() {
-                                    action = Some(Action::History(k.clone(), false));
-                                }
-                                if let Some(val) = val {
-                                    if val.parse::<f64>().is_ok_and(f64::is_finite)
-                                        && ui.small_button("曲线").clicked()
-                                    {
-                                        action = Some(Action::History(k.clone(), true));
-                                    }
-                                    if ui.small_button("筛选").clicked() {
-                                        action = Some(Action::Query(query(k, val)));
-                                    }
-                                    if ui.small_button("排除").clicked() {
-                                        action =
-                                            Some(Action::Query(format!("!({})", query(k, val))));
-                                    }
-                                    if ui.small_button("复制值").clicked() {
-                                        ctx.copy_text(val.clone());
-                                    }
-                                }
-                            });
-                            if changed {
-                                ui.colored_label(
-                                    theme::p().accent_strong,
-                                    format!(
-                                        "{} → {}",
-                                        prev.map_or("新增", String::as_str),
-                                        val.map_or("删除", String::as_str)
-                                    ),
-                                );
-                            } else if let Some(val) = val {
-                                ui.label(RichText::new(val).monospace());
-                            }
-                        }
-                        if compare && self.changed && count == 0 {
-                            ui.weak("没有字段变化");
-                        }
-                        if s.line_text(l).len() > 512 * 1024 || map.len() >= 512 {
-                            ui.weak("仅显示已解析的部分字段");
-                        }
+                        count += 1;
                         ui.separator();
-                        let current = s.line_text(l);
-                        if let Some(prev) = self.pin.filter(|_| compare) {
-                            let before = s.line_text(prev);
-                            if *current != *before {
-                                ui.weak("基准原文");
-                                ui.monospace(&*before);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.link(title(k)).on_hover_text("复制字段路径").clicked() {
+                                ctx.copy_text(k.clone());
                             }
+                            if ui.small_button("历史").clicked() {
+                                action = Some(Action::History(k.clone(), false));
+                            }
+                            if let Some(val) = val {
+                                if val.parse::<f64>().is_ok_and(f64::is_finite)
+                                    && ui.small_button("曲线").clicked()
+                                {
+                                    action = Some(Action::History(k.clone(), true));
+                                }
+                                if ui.small_button("筛选").clicked() {
+                                    action = Some(Action::Query(query(k, val)));
+                                }
+                                if ui.small_button("排除").clicked() {
+                                    action = Some(Action::Query(format!("!({})", query(k, val))));
+                                }
+                                if ui.small_button("复制值").clicked() {
+                                    ctx.copy_text(val.clone());
+                                }
+                            }
+                        });
+                        if changed {
+                            ui.colored_label(
+                                theme::p().accent_strong,
+                                format!(
+                                    "{} → {}",
+                                    prev.map_or("新增", String::as_str),
+                                    val.map_or("删除", String::as_str)
+                                ),
+                            );
+                        } else if let Some(val) = val {
+                            ui.label(RichText::new(val).monospace());
                         }
-                        ui.weak("原文");
-                        ui.monospace(&*current);
-                    });
-                action
-            })
-            .inner
+                    }
+                    if compare && self.changed && count == 0 {
+                        ui.weak("没有字段变化");
+                    }
+                    if s.line_text(l).len() > 512 * 1024 || map.len() >= 512 {
+                        ui.weak("仅显示已解析的部分字段");
+                    }
+                    ui.separator();
+                    let current = s.line_text(l);
+                    if let Some(prev) = self.pin.filter(|_| compare) {
+                        let before = s.line_text(prev);
+                        if *current != *before {
+                            ui.weak("基准原文");
+                            ui.monospace(&*before);
+                        }
+                    }
+                    ui.weak("原文");
+                    ui.monospace(&*current);
+                });
+            action
+        })
     }
 }
 

@@ -17,7 +17,7 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Default, Serialize, Deserialize, PartialEq, Clone, Copy)]
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Clone, Copy)]
 #[serde(default)]
 pub struct Layout {
     left: f32,
