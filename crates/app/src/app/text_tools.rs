@@ -4,18 +4,47 @@ use crate::{
     log_fields::Action,
 };
 
-pub(super) fn mark_shortcut(ctx: &egui::Context) -> Option<(bool, bool)> {
-    for (key, bookmarks) in [(Key::F2, true), (Key::F3, false)] {
-        for (mods, forward) in [
-            (Modifiers::CTRL | Modifiers::SHIFT, false),
-            (Modifiers::CTRL, true),
-        ] {
-            if ctx.input_mut(|i| i.consume_key(mods, key)) {
-                return Some((bookmarks, forward));
-            }
-        }
-    }
-    None
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LogShortcut {
+    ToggleBookmark,
+    NextBookmark,
+    PreviousBookmark,
+    Rename,
+    NextHighlight,
+    PreviousHighlight,
+}
+
+pub(super) fn log_shortcut(ctx: &egui::Context) -> Option<LogShortcut> {
+    use LogShortcut::*;
+    ctx.input_mut(|input| {
+        // consume_key accepts extra Shift/Alt. Match the event itself so the
+        // former Ctrl+Shift+F2 shortcut cannot toggle a bookmark by accident.
+        let (index, action) = input.events.iter().enumerate().find_map(|(index, event)| {
+            let egui::Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                ..
+            } = event
+            else {
+                return None;
+            };
+            let action = match key {
+                Key::F2 if modifiers.matches_exact(Modifiers::CTRL) => ToggleBookmark,
+                Key::F2 if modifiers.matches_exact(Modifiers::NONE) => NextBookmark,
+                Key::F2 if modifiers.matches_exact(Modifiers::SHIFT) => PreviousBookmark,
+                Key::F2 if modifiers.matches_exact(Modifiers::ALT) => Rename,
+                Key::F3 if modifiers.matches_exact(Modifiers::CTRL) => NextHighlight,
+                Key::F3 if modifiers.matches_exact(Modifiers::CTRL | Modifiers::SHIFT) => {
+                    PreviousHighlight
+                }
+                _ => return None,
+            };
+            Some((index, action))
+        })?;
+        input.events.remove(index);
+        Some(action)
+    })
 }
 
 impl NeoLogApp {
@@ -432,36 +461,45 @@ impl NeoLogApp {
 mod tests {
     use super::*;
     #[test]
-    fn mark_shortcuts_do_not_consume_find_or_rename_keys() {
-        for (key, marks) in [(Key::F2, true), (Key::F3, false)] {
-            for (mods, expected) in [
-                (Modifiers::NONE, None),
-                (Modifiers::SHIFT, None),
-                (Modifiers::CTRL, Some((marks, true))),
-                (Modifiers::CTRL | Modifiers::SHIFT, Some((marks, false))),
-            ] {
-                let ctx = egui::Context::default();
-                let _ = ctx.run(
-                    egui::RawInput {
+    fn log_shortcuts_match_exact_modifiers_and_leave_find_keys_alone() {
+        use LogShortcut::*;
+        for (key, mods, expected) in [
+            (Key::F2, Modifiers::CTRL, Some(ToggleBookmark)),
+            (Key::F2, Modifiers::NONE, Some(NextBookmark)),
+            (Key::F2, Modifiers::SHIFT, Some(PreviousBookmark)),
+            (Key::F2, Modifiers::ALT, Some(Rename)),
+            (Key::F2, Modifiers::CTRL | Modifiers::SHIFT, None),
+            (Key::F2, Modifiers::CTRL | Modifiers::ALT, None),
+            (Key::F3, Modifiers::NONE, None),
+            (Key::F3, Modifiers::SHIFT, None),
+            (Key::F3, Modifiers::CTRL, Some(NextHighlight)),
+            (
+                Key::F3,
+                Modifiers::CTRL | Modifiers::SHIFT,
+                Some(PreviousHighlight),
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    modifiers: mods,
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
                         modifiers: mods,
-                        events: vec![egui::Event::Key {
-                            key,
-                            physical_key: None,
-                            pressed: true,
-                            repeat: false,
-                            modifiers: mods,
-                        }],
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        assert_eq!(mark_shortcut(ctx), expected);
-                        assert_eq!(
-                            ctx.input_mut(|i| i.consume_key(mods, key)),
-                            expected.is_none()
-                        );
-                    },
-                );
-            }
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    assert_eq!(log_shortcut(ctx), expected);
+                    assert_eq!(
+                        ctx.input_mut(|i| i.consume_key(mods, key)),
+                        expected.is_none()
+                    );
+                },
+            );
         }
     }
 }

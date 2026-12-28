@@ -312,7 +312,7 @@ compute：单次遍历可见行
 每个 `ViewNode` 带可编辑的 `title` 与 `note`。`Session::set_view_meta`（session.rs:424）裁剪首尾空白后写回；名称为空时回退到 `default_view_title`（有查询用查询，否则文件名 / 合并数量 / “父标题 · 全部”）。
 
 ```
-双击标签 / F2 / 标签右键「重命名 / 备注…」
+双击标签 / Alt+F2 / 标签右键「重命名 / 备注…」
   → App::open_rename(id)：载入当前标题与备注，请求输入焦点
   → rename_window：单行名称 + 多行备注（Enter 或 Ctrl+Enter 保存，Esc 取消）
   → Session::set_view_meta → ViewNode.title / note
@@ -360,7 +360,7 @@ ColumnsCache::ensure(view, revision)
 
 主题不是编译期常量：`theme::Palette` 保存手绘 UI 与日志行需要的全部颜色，`PALETTES` 中预置深色 / 浅色 / 高对比三套，`CURRENT` 只是一个 `AtomicUsize` 索引，`theme::p()` 无锁返回当前调色板。切换主题时 `apply_theme` 先 `set_theme`，再用 `apply_style` 以当前调色板重建 egui `Visuals`（浅色走 `Visuals::light()` 并同步窗口标题栏），最后丢弃 `RowCache`——它缓存了上一套调色板烘焙出的 base color、查找高亮与 galley。插件给出的级别/装饰色经 `theme::ink` 转换：浅色主题下向文字色混合，避免黄色 WARN、浅蓝 INFO 在白底上失去对比度。选择结果写入配置目录的 `ui.conf`（`theme=<id>`，同一文件还保存侧栏/统计/过滤栏开关），启动时在 `apply_style` 之前读回，因此首帧就是正确配色。
 
-`handle_shortcuts` 集中处理 `F1` / `F2` / `F5` / `F9`、`Ctrl+S` / `O` / `W` / `Q`、`Ctrl+B` / `C` / `F` / `G`、`Ctrl+Shift+F`、`Ctrl++` / `-` / `0`、`Home` / `End` / `PgUp` / `PgDn` 与 `Esc`。对话框打开时 `Esc` 按「重命名 → 跳转 → 全局搜索 → 帮助 → 关于 → 查找栏」的栈序关闭，之后依次清除选区、收起视图栈/派生面板与侧栏；帮助与关于是普通 `egui::Window`，不写入会话快照。
+`handle_shortcuts` 集中处理 `F1` / `F2` / `F5` / `F9`、`Ctrl+S` / `O` / `W` / `Q`、`Ctrl+F2` / `Shift+F2` / `Alt+F2`、`Ctrl+C` / `F` / `G`、`Ctrl+Shift+F`、`Ctrl++` / `-` / `0`、`Home` / `End` / `PgUp` / `PgDn` 与 `Esc`。对话框打开时 `Esc` 按「重命名 → 跳转 → 全局搜索 → 帮助 → 关于 → 查找栏」的栈序关闭，之后依次清除选区、收起视图栈/派生面板与侧栏；帮助与关于是普通 `egui::Window`，不写入会话快照。
 
 ### 4.15 日志行右键菜单
 
@@ -369,7 +369,7 @@ ColumnsCache::ensure(view, revision)
 | 菜单项 | 执行 |
 | --- | --- |
 | 复制整行 / 复制选中内容 / 复制单词 | `ctx.copy_text`，选区按 `Selection::row_range` 截取并 floor 到字符边界 |
-| 添加 / 移除书签 | `session.toggle_bookmark`，与 `Ctrl+B`、行号圆点同一入口 |
+| 添加 / 移除书签 | `session.toggle_bookmark`，与 `Ctrl+F2`、行号圆点同一入口 |
 | 高亮单词（文字）/ 以该词高亮整行 | 新增文档级高亮规则，颜色取高亮菜单中的选择器 |
 | 筛选包含该词 | 把词转成 `re:<escaped>` 后派生子视图；`literal_query` 转义正则元字符，避免 `level=warn`、`a.b` 被重新解释成级别过滤或正则 |
 | 只显示 X 级 | `level=warn` 等精确级别查询；级别来自插件解析 |

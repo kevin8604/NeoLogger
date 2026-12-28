@@ -179,7 +179,7 @@ impl NeoLogApp {
                     }
                 }
                 if self.follow && !self.tail.paused {
-                    self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
+                    self.pending_scroll = Some(log_view::Scroll::End);
                 }
                 self.status = msg.clone();
                 return;
@@ -212,7 +212,7 @@ impl NeoLogApp {
                 self.tail = Default::default();
                 self.arm_watch();
                 self.ensure_watcher();
-                self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
+                self.pending_scroll = Some(log_view::Scroll::End);
                 self.status = "已开启跟随".into();
                 return;
             }
@@ -229,7 +229,7 @@ impl NeoLogApp {
                     self.tail.rotated = self.tail.paused;
                 }
                 if !self.tail.paused {
-                    self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
+                    self.pending_scroll = Some(log_view::Scroll::End);
                 }
                 self.status = "日志已更新".into();
                 return;

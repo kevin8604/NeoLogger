@@ -252,12 +252,9 @@ impl Notes {
             });
         });
         let rows = self.visible(s, v);
-        ui.weak(format!(
-            "{} 条 · Ctrl+F2 下一条 · 加 Shift 上一条",
-            rows.len()
-        ));
+        ui.weak(format!("{} 条 · F2 下一条 · Shift+F2 上一条", rows.len()));
         if rows.is_empty() {
-            ui.weak("按 Ctrl+B 或点行号旁的圆点添加书签");
+            ui.weak("按 Ctrl+F2 或点行号旁的圆点添加书签");
         }
         egui::ScrollArea::vertical().id_salt("bookmarks").show_rows(
             ui,

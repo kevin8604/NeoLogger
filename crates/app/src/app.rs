@@ -816,7 +816,7 @@ impl NeoLogApp {
                     );
                 }
             } else {
-                self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
+                self.pending_scroll = Some(log_view::Scroll::End);
             }
         }
         if changed || !notes.is_empty() {
@@ -1258,8 +1258,17 @@ impl NeoLogApp {
             self.set_sidebar(false);
             return;
         }
-        if let Some((marks, forward)) = text_tools::mark_shortcut(ctx) {
-            self.step_mark(marks, forward);
+        if let Some(action) = text_tools::log_shortcut(ctx) {
+            use text_tools::LogShortcut::*;
+            match action {
+                ToggleBookmark => self.toggle_selected_bookmark(),
+                NextBookmark => self.step_mark(true, true),
+                PreviousBookmark => self.step_mark(true, false),
+                Rename if !ctx.wants_keyboard_input() => self.rename_active(),
+                Rename => {}
+                NextHighlight => self.step_mark(false, true),
+                PreviousHighlight => self.step_mark(false, false),
+            }
             return;
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::F3)) {
@@ -1272,10 +1281,6 @@ impl NeoLogApp {
         }
 
         if ctx.wants_keyboard_input() {
-            return;
-        }
-        if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F2)) {
-            self.rename_active();
             return;
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::W)) {
@@ -1309,9 +1314,6 @@ impl NeoLogApp {
             self.highlight_selection();
             return;
         }
-        if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::B)) {
-            self.toggle_selected_bookmark();
-        }
         if ctx.input_mut(|input| input.consume_key(ctrl_shift, Key::O)) {
             self.pick_dir();
             return;
@@ -1332,7 +1334,7 @@ impl NeoLogApp {
             self.status = "已跳到顶部".to_string();
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::End)) {
-            self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
+            self.pending_scroll = Some(log_view::Scroll::End);
             self.tail = Default::default();
             self.selection = None;
             self.status = "已跳到底部".to_string();
@@ -1839,12 +1841,12 @@ impl NeoLogApp {
                                 ("Alt+↑", "回到父视图，保留下级标签"),
                                 ("Ctrl+Tab / Ctrl+Shift+Tab", "下一个 / 上一个同级标签"),
                                 ("视图树", "展开完整层级并切换到指定视图，Esc 收起"),
-                                ("Ctrl+B / Ctrl+Shift+B", "切换书签 / 编辑笔记"),
-                                ("Ctrl+F2 / Ctrl+Shift+F2","下一 / 上一书签"),
+                                ("Ctrl+F2 / Ctrl+Shift+B", "切换书签 / 编辑笔记"),
+                                ("F2 / Shift+F2","下一 / 上一书签"),
                                 ("Ctrl+H","高亮所选文字"),
                                 ("Ctrl+F3 / Ctrl+Shift+F3","下一 / 上一高亮"),
                                 ("Ctrl+W", "关闭当前标签页（含其派生视图）"),
-                                ("F2", "重命名当前视图 / 写备注"),
+                                ("Alt+F2", "重命名当前视图 / 写备注"),
                                 ("Ctrl+C", "复制选区；无选区时复制当前行"),
                                 ("Ctrl+A", "选择当前视图的全部日志行"),
                                 ("Esc", "先关对话框与查找浮层，再收起侧栏；无浮层时清除选区"),
@@ -2992,7 +2994,7 @@ impl NeoLogApp {
                 if self.tail.paused {
                     self.tail.update(&self.session, v, before, false, &starts);
                 } else {
-                    self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
+                    self.pending_scroll = Some(log_view::Scroll::End);
                 }
             }
         }
@@ -3427,15 +3429,13 @@ impl NeoLogApp {
             ui,
             theme::ICON_BOOKMARK,
             "切换书签",
-            Some("Ctrl+B"),
+            Some("Ctrl+F2"),
             self.focused_line().is_some(),
         ) {
             self.toggle_selected_bookmark();
         }
-        for (name, key, forward) in [
-            ("下一书签", "Ctrl+F2", true),
-            ("上一书签", "Ctrl+Shift+F2", false),
-        ] {
+        for (name, key, forward) in [("下一书签", "F2", true), ("上一书签", "Shift+F2", false)]
+        {
             if menu_item(ui, theme::ICON_BOOKMARK, name, Some(key), true) {
                 self.step_mark(true, forward);
             }
@@ -3646,7 +3646,7 @@ impl NeoLogApp {
             self.status = "已跳到顶部".to_string();
         }
         if menu_item(ui, theme::ICON_FOLLOW, "跳到底部", Some("End"), has_view) {
-            self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
+            self.pending_scroll = Some(log_view::Scroll::End);
             self.tail = Default::default();
             self.selection = None;
             self.status = "已跳到底部".to_string();
@@ -3687,7 +3687,7 @@ impl NeoLogApp {
             ui,
             theme::ICON_RENAME,
             "重命名 / 备注…",
-            Some("F2"),
+            Some("Alt+F2"),
             active.is_some(),
         ) {
             self.rename_active();
@@ -5108,6 +5108,9 @@ impl NeoLogApp {
                 scrolling,
             );
         }
+        if response.retry_end && !self.tail.paused {
+            self.pending_scroll = Some(log_view::Scroll::End);
+        }
         self.last_scroll_offset = response.scroll_offset;
         self.top_row = response.top_row;
         self.bottom_row = response.bottom_row;
@@ -5531,7 +5534,7 @@ impl NeoLogApp {
                 {
                     self.tail = Default::default();
                     self.selection = None;
-                    self.pending_scroll = Some(log_view::Scroll::Offset(f32::MAX));
+                    self.pending_scroll = Some(log_view::Scroll::End);
                 }
             });
     }
@@ -6954,6 +6957,119 @@ mod tests {
         ));
         std::fs::write(&path, content).unwrap();
         path
+    }
+
+    #[test]
+    fn follow_paints_file_tail_immediately_and_after_append() {
+        use std::io::Write;
+        let mut content = String::new();
+        for i in 0..120 {
+            content.push_str(&format!(
+                "2026-07-01 10:00:00 INFO syslog regular message {i}\n"
+            ));
+        }
+        content.push_str(&format!(
+            "2026-07-01 10:00:00 INFO syslog {}\n",
+            "wrap ".repeat(500)
+        ));
+        content.push_str("2026-07-01 10:00:01 ERROR syslog FIRST_TAIL\n");
+        let path = temp_log("follow-paint", &content);
+        let mut session = Session::new(PluginRegistry::new(builtin_plugins()));
+        let doc = session.open_path(&path).unwrap();
+        let view = session.create_doc_view(doc).unwrap();
+        let mut app =
+            NeoLogApp::with_session(session, vec![view], Default::default(), Default::default());
+        let ctx = egui::Context::default();
+        let paint = |app: &mut NeoLogApp, needle: &str| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900., 260.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.main_view(ui));
+                },
+            );
+            assert!(
+                output.shapes.iter().any(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else {
+                        return false;
+                    };
+                    text.galley.text().contains(needle)
+                        && shape
+                            .clip_rect
+                            .intersects(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                }),
+                "missing {needle}, visible rows {}..{}, scroll {}",
+                app.top_row,
+                app.bottom_row,
+                app.last_scroll_offset
+            );
+        };
+        let wait = |app: &mut NeoLogApp| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.editing() || app.probe.is_some() {
+                assert!(Instant::now() < deadline);
+                app.poll_tasks(&ctx);
+                if app.probe.is_some() {
+                    app.check_tail(&ctx);
+                }
+                std::thread::yield_now();
+            }
+        };
+        paint(&mut app, "regular message 0");
+        app.set_follow(true);
+        wait(&mut app);
+        assert!(app.follow);
+        assert!(app
+            .session
+            .doc(doc)
+            .unwrap()
+            .try_line_text(121)
+            .unwrap()
+            .contains("FIRST_TAIL"));
+        paint(&mut app, "FIRST_TAIL");
+        paint(&mut app, "FIRST_TAIL");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(file, "2026-07-01 10:00:02 WARN syslog NEXT_TAIL").unwrap();
+        drop(file);
+        app.last_watch = Instant::now() - Duration::from_secs(1);
+        app.check_tail(&ctx);
+        wait(&mut app);
+        paint(&mut app, "NEXT_TAIL");
+        assert!(!app.tail.paused);
+        // Each renderer needs its own visual height. The column header
+        // consumes viewport space, folded groups consume only one row.
+        for (wrap, fold, columns) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            app.wrap = wrap;
+            app.fold = fold;
+            app.columns = columns;
+            app.pending_scroll = Some(log_view::Scroll::End);
+            paint(&mut app, "NEXT_TAIL");
+            assert!(!app.tail.paused);
+        }
+        app.columns = false;
+        let child = app.session.fork_view(view, "TAIL").unwrap();
+        app.set_active_path(vec![view, child]);
+        app.pending_scroll = Some(log_view::Scroll::End);
+        paint(&mut app, "FIRST_TAIL");
+        assert_eq!(app.last_scroll_offset, 0.);
+        // A stored offset from a longer view must also be safe after rotation.
+        app.pending_scroll = Some(log_view::Scroll::Offset(50000.));
+        paint(&mut app, "NEXT_TAIL");
+        assert_eq!(app.last_scroll_offset, 0.);
+        drop(app);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

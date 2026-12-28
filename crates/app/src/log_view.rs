@@ -19,8 +19,29 @@ pub const FONT_SIZE: f32 = 13.5;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Scroll {
+    End,
     Offset(f32),
     Row(usize),
+}
+
+// egui computes the visible row range before it clamps the offset. Resolve
+// End against the active layout, never via a sentinel pixel coordinate.
+fn scroll_area(
+    ui: &egui::Ui,
+    area: egui::ScrollArea,
+    request: Option<Scroll>,
+    content_height: f32,
+    row_offset: impl FnOnce(usize) -> f32,
+) -> egui::ScrollArea {
+    let area = area.auto_shrink([false, false]);
+    let Some(request) = request else { return area };
+    let end = (content_height - ui.available_height()).max(0.);
+    let offset = match request {
+        Scroll::End => end,
+        Scroll::Offset(y) => y,
+        Scroll::Row(i) => row_offset(i),
+    };
+    area.vertical_scroll_offset(offset.max(0.).min(end))
 }
 
 pub struct Options<'a> {
@@ -198,6 +219,7 @@ pub struct Response {
     pub bottom_row: usize,
     pub viewport_height: f32,
     pub bottom: bool,
+    pub retry_end: bool,
     pub filtered: bool,
 }
 
@@ -959,15 +981,13 @@ pub fn show(
             }
         }
         let context = &fold_cache.context;
-        let offset = match opts.scroll {
-            Some(Scroll::Offset(offset)) => Some(offset),
-            Some(Scroll::Row(row)) => Some(fold_cache.entry_of_row(row) as f32 * row_h),
-            None => None,
-        };
-        let mut scroll = egui::ScrollArea::both().auto_shrink([false, false]);
-        if let Some(offset) = offset {
-            scroll = scroll.vertical_scroll_offset(offset);
-        }
+        let scroll = scroll_area(
+            ui,
+            egui::ScrollArea::both(),
+            opts.scroll,
+            fold_cache.count as f32 * row_h,
+            |row| fold_cache.entry_of_row(row) as f32 * row_h,
+        );
         let output = scroll.show_rows(ui, row_h, fold_cache.count, |ui, range| {
             for idx in range {
                 let entry = fold_cache.entry(idx);
@@ -999,15 +1019,13 @@ pub fn show(
         let wrap_width = (ui.available_width() - gutter_w - 24.0).max(char_w * 8.0);
         let cols = ((wrap_width / char_w).floor() as usize).max(8);
 
-        let offset = match opts.scroll {
-            Some(Scroll::Offset(offset)) => Some(offset),
-            Some(Scroll::Row(row)) => Some(wrap_cache.visual_offset(row, row_h)),
-            None => None,
-        };
-        let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        if let Some(offset) = offset {
-            scroll = scroll.vertical_scroll_offset(offset);
-        }
+        let scroll = scroll_area(
+            ui,
+            egui::ScrollArea::vertical(),
+            opts.scroll,
+            wrap_cache.total_visual() as f32 * row_h,
+            |row| wrap_cache.visual_offset(row, row_h),
+        );
         let output = scroll.show_viewport(ui, |ui, viewport| {
             draw_wrapped(
                 ui, session, view, context, row_h, gutter_w, cols, viewport, wrap_cache, row_cache,
@@ -1041,6 +1059,8 @@ pub fn show(
             if !wrap_cache.ready(ui, session, view, cols, context, true) {
                 layout.wrap_cols = None;
             }
+        } else {
+            wrap_cache.pending = None;
         }
         let offset = |i: usize| {
             if layout.wrap_cols.is_some() {
@@ -1056,13 +1076,13 @@ pub fn show(
                 (y / row_h) as usize
             }
         };
-        let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        if let Some(request) = opts.scroll {
-            scroll = scroll.vertical_scroll_offset(match request {
-                Scroll::Offset(off) => off,
-                Scroll::Row(i) => offset(i),
-            });
-        }
+        let scroll = scroll_area(
+            ui,
+            egui::ScrollArea::vertical(),
+            opts.scroll,
+            offset(total),
+            offset,
+        );
         let output = scroll.show_viewport(ui, |ui, viewport| {
             let width = ui.available_width().max(1.);
             ui.set_min_size(vec2(width, offset(total)));
@@ -1106,14 +1126,13 @@ pub fn show(
             .min(total.saturating_sub(1));
         out.bottom = out.scroll_offset + out.viewport_height + 2. >= output.content_size.y;
     } else {
-        let mut scroll = egui::ScrollArea::both().auto_shrink([false, false]);
-        if let Some(offset) = opts.scroll {
-            let offset = match offset {
-                Scroll::Offset(offset) => offset,
-                Scroll::Row(row) => row as f32 * row_h,
-            };
-            scroll = scroll.vertical_scroll_offset(offset);
-        }
+        let scroll = scroll_area(
+            ui,
+            egui::ScrollArea::both(),
+            opts.scroll,
+            total as f32 * row_h,
+            |row| row as f32 * row_h,
+        );
         let output = scroll.show_rows(ui, row_h, total, |ui, range| {
             for idx in range {
                 draw_row(
@@ -1131,6 +1150,11 @@ pub fn show(
         out.viewport_height = output.inner_rect.height();
         out.bottom = out.scroll_offset + out.viewport_height + 2. >= output.content_size.y;
     }
+    // While a large layout builds, the fallback has a different height.
+    // Resolve End again once the actual visual rows become available.
+    out.retry_end = matches!(opts.scroll, Some(Scroll::End))
+        && (fold_cache.pending.is_some() || wrap_cache.pending.is_some())
+        && !ui.input(|i| i.raw_scroll_delta.y != 0. || i.pointer.primary_down());
     let base = |i| {
         fold_cache
             .context

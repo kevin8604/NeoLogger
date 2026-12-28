@@ -205,6 +205,28 @@ impl UiTest {
 }
 
 #[test]
+fn f2_shortcuts_toggle_and_cycle_bookmarks_without_renaming() {
+    let (mut app, [root, ..]) = workspace();
+    let mut ui = UiTest::default();
+    let lines = [0, 1, 3].map(|row| app.session.line_ref(root, row).unwrap());
+    for line in lines {
+        app.selected = Some(line);
+        ui.key(&mut app, Key::F2, Modifiers::CTRL);
+        assert!(app.session.is_bookmarked(line));
+        assert_eq!(app.selected, Some(line));
+    }
+    ui.key(&mut app, Key::F2, Modifiers::NONE);
+    assert_eq!(app.selected, Some(lines[0]));
+    ui.key(&mut app, Key::F2, Modifiers::SHIFT);
+    assert_eq!(app.selected, Some(lines[2]));
+    ui.key(&mut app, Key::F2, Modifiers::CTRL);
+    assert!(!app.session.is_bookmarked(lines[2]));
+    assert!(!app.rename_open);
+    ui.key(&mut app, Key::F2, Modifiers::ALT);
+    assert!(app.rename_open);
+}
+
+#[test]
 fn headless_nested_tabs_keyboard_tree_and_middle_click() {
     let (mut app, [root, error, _, timeout, network, _]) = workspace();
     let mut ui = UiTest::default();
