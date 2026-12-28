@@ -4,6 +4,7 @@
 //! independent of recording time and publisher clocks. Display strings and
 //! decompressed chunks are shared across readers and evicted under byte limits.
 
+mod attributes;
 mod index;
 #[cfg(test)]
 mod index_tests;

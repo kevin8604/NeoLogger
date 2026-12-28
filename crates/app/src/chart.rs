@@ -22,6 +22,7 @@ pub struct ChartState {
     pub cursor_line: Option<usize>,
     pub selection: Option<(i64, i64)>,
     pinned: Option<(i64, usize)>,
+    last_click: Option<egui::Pos2>,
     cache: PlotCache,
 }
 
@@ -290,7 +291,7 @@ pub fn show(
     state: &mut ChartState,
     options: PlotOptions,
 ) -> Option<PlotAction> {
-    show_impl(ui, series, state, options, None)
+    show_impl(ui, series, state, options, None, None)
 }
 
 pub fn show_shared(
@@ -299,7 +300,22 @@ pub fn show_shared(
     state: &mut ChartState,
     options: PlotOptions,
 ) -> Option<PlotAction> {
-    show_impl(ui, series, state, options, Some(series))
+    show_impl(ui, series, state, options, Some(series), None)
+}
+
+pub struct SnapshotOverlay<'a> {
+    pub labels: &'a [Vec<String>],
+    pub anchors: [Option<i64>; 2],
+    pub bounds: &'a [[Option<f64>; 2]],
+}
+pub fn show_snapshot(
+    ui: &mut Ui,
+    series: &Arc<Vec<PlotSeries>>,
+    state: &mut ChartState,
+    options: PlotOptions,
+    overlay: SnapshotOverlay<'_>,
+) -> Option<PlotAction> {
+    show_impl(ui, series, state, options, Some(series), Some(overlay))
 }
 
 fn show_impl(
@@ -308,7 +324,9 @@ fn show_impl(
     state: &mut ChartState,
     options: PlotOptions,
     shared: Option<&Arc<Vec<PlotSeries>>>,
+    overlay: Option<SnapshotOverlay<'_>>,
 ) -> Option<PlotAction> {
+    let labels = overlay.as_ref().map(|o| o.labels);
     let height = if options.height.is_finite() {
         options.height.max(1.0)
     } else {
@@ -356,6 +374,13 @@ fn show_impl(
         );
         return None;
     };
+    // Cached time bounds survive dock resize and maximize, screen coordinates do not.
+    let full_axis = TimeAxis::new(
+        full_axis.start,
+        full_axis.end,
+        plot_rect.left(),
+        plot_rect.width(),
+    );
     let mut axis = state
         .view
         .map(|(start, end)| axis_from_view(start, end, plot_rect))
@@ -465,12 +490,38 @@ fn show_impl(
         }
     }
 
-    for ((series, points), series_bounds) in
-        series.iter().zip(&cache.sampled).zip(&cache.series_bounds)
+    for (index, ((series, points), series_bounds)) in series
+        .iter()
+        .zip(&cache.sampled)
+        .zip(&cache.series_bounds)
+        .enumerate()
     {
         let (Some(series_bounds), Some(all_bounds)) = (*series_bounds, bounds) else {
             continue;
         };
+        if let Some(limits) = overlay.as_ref().and_then(|o| o.bounds.get(index)) {
+            let (low, high) = if options.normalize {
+                series_bounds
+            } else {
+                all_bounds
+            };
+            for bound in limits.iter().flatten().filter(|&&v| v >= low && v <= high) {
+                let ratio = plot_ratio(*bound, series_bounds, all_bounds, options.normalize);
+                let y = plot_rect.bottom() - ratio as f32 * plot_rect.height();
+                plot_painter.hline(
+                    plot_rect.x_range(),
+                    y,
+                    Stroke::new(1_f32, series.color.gamma_multiply(0.6)),
+                );
+                plot_painter.text(
+                    pos2(plot_rect.right() - 3., y),
+                    egui::Align2::RIGHT_BOTTOM,
+                    format!("阈值 {}", axis_value(*bound)),
+                    egui::FontId::proportional(11.),
+                    series.color,
+                );
+            }
+        }
         let screen_points: Vec<_> = points
             .iter()
             .map(|point| {
@@ -481,6 +532,21 @@ fn show_impl(
                 )
             })
             .collect();
+        let screen_points = if labels
+            .and_then(|l| l.get(index))
+            .is_some_and(|l| !l.is_empty())
+        {
+            let mut steps = Vec::new();
+            for (i, &p) in screen_points.iter().enumerate() {
+                if i > 0 {
+                    steps.push(pos2(p.x, screen_points[i - 1].y))
+                }
+                steps.push(p);
+            }
+            steps
+        } else {
+            screen_points
+        };
         if screen_points.len() == 1 {
             plot_painter.circle_filled(screen_points[0], 2.5, series.color);
         } else if screen_points.len() > 1 {
@@ -528,6 +594,26 @@ fn show_impl(
         }
     }
 
+    if let Some(overlay) = &overlay {
+        for (i, time) in overlay.anchors.iter().enumerate() {
+            if let Some(t) = time.filter(|&t| (axis.start..axis.end).contains(&(t as i128))) {
+                let x = axis.x_for(t);
+                let color = if i == 0 {
+                    crate::theme::p().bookmark
+                } else {
+                    crate::theme::p().accent_strong
+                };
+                plot_painter.vline(x, plot_rect.y_range(), Stroke::new(1.5_f32, color));
+                plot_painter.text(
+                    pos2(x, plot_rect.top()),
+                    egui::Align2::CENTER_BOTTOM,
+                    if i == 0 { "A" } else { "B" },
+                    egui::FontId::proportional(12.),
+                    color,
+                );
+            }
+        }
+    }
     let hover = response.hover_pos().filter(|pos| plot_rect.contains(*pos));
     let cursor = hover.and_then(|pos| {
         nearest_cursor_indexed(
@@ -592,11 +678,50 @@ fn show_impl(
             }
         }
     }
+    // egui counts successive clicks across widgets. Opening a chart then
+    // immediately picking a sample must not be interpreted as a reset.
+    if labels.is_some() && response.clicked() {
+        if let Some(pos) = pointer {
+            if response.double_clicked()
+                && state.last_click.is_some_and(|prev| prev.distance(pos) < 6.)
+            {
+                state.reset_view();
+                state.selection = None;
+                action = None;
+            }
+            state.last_click = Some(pos);
+        }
+    }
     if let Some(cursor) = cursor {
-        response.on_hover_text(format!(
-            "{} ns\n{}: {}",
-            cursor.point.time_ns, cursor.series.name, cursor.point.value
-        ));
+        let t = cursor.point.time_ns;
+        response.on_hover_ui(|ui| {
+            ui.label(format!("{t} ns"));
+            for (i, curve) in series.iter().enumerate() {
+                let point = if std::ptr::eq(curve, cursor.series) {
+                    *cursor.point
+                } else if labels.is_some() {
+                    // Inspector series are ordered by recording time. Show only
+                    // coincident observations, without implying interpolation.
+                    let end = curve.points.partition_point(|p| p.time_ns <= t);
+                    let Some(point) = end
+                        .checked_sub(1)
+                        .map(|j| curve.points[j])
+                        .filter(|p| p.time_ns == t)
+                    else {
+                        continue;
+                    };
+                    point
+                } else {
+                    continue;
+                };
+                let value = labels
+                    .and_then(|l| l.get(i))
+                    .and_then(|l| l.get(point.value as usize))
+                    .cloned()
+                    .unwrap_or_else(|| point.value.to_string());
+                ui.colored_label(curve.color, format!("{} · {value}", curve.name));
+            }
+        });
     }
     state.cache = cache;
     action

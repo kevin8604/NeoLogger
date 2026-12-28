@@ -81,7 +81,7 @@ impl ExportRow<'_> {
     }
 }
 
-fn write_csv_cell(w: &mut impl Write, value: &str) -> io::Result<()> {
+pub(crate) fn write_csv_cell(w: &mut impl Write, value: &str) -> io::Result<()> {
     let trimmed = value.trim_start();
     let safe = matches!(trimmed.as_bytes().first(), Some(b'=' | b'+' | b'-' | b'@'))
         && trimmed.parse::<f64>().is_err();
@@ -224,6 +224,16 @@ impl Staged {
         target: PathBuf,
         progress: impl FnMut(usize, usize) -> bool,
     ) -> io::Result<Self> {
+        Self::write(s, target, s.visible_len(v), |w| {
+            stream(s, v, format, w, progress)
+        })
+    }
+    pub(crate) fn write(
+        s: &Session,
+        target: PathBuf,
+        rows: usize,
+        produce: impl FnOnce(&mut BufWriter<fs::File>) -> io::Result<()>,
+    ) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         if let Ok(real) = target.canonicalize() {
             if s.docs()
@@ -245,18 +255,10 @@ impl Staged {
             .create_new(true)
             .write(true)
             .open(&temp)?;
-        let stage = Self {
-            target,
-            temp,
-            rows: s.visible_len(v),
-        };
-        stream(
-            s,
-            v,
-            format,
-            BufWriter::with_capacity(128 * 1024, file),
-            progress,
-        )?;
+        let stage = Self { target, temp, rows };
+        let mut w = BufWriter::with_capacity(128 * 1024, file);
+        produce(&mut w)?;
+        w.flush()?;
         Ok(stage)
     }
     pub fn publish(self) -> io::Result<String> {

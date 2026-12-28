@@ -2,6 +2,17 @@
 use neolog_core::{PluginRegistry, Session};
 
 pub fn session(name: &str) -> Session {
+    custom(
+        name,
+        &[
+            (1, 950, r#"{"node":"test","pos":{"x":1}}"#),
+            (2, 1000, r#"{"node":"test","pos":{"x":2}}"#),
+            (1, 1050, r#"{"node":"test","pos":{"x":3}}"#),
+        ],
+    )
+}
+
+pub fn custom(name: &str, values: &[(u16, u64, &str)]) -> Session {
     fn string(out: &mut Vec<u8>, s: &str) {
         out.extend_from_slice(&(s.len() as u32).to_le_bytes());
         out.extend_from_slice(s.as_bytes());
@@ -20,12 +31,12 @@ pub fn session(name: &str) -> Session {
         channel.extend_from_slice(&0u32.to_le_bytes());
         record(&mut bytes, 4, &channel);
     }
-    for (id, ms, value) in [(1u16, 950u64, 1), (2, 1000, 2), (1, 1050, 3)] {
+    for &(id, ms, value) in values {
         let mut msg = id.to_le_bytes().to_vec();
         msg.extend_from_slice(&0u32.to_le_bytes());
         msg.extend_from_slice(&(ms * 1_000_000).to_le_bytes());
         msg.extend_from_slice(&((ms - 10) * 1_000_000).to_le_bytes());
-        msg.extend_from_slice(format!(r#"{{"node":"test","pos":{{"x":{value}}}}}"#).as_bytes());
+        msg.extend_from_slice(value.as_bytes());
         record(&mut bytes, 5, &msg);
     }
     let mut s = Session::new(PluginRegistry::new(neolog_plugins::builtin_plugins()));

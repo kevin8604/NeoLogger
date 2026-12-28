@@ -730,6 +730,9 @@ fn parse_positive(term: &str) -> Result<Filter, String> {
 
 /// Facts already known from a bag index, before a line is formatted.
 pub trait IndexedLine {
+    fn matches_attribute(&self, _key: &str, _json: &str) -> bool {
+        false
+    }
     fn severity(&self) -> Option<Severity>;
     fn topic(&self) -> &str;
     fn node(&self) -> &str;
@@ -753,6 +756,7 @@ fn expr_scans(expr: &Expr) -> bool {
 
 fn filter_scans(filter: &Filter) -> bool {
     match filter {
+        Filter::Exact(key, _) if key.starts_with("mcap.attr:") => false,
         Filter::Highlighted
         | Filter::Search(..)
         | Filter::Exact(..)
@@ -788,6 +792,9 @@ fn expr_bag(expr: &Expr, row: &dyn IndexedLine, cx: &MatchCtx) -> bool {
         Expr::And(items) => items.iter().all(|item| expr_bag(item, row, cx)),
         Expr::Or(items) => items.iter().any(|item| expr_bag(item, row, cx)),
         Expr::Not(inner) => !expr_bag(inner, row, cx),
+        Expr::Atom(filter @ Filter::Exact(key, _)) if key.starts_with("mcap.attr:") => {
+            filter_index(filter, row)
+        }
         Expr::Atom(filter @ Filter::McapTimeRange { .. }) => filter_index(filter, row),
         Expr::Atom(filter) => filter.matches(cx),
     }
@@ -795,6 +802,9 @@ fn expr_bag(expr: &Expr, row: &dyn IndexedLine, cx: &MatchCtx) -> bool {
 
 fn filter_index(filter: &Filter, row: &dyn IndexedLine) -> bool {
     match filter {
+        Filter::Exact(key, json) if key.starts_with("mcap.attr:") => {
+            row.matches_attribute(&key["mcap.attr:".len()..], json)
+        }
         Filter::LevelAtLeast(sev) => row.severity().is_some_and(|level| level >= *sev),
         Filter::Level(sev) => row.severity() == Some(*sev),
         Filter::Module(needle) => needle.contains(row.topic()),

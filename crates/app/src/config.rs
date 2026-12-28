@@ -86,6 +86,7 @@ pub struct UiPrefs {
     pub sidebar_open: Option<bool>,
     pub sidebar_width: Option<u16>,
     pub reading: Option<String>,
+    pub snapshot_layout: Option<String>,
     pub analysis_layout: Option<String>,
     pub sidebar_pinned: Option<bool>,
     pub stats_open: Option<bool>,
@@ -115,6 +116,7 @@ fn parse_ui(text: &str) -> UiPrefs {
             "theme" if !value.is_empty() => prefs.theme = Some(value.to_string()),
             "sidebar_width" => prefs.sidebar_width = value.parse().ok(),
             "reading" => prefs.reading = Some(value.into()),
+            "snapshot_layout" => prefs.snapshot_layout = Some(value.to_owned()),
             "analysis_layout" => prefs.analysis_layout = Some(value.to_owned()),
             "sidebar_pinned" => prefs.sidebar_pinned = parse_bool(value),
             "sidebar" => prefs.sidebar_open = parse_bool(value),
@@ -174,6 +176,9 @@ pub fn save_ui(prefs: &UiPrefs) -> Result<(), String> {
     }
     if let Some(reading) = &prefs.reading {
         text.push_str(&format!("reading={}\n", reading));
+    }
+    if let Some(layout) = &prefs.snapshot_layout {
+        text.push_str(&format!("snapshot_layout={}\n", layout));
     }
     if let Some(layout) = &prefs.analysis_layout {
         text.push_str(&format!("analysis_layout={}\n", layout));

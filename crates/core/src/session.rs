@@ -1730,6 +1730,15 @@ struct BagRow<'a> {
 }
 
 impl IndexedLine for BagRow<'_> {
+    fn matches_attribute(&self, key: &str, json: &str) -> bool {
+        self.doc
+            .bag()
+            .and_then(|b| b.attributes(self.line).ok())
+            .and_then(|mut m| m.remove(key))
+            .is_some_and(|v| {
+                serde_json::from_str::<serde_json::Value>(json).is_ok_and(|expected| expected == v)
+            })
+    }
     fn severity(&self) -> Option<Severity> {
         self.doc.bag().map(|bag| bag.severity(self.line))
     }

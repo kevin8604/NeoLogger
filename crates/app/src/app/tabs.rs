@@ -104,7 +104,9 @@ impl NeoLogApp {
         let Some(&id) = self.active.last() else {
             return false;
         };
-        if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowUp)) {
+        if self.snapshot_doc().is_none()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowUp))
+        {
             if let Some(parent) = self.session.view(id).and_then(|n| n.parent) {
                 self.perform_tab(Action::Exact(parent));
             }

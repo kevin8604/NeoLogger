@@ -38,6 +38,8 @@ pub struct SessionSnapshot {
     pub positions: Vec<ViewPosition>,
     #[serde(default)]
     pub leaves: Vec<(ViewId, ViewId)>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub mcap_panels: std::collections::BTreeMap<std::path::PathBuf, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -217,6 +219,7 @@ impl Session {
             active: Vec::new(),
             positions: Vec::new(),
             leaves: Vec::new(),
+            mcap_panels: Default::default(),
         }
     }
 

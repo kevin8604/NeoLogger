@@ -145,6 +145,7 @@ pub struct NeoLogApp {
     mcap_topic_preset_doc: Option<DocId>,
     mcap_topic_preset_name: String,
     mcap_analysis: mcap_analysis::AnalysisState,
+    snapshots: crate::mcap_snapshot::Workspace,
     timeline: crate::timeline::Timeline,
     details: crate::details::Details,
     related: Option<crate::related::Related>,
@@ -359,9 +360,11 @@ impl NeoLogApp {
         let mut restored = false;
         let mut restoring = None;
         let mut snapshot = config::load_session();
+        let mut inspectors = Default::default();
         let mut navigation = navigation::History::default();
         let mut leaves = HashMap::new();
         if let Ok(Some(saved)) = &mut snapshot {
+            inspectors = std::mem::take(&mut saved.mcap_panels);
             navigation.load(std::mem::take(&mut saved.positions));
             leaves.extend(std::mem::take(&mut saved.leaves));
         }
@@ -427,6 +430,7 @@ impl NeoLogApp {
         }
 
         let mut app = Self::with_session(session, active, ui_prefs, config::load_user());
+        app.snapshots.restored = inspectors;
         app.restoring = restoring;
         app.navigation = navigation;
         app.status = status;
@@ -581,6 +585,7 @@ impl NeoLogApp {
             mcap_topic_preset_open: false,
             mcap_topic_preset_doc: None,
             mcap_topic_preset_name: String::new(),
+            snapshots: crate::mcap_snapshot::Workspace::new(ui_prefs.snapshot_layout.as_deref()),
             mcap_analysis: mcap_analysis::AnalysisState::with_layout(
                 ui_prefs
                     .analysis_layout
@@ -904,6 +909,7 @@ impl NeoLogApp {
 
     fn snapshot(&self) -> SessionSnapshot {
         let mut snapshot = self.session.snapshot();
+        snapshot.mcap_panels = self.snapshots.save(&self.session);
         snapshot.active = self.active.clone();
         snapshot.positions = self.navigation.save(&self.session, self.position());
         snapshot.leaves = self
@@ -2111,7 +2117,7 @@ impl NeoLogApp {
                     .session
                     .doc(doc)
                     .and_then(|d| d.mcap())
-                    .is_some_and(|c| (leaf == root && c.topics.len() >= 32) || c.error.is_some())
+                    .is_some_and(|c| c.error.is_some())
                 {
                     self.show_topics(doc);
                 }
@@ -3270,6 +3276,7 @@ impl NeoLogApp {
             sidebar_open: Some(self.sidebar_open),
             sidebar_width: Some(self.sidebar_width.round() as u16),
             reading: serde_json::to_string(&self.read_prefs).ok(),
+            snapshot_layout: serde_json::to_string(&self.snapshots.layout).ok(),
             analysis_layout: serde_json::to_string(&self.mcap_analysis.layout).ok(),
             sidebar_pinned: Some(self.sidebar_pinned),
             stats_open: Some(self.stats_open),
@@ -3839,6 +3846,30 @@ impl NeoLogApp {
                 self.toggle_sidebar();
             }
             if let Some(doc) = self.active_bag() {
+                let active = self.snapshot_doc().is_some();
+                if ui
+                    .small_button(if active {
+                        theme::marked(theme::ICON_DOC, "消息")
+                    } else {
+                        theme::marked(theme::ICON_TREE, "节点")
+                    })
+                    .on_hover_text("切换节点快照与原始消息列表")
+                    .clicked()
+                {
+                    if !active {
+                        self.side_view = None;
+                        self.set_active_path(vec![self.active[0]]);
+                    }
+                    self.snapshots.enable(doc, !active);
+                    if active {
+                        if let Some(row) = self
+                            .selected
+                            .and_then(|l| self.session.row_index_of(self.active[0], l))
+                        {
+                            self.pending_scroll = Some(log_view::Scroll::Row(row));
+                        }
+                    }
+                }
                 let warning = self
                     .session
                     .doc(doc)
@@ -4219,6 +4250,14 @@ impl NeoLogApp {
         self.mcap_topic_preset_name.clear();
         self.save_user_state();
         self.status = format!("已保存 Topic 预设 · {} 项", topics.len());
+    }
+
+    fn snapshot_doc(&self) -> Option<DocId> {
+        self.active_bag().filter(|id| {
+            self.active.len() == 1
+                && (self.side_view.is_none() || self.focus_reading)
+                && self.snapshots.enabled(*id)
+        })
     }
 
     fn active_bag(&self) -> Option<DocId> {
@@ -4822,6 +4861,46 @@ impl NeoLogApp {
             .is_some_and(|root| self.session.view(root).is_none())
         {
             self.side_view = None;
+        }
+        if let Some(doc) = self.snapshot_doc() {
+            let selected = self
+                .selected
+                .filter(|l| l.doc == doc)
+                .map(|l| l.line as usize);
+            let out = self.snapshots.show(
+                ui,
+                &self.session,
+                doc,
+                selected,
+                &mut self.browser.favorites,
+            );
+            if let Some(line) = out.line {
+                self.selected = Some(LineRef::new(doc, line));
+                self.top_row = line;
+                self.bottom_row = line;
+                self.selection = None;
+                self.details.side = false;
+                self.pending_scroll = None;
+            }
+            if let Some(line) = out.bookmark {
+                self.session.toggle_bookmark(LineRef::new(doc, line));
+            }
+            if let Some(query) = out.query {
+                self.fork_from(self.active[0], query, false);
+            }
+            if let Some(request) = out.export {
+                self.export_history(doc, request);
+            }
+            if out.favorites_changed {
+                self.save_user_state();
+            }
+            if out.save {
+                self.save_ui_prefs();
+            }
+            if out.messages {
+                self.snapshots.enable(doc, false);
+            }
+            return;
         }
         let applying_main = self.pending_scroll.is_some();
         let applying_side = self.side_scroll.is_some();
@@ -6184,9 +6263,11 @@ impl NeoLogApp {
 
 impl eframe::App for NeoLogApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.snapshots.retain(&self.session);
         if self.poll_loading(ctx) {
             return;
         }
+        self.snapshots.restore_open(&self.session);
         if !self.saved_on_close && ctx.input(|input| input.viewport().close_requested()) {
             self.saved_on_close = true;
             self.save_user_state();
@@ -6278,7 +6359,7 @@ impl eframe::App for NeoLogApp {
         if self.mcap_analysis.layout != layout {
             self.save_ui_prefs();
         }
-        if self.timeline.open {
+        if self.timeline.open && self.snapshot_doc().is_none() {
             if let Some(&view) = self.active.last() {
                 let result = egui::TopBottomPanel::top("time-overview")
                     .exact_height(43.)
@@ -6673,29 +6754,7 @@ fn resolve_leaf(session: &Session, leaves: &HashMap<ViewId, ViewId>, root: ViewI
     {
         return leaf;
     }
-    let Some(view) = session.view(root) else {
-        return root;
-    };
-    if let Base::Doc(doc) = view.base {
-        if let Some(catalog) = session.doc(doc).and_then(|d| d.mcap()) {
-            if !catalog
-                .topics
-                .iter()
-                .any(|t| t.log_like && !matches!(t.schema.as_str(), "attachment" | "metadata"))
-            {
-                return root;
-            }
-        }
-    }
-    view.children
-        .iter()
-        .copied()
-        .find(|id| {
-            session.view(*id).is_some_and(|child| {
-                child.query == "field:log=1" && session.visible_len(child.id) > 0
-            })
-        })
-        .unwrap_or(root)
+    root
 }
 
 /// One tab per document: opening a file name reuses its existing tab.
@@ -6836,7 +6895,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
-    fn initial_mcap_view_uses_messages_for_sensors_and_logs_for_rosout() {
+    fn initial_mcap_view_uses_root_for_sensors_and_rosout() {
         fn record(buf: &mut Vec<u8>, op: u8, data: &[u8]) {
             buf.push(op);
             buf.extend((data.len() as u64).to_le_bytes());
@@ -6868,7 +6927,7 @@ mod tests {
             let doc = session.open_path(&path).unwrap();
             let root = session.create_doc_view(doc).unwrap();
             let leaf = resolve_leaf(&session, &HashMap::new(), root);
-            assert_eq!(leaf != root, log);
+            assert_eq!(leaf, root);
             if !log {
                 for (key, value) in [("speed", "42"), ("state", r#"a > "b""#)] {
                     let query = neolog_core::mcap::property_query("/vehicle", key, value);

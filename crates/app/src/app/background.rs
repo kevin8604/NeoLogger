@@ -259,6 +259,21 @@ impl NeoLogApp {
             self.status = "已替换当前过滤".into();
         }
     }
+    pub(super) fn export_history(
+        &mut self,
+        id: DocId,
+        request: crate::mcap_snapshot::HistoryExport,
+    ) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("attribute-history.csv")
+            .add_filter("CSV", &["csv"])
+            .save_file()
+        else {
+            return;
+        };
+        let s = self.session.clone();
+        self.background.export = Some(Job::start(move |ctl| request.prepare(&s, id, path, &ctl)));
+    }
     pub(super) fn queue_export(&mut self, v: ViewId, format: export::ExportFormat, path: PathBuf) {
         let s = self.session.clone();
         self.background.export = Some(Job::start(move |token| {

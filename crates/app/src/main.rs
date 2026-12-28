@@ -13,6 +13,7 @@ mod loader;
 mod log_fields;
 mod log_view;
 mod mcap_analysis;
+mod mcap_snapshot;
 mod mcap_tree;
 mod navigation;
 mod ordinary;
