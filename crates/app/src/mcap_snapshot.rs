@@ -1,6 +1,10 @@
 //! MCAP message inspector. Only the active selection is decoded. Charts are
 //! built on demand, and never share row numbers with filtered log views.
+mod desk;
+mod memo;
+use desk::*;
 mod model;
+use memo::Pages;
 mod state;
 mod tools;
 use self::tools::*;
@@ -9,7 +13,7 @@ mod ui;
 use crate::{chart, jobs::Job, mcap_tree::Item, theme};
 use eframe::egui;
 use model::*;
-use neolog_core::{mcap::McapBag, DocId, LineRef, Session};
+use neolog_core::{mcap::McapBag, DocId, LineRef, McapClock, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -38,12 +42,14 @@ pub struct Workspace {
 #[derive(Default)]
 pub struct Outcome {
     pub definition: Option<usize>,
+    pub diagnose: bool,
     pub line: Option<usize>,
     pub bookmark: Option<usize>,
     pub query: Option<String>,
     pub export: Option<HistoryExport>,
     pub favorites_changed: bool,
     pub save: bool,
+    pub checkpoint: bool,
     pub messages: bool,
 }
 #[derive(Default, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
@@ -95,12 +101,19 @@ impl<K: PartialEq, T: Send + 'static> Cache<K, T> {
         }
     }
 }
+type DetailSeries = ((i64, i64), Arc<Vec<chart::PlotSeries>>);
 #[derive(Default)]
 struct Data {
+    desk: DeskCache,
+    copy: Option<Job<Result<String, String>>>,
+    copy_error: Option<String>,
     definition_revision: u64,
-    index: Cache<u64, Index>,
+    index: Cache<(u64, McapClock, u64), Index>,
     snapshot: Cache<SnapshotKey, Snapshot>,
-    history: Cache<Vec<Field>, History>,
+    history: Cache<Vec<Field>, Arc<History>>,
+    preview: Arc<std::sync::Mutex<Option<Arc<History>>>>,
+    detail: Option<DetailSeries>,
+    moved: Option<(u32, f64)>,
     alarms: Cache<(u64, u64), Vec<u32>>,
     page: Cache<(Field, usize), Vec<Reading>>,
     focus_table: Option<u32>,
@@ -116,12 +129,14 @@ struct TableOrder {
     changed_only: bool,
     sort: Sort,
     reverse: bool,
-    rows: Arc<Vec<usize>>,
+    rows: Arc<Vec<ui::AttrRow>>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Panel {
+    desk: Desk,
+    clock: McapClock,
     #[serde(skip)]
     data: Data,
     anchors: [Option<Anchor>; 2],
@@ -133,6 +148,9 @@ struct Panel {
     rule: Option<Field>,
     #[serde(skip)]
     zoom: Option<(i64, i64)>,
+    pages: Pages,
+    tree_mode: bool,
+    folded: HashSet<String>,
     node: String,
     row: u32,
     line: Option<usize>,
@@ -173,6 +191,16 @@ struct Frame<'a> {
     filtered: Option<&'a [u32]>,
 }
 impl Workspace {
+    pub fn reveal_node(&mut self, doc: DocId, node: &str) {
+        self.enable(doc, true);
+        if let Some(p) = self.panels.get_mut(&doc) {
+            p.node = node.into();
+            p.mode = Mode::All;
+            p.anchors = [None, None];
+            p.reveal = true;
+            p.max = false;
+        }
+    }
     pub fn new(json: Option<&str>) -> Self {
         Self {
             layout: json
@@ -251,8 +279,22 @@ impl Panel {
     ) {
         let doc = s.doc(id).unwrap();
         let b = doc.bag().unwrap();
-        if self.data.index.key != Some(b.generation()) {
-            self.zoom = self.data.chart.view.or(self.zoom);
+        let clock = self.clock;
+        let key = (
+            b.generation(),
+            clock,
+            if clock == McapClock::HeaderStamp {
+                b.definition_revision()
+            } else {
+                0
+            },
+        );
+        if self.data.index.key != Some(key) {
+            self.zoom = if self.data.index.key.is_some_and(|k| k.1 != clock) {
+                None
+            } else {
+                self.data.chart.view.or(self.zoom)
+            };
             self.data = Data::default();
             self.reveal = true;
         }
@@ -265,11 +307,22 @@ impl Panel {
                 ..Default::default()
             };
         }
-        let Some(ix) = self.data.index.get(ui, b.generation(), || {
+        if let Some(done) = self.data.copy.as_ref().and_then(|j| j.poll(ui.ctx())) {
+            self.data.copy = None;
+            match done.and_then(|r| r) {
+                Ok(text) => ui.ctx().copy_text(text),
+                Err(e) => self.data.copy_error = Some(e),
+            }
+        }
+        let Some(ix) = self.data.index.get(ui, key, || {
             let doc = doc.clone();
-            Job::start(move |ctl| Index::build(doc.bag().unwrap(), &ctl))
+            Job::start(move |ctl| Index::with_clock(doc.bag().unwrap(), clock, &ctl))
         }) else {
             self.data.index.status(ui, "正在整理时间轴");
+            if clock != McapClock::LogTime && ui.button("返回录制时间").clicked() {
+                self.clock = McapClock::LogTime;
+                out.save = true;
+            }
             return;
         };
         if ix.all.is_empty() {
@@ -302,7 +355,19 @@ impl Panel {
             }
         });
         let pair = self.pair(&ix, b);
+        let now = ui.input(|i| i.time);
+        if self.data.moved.is_none_or(|(r, _)| r != self.row) {
+            self.data.moved = Some((self.row, now));
+        }
+        let fast = ui.input(|i| i.pointer.primary_down())
+            && self.data.moved.is_some_and(|(_, t)| now - t < 0.10);
+        if fast {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(105));
+        }
         let key = SnapshotKey {
+            folded: self.tree_mode && self.search.is_empty() && !self.changed_only,
+            fast,
             node: self.node.clone(),
             row: pair.map_or(self.row, |(_, b)| b),
             baseline: pair.map(|(a, _)| a),
@@ -319,8 +384,19 @@ impl Panel {
                 self.pinned.clone(),
                 self.limits.clone(),
             );
+            let mut pages = self.pages.clone();
+            if self.tree_mode
+                && self.search.is_empty()
+                && !self.changed_only
+                && self.pinned.is_empty()
+                && self.limits.is_empty()
+            {
+                for path in &self.folded {
+                    pages.insert(path.clone(), usize::MAX);
+                }
+            }
             Job::start(move |ctl| {
-                Snapshot::inspect(
+                Snapshot::paged(
                     &ix,
                     doc.bag().unwrap(),
                     Inspection {
@@ -332,6 +408,8 @@ impl Panel {
                         pins: &pins,
                     },
                     &ctl,
+                    &pages,
+                    fast,
                 )
             })
         });
@@ -348,6 +426,8 @@ impl Panel {
         }
         let hist = if self.fields.is_empty() {
             self.data.history = Cache::default();
+            self.data.preview = Default::default();
+            self.data.detail = None;
             self.data.page = Cache::default();
             self.data.chart = Default::default();
             self.max = false;
@@ -355,6 +435,8 @@ impl Panel {
         } else {
             if self.data.history.key.as_ref() != Some(&self.fields) {
                 self.data.page = Default::default();
+                self.data.preview = Default::default();
+                self.data.detail = None;
                 let view = self.zoom.take().or(self.data.chart.view);
                 self.data.chart = Default::default();
                 self.data.chart.view = view.filter(|&(a, bound)| {
@@ -379,8 +461,19 @@ impl Panel {
                     .map(|(i, f)| (f.clone(), colors[i % colors.len()]))
                     .collect();
                 let (doc, ix) = (doc.clone(), ix.clone());
-                Job::start(move |ctl| History::build(&ix, doc.bag().unwrap(), &fields, &ctl))
+                let preview = (self.row, self.data.preview.clone());
+                Job::start(move |ctl| {
+                    History::progress(&ix, doc.bag().unwrap(), &fields, &ctl, Some(preview))
+                })
             })
+        };
+        let hist = if let Some(h) = hist {
+            if self.data.preview.lock().unwrap().take().is_some() {
+                self.data.detail = None;
+            }
+            Some((*h).clone())
+        } else {
+            self.data.preview.lock().unwrap().clone()
         };
         let marks = if layout.overview || self.mode == Mode::Bookmarks {
             self.data.bookmarks.get(ui, s.bookmark_rev(), || {
@@ -428,6 +521,7 @@ impl Panel {
         };
         let selected = self.row;
         self.paint(ui, &f, favorites, layout, out);
+        self.workbench(ui, &f, ix.clone(), layout, out);
         if selected != self.row
             || self.data.history.key.as_deref().unwrap_or_default() != self.fields
             || self.data.snapshot.key.as_ref().is_some_and(|k| {
@@ -444,5 +538,7 @@ impl Panel {
     }
 }
 
+#[cfg(all(test, feature = "mcap-bench"))]
+mod perf;
 #[cfg(test)]
 mod tests;

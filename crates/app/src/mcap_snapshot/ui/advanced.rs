@@ -352,7 +352,14 @@ impl Panel {
         let (head, _) =
             ui.allocate_exact_size(vec2(ui.available_width().max(1.), 18.), Sense::hover());
         let dim = theme::p().dim;
-        text(ui, head, 5., line_x, "录制时间 UTC", dim);
+        text(
+            ui,
+            head,
+            5.,
+            line_x,
+            &format!("{} UTC", clock_name(f.ix.clock)),
+            dim,
+        );
         if !compact {
             text(ui, head, line_x, value_x, "物理行", dim);
         }

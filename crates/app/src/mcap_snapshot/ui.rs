@@ -1,9 +1,17 @@
 mod advanced;
+mod workbench;
 use super::*;
 use crate::annotations::delta;
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use neolog_core::{format_ts, Severity};
 const ROW: f32 = 22.;
+fn clock_name(c: McapClock) -> &'static str {
+    match c {
+        McapClock::LogTime => "录制时间",
+        McapClock::PublishTime => "发布时间",
+        McapClock::HeaderStamp => "header.stamp",
+    }
+}
 fn alarm() -> Color32 {
     theme::ink(Severity::Error.color())
 }
@@ -267,13 +275,39 @@ impl Panel {
             layout.hide_tree = !layout.hide_tree;
         }
         ui.separator();
+        self.desk_buttons(ui);
+        let old = self.clock;
+        egui::ComboBox::from_id_salt("clock")
+            .width(99.)
+            .selected_text(clock_name(self.clock))
+            .show_ui(ui, |ui| {
+                for clock in [
+                    McapClock::LogTime,
+                    McapClock::PublishTime,
+                    McapClock::HeaderStamp,
+                ] {
+                    ui.selectable_value(&mut self.clock, clock, clock_name(clock));
+                }
+            });
+        if old != self.clock {
+            out.save = true;
+            ui.ctx().request_repaint();
+        }
+        if f.ix.fallback > 0 {
+            ui.colored_label(alarm(), format!("回退 {}", f.ix.fallback))
+                .on_hover_text("这些消息缺少有效时间，已使用录制时间");
+        }
         let t = f.ix.time(f.b, self.row);
         ui.label(
             RichText::new(format_ts(t))
                 .monospace()
                 .color(theme::p().accent_strong),
         )
-        .on_hover_text(format!("录制时间 {} UTC · {t} ns", stamp(t)));
+        .on_hover_text(format!(
+            "{} {} UTC · {t} ns",
+            clock_name(f.ix.clock),
+            stamp(t)
+        ));
         let align = egui::ComboBox::from_id_salt("align")
             .selected_text(self.align.name())
             .width(108.)
@@ -282,7 +316,7 @@ impl Panel {
                     ui.selectable_value(&mut self.align, mode, mode.name());
                 }
             });
-        align.response.on_hover_text("各 Topic 独立对齐录制时间。最近历史值只取当前及之前的采样，最近采样值允许使用未来采样。");
+        align.response.on_hover_text("各 Topic 独立对齐所选时钟。最近历史值只取当前及之前的采样，最近采样值允许使用未来采样。");
         let row = self.pair(f.ix, f.b).map_or(self.row, |(_, b)| b);
         let current = f.ix.owner[row as usize] as usize;
         let sample = |id: usize| {
@@ -306,6 +340,14 @@ impl Panel {
             {
                 out.definition = Some(line);
             }
+        }
+        if key.is_some()
+            && ui
+                .small_button("诊断")
+                .on_hover_text("检查本录包全部 CDR 通道的解码结果和定义冲突")
+                .clicked()
+        {
+            out.diagnose = true;
         }
         ui.menu_button("阈值", |ui| self.settings(ui));
         ui.toggle_value(&mut layout.overview, "导航")
@@ -444,7 +486,7 @@ impl Panel {
                 ui.add(egui::Label::new(RichText::new(name).color(p.accent_strong)).truncate());
             });
         } else {
-            ui.weak("录制时间 · UTC");
+            ui.weak(format!("{} · UTC", clock_name(f.ix.clock)));
             if self.mode == Mode::Changes {
                 ui.label("点击右侧属性查看变化");
                 return;
@@ -489,7 +531,7 @@ impl Panel {
                 let r = rows.map_or(i as u32, |v| v[i]);
                 let line = f.ix.all[r as usize] as usize;
                 let marked = f.s.is_bookmarked(LineRef::new(f.id, line));
-                let t = f.b.clock(line);
+                let t = f.ix.line_time(f.b, line);
                 let gap = f.ix.gap(f.b, r, self.gap_ms);
                 let warn = f.b.severity(line) >= Severity::Warn;
                 let (rect, resp) = row(ui, self.row == r);
@@ -501,13 +543,13 @@ impl Panel {
                     label = "—".into();
                     if let (Some(h), Some(index)) = (f.hist, f.ix.sample(f.b, id, r, self.align)) {
                         let sample = f.ix.streams[id].rows[index];
-                        if let Some((pt, before)) = h.point(sample) {
-                            label = h.value(pt.value);
+                        if let Some((pt, before)) = h.point(index) {
+                            label = h.value(pt);
                             let numeric = h.labels[0].is_empty();
-                            over = numeric && bounds.alarm(pt.value);
+                            over = numeric && bounds.alarm(pt);
                             if sample == r && h.changes.binary_search(&r).is_ok() {
                                 color = p.accent_strong;
-                                if let Some(d) = before.map(|v| pt.value - v).filter(|_| numeric) {
+                                if let Some(d) = before.map(|v| pt - v).filter(|_| numeric) {
                                     label = format!(
                                         "{}{} {:+}",
                                         if d > 0. { "↑" } else { "↓" },
@@ -518,7 +560,11 @@ impl Panel {
                                     label = format!("● {label}")
                                 }
                             }
-                            info.push_str(&format!("\n采样 {} · {}", stamp(pt.time_ns), label));
+                            info.push_str(&format!(
+                                "\n采样 {} · {}",
+                                stamp(f.ix.time(f.b, sample)),
+                                label
+                            ));
                         }
                     }
                 }
@@ -612,7 +658,7 @@ impl Panel {
                             ui.close_menu();
                         }
                     }
-                    if ui.button("复制录制时间").clicked() {
+                    if ui.button("复制当前时间").clicked() {
                         ui.ctx().copy_text(stamp(t));
                         ui.close_menu();
                     }
@@ -805,7 +851,7 @@ impl Panel {
     }
 }
 
-fn kind(v: Option<&Value>) -> &'static str {
+pub(super) fn kind(v: Option<&Value>) -> &'static str {
     match v {
         None => "—",
         Some(Value::Number(n)) if n.is_f64() => "float",
@@ -848,6 +894,8 @@ fn spark(ui: &Ui, r: Rect, data: &[f64]) {
         Stroke::new(1.25_f32, theme::p().accent),
     ));
 }
+mod tree;
+pub(super) use tree::AttrRow;
 impl Panel {
     // Filtering and sorting large arrays belong to selection changes, not paint frames.
     fn update_order(&mut self, s: &Snapshot) {
@@ -891,6 +939,7 @@ impl Panel {
                 .then(if self.reverse { cmp.reverse() } else { cmp })
         });
 
+        let rows = tree::layout(self, s, rows);
         self.data.table = Some(TableOrder {
             search: self.search.clone(),
             changed_only: self.changed_only,
@@ -903,13 +952,23 @@ impl Panel {
     fn properties(&mut self, ui: &mut Ui, f: &Frame, favorites: &mut Vec<Item>, out: &mut Outcome) {
         let p = theme::p();
         ui.horizontal(|ui| {
-            ui.add(
+            let search = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
-                    .desired_width((ui.available_width() - 180.).clamp(60., 320.))
+                    .desired_width((ui.available_width() - 230.).clamp(60., 320.))
                     .hint_text(theme::marked(theme::ICON_FIND, "属性名 / Topic")),
             );
+            if search.changed() {
+                self.focus_pages(f.ix);
+            }
             if !self.search.is_empty() && ui.small_button("×").clicked() {
                 self.search.clear();
+            }
+            if ui
+                .toggle_value(&mut self.tree_mode, "树形")
+                .on_hover_text("切换树形与路径列表 · 点击分支折叠，右键复制")
+                .changed()
+            {
+                self.data.table = None;
             }
             ui.toggle_value(
                 &mut self.changed_only,
@@ -930,8 +989,25 @@ impl Panel {
             self.data.snapshot.status(ui, "正在读取采样");
             return;
         };
+        if let Some(error) = self.data.copy_error.clone() {
+            ui.horizontal(|ui| {
+                if ui.small_button("×").clicked() {
+                    self.data.copy_error = None;
+                }
+                ui.colored_label(alarm(), error);
+            });
+        }
         if let Some(error) = s.errors.first() {
-            ui.colored_label(alarm(), error);
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button(format!("诊断 ({})", s.errors.len()))
+                    .clicked()
+                {
+                    out.diagnose = true;
+                }
+                ui.add(egui::Label::new(egui::RichText::new(error).color(alarm())).truncate())
+                    .on_hover_text(s.errors.join("\n"));
+            });
         }
         let ab = s.pair.is_some();
         let width = ui.available_width().max(632.) - 12.;
@@ -1045,12 +1121,23 @@ impl Panel {
                     .id_salt(("attrs", &self.node))
                     .show_rows(ui, ROW, cells.len(), |ui, range| {
                         for i in range {
-                            let c = &s.cells[cells[i]];
-                            self.attribute_row(ui, f, c, &columns, favorites, out);
+                            match &cells[i] {
+                                AttrRow::Leaf(index, title) => self.attribute_row(
+                                    ui,
+                                    f,
+                                    &s.cells[*index],
+                                    &columns,
+                                    favorites,
+                                    out,
+                                    title.as_deref(),
+                                ),
+                                branch => tree::paint(self, ui, f, s, branch),
+                            }
                         }
                     });
             });
     }
+    #[allow(clippy::too_many_arguments)]
     fn attribute_row(
         &mut self,
         ui: &mut Ui,
@@ -1059,6 +1146,7 @@ impl Panel {
         columns: &[f32; 8],
         favorites: &mut Vec<Item>,
         out: &mut Outcome,
+        title: Option<&str>,
     ) {
         let s = f.snap.unwrap();
         let ab = s.pair.is_some();
@@ -1114,7 +1202,9 @@ impl Panel {
             &theme::ICON_PIN.to_string(),
             if pin { p.bookmark } else { p.faint },
         );
-        let name = if field.node != self.node {
+        let name = if let Some(title) = title {
+            title.to_owned()
+        } else if field.node != self.node {
             format!("{} · {} · {}", field.name, field.node, field.topic)
         } else if multi {
             format!("{} · {}", field.name, field.topic)
@@ -1182,6 +1272,7 @@ impl Panel {
             }
         }
         resp.context_menu(|ui| {
+            self.field_actions(ui, c, out);
             if ui
                 .button(if self.fields.contains(field) {
                     "移除曲线"
@@ -1302,6 +1393,9 @@ impl Panel {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    if self.max {
+                        self.desk_buttons(ui);
+                    }
                     if ui.small_button("×").on_hover_text("关闭历史").clicked() {
                         close = true
                     }
@@ -1354,6 +1448,9 @@ impl Panel {
                         ui.checkbox(&mut self.normalize, "独立刻度");
                     }
                     if let Some(h) = f.hist {
+                        if let Some(job) = &self.data.history.job {
+                            ui.weak(job.label("局部预览 · 读取完整历史"));
+                        }
                         ui.add(
                             egui::Label::new(format!(
                                 "{} 次变化   {}{}",
@@ -1450,6 +1547,7 @@ impl Panel {
             .collect();
         let overlay = chart::SnapshotOverlay {
             labels: &h.labels,
+            gaps: &h.gaps,
             bounds: &bounds,
             anchors: self
                 .anchors
@@ -1460,13 +1558,43 @@ impl Panel {
             normalize: self.normalize && self.fields.len() > 1,
             threshold: None,
         };
-        match chart::show_snapshot(ui, &h.series, state, options, overlay) {
+        let series = if let Some(range) = state.view {
+            if self.data.detail.as_ref().is_none_or(|(v, _)| *v != range) {
+                self.data.detail = Some((range, h.detail(f.ix, f.b, range)));
+            }
+            &self.data.detail.as_ref().unwrap().1
+        } else {
+            &h.series
+        };
+        match chart::show_snapshot(ui, series, state, options, overlay) {
             Some(chart::PlotAction::Jump(r)) => {
                 self.mode = Mode::All;
                 self.jump(r as u32);
             }
             Some(chart::PlotAction::SelectRange(a, b)) => state.view = Some((a, b)),
             None => {}
+        }
+    }
+}
+
+impl Panel {
+    fn focus_pages(&mut self, ix: &Index) {
+        for (pos, _) in self.search.match_indices('[') {
+            if let Some(i) = self.search[pos + 1..]
+                .split_once(']')
+                .and_then(|(s, _)| s.parse::<usize>().ok())
+            {
+                for &id in &ix.nodes[&self.node] {
+                    let key = format!(
+                        "{}\0{}\0{}",
+                        self.node,
+                        ix.streams[id].topic,
+                        &self.search[..pos]
+                    );
+                    self.pages.insert(key, i / 100);
+                }
+                self.revision += 1;
+            }
         }
     }
 }

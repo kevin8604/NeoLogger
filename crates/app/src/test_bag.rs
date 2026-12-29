@@ -55,6 +55,9 @@ fn open(name: &str, bytes: Vec<u8>) -> Session {
 
 pub const MOTOR: &str = "Drive drive\nbool enabled\n========\nMSG: demo/Drive\nfloat64 speed";
 pub fn ros2(name: &str, embedded: bool) -> Session {
+    ros_samples(name, embedded, [12.5, 13., 18.25])
+}
+pub fn ros_samples(name: &str, embedded: bool, samples: [f64; 3]) -> Session {
     let mut bytes = b"\x89MCAP0\r\n".to_vec();
     if embedded {
         let mut schema = 1u16.to_le_bytes().to_vec();
@@ -73,7 +76,7 @@ pub fn ros2(name: &str, embedded: bool) -> Session {
     channel.extend_from_slice(&(meta.len() as u32).to_le_bytes());
     channel.extend(meta);
     record(&mut bytes, 4, &channel);
-    for (seq, speed) in [12.5f64, 13., 18.25].into_iter().enumerate() {
+    for (seq, speed) in samples.into_iter().enumerate() {
         let mut msg = 1u16.to_le_bytes().to_vec();
         msg.extend_from_slice(&(seq as u32).to_le_bytes());
         let ns = (950 + seq as u64 * 50) * 1_000_000;

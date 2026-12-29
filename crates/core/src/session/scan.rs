@@ -143,6 +143,7 @@ impl Session {
         let scans = query.scans_text();
         let metadata = query.expr.metadata_only();
         let templates = query.expr.uses_template();
+        let previous = PreviousCache::default();
         let mut filled = rank(from);
         let mut visit = |idx: usize, pos: usize| {
             if idx % 1024 == 0 {
@@ -156,7 +157,13 @@ impl Session {
             let lr = at(pos);
             let doc = &self.docs[lr.doc as usize];
             let line = lr.line as usize;
-            let row = BagRow { doc, line };
+            let row = BagRow {
+                doc,
+                line,
+                previous: &previous,
+                ctl: self.scan_control.as_deref(),
+                id: lr.doc,
+            };
             let matched = if doc.bag().is_some() && !scans {
                 query.matches_index(&row)
             } else {

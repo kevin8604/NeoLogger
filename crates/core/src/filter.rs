@@ -1,3 +1,5 @@
+mod attribute;
+pub use attribute::Attribute;
 use regex::{Regex, RegexBuilder};
 
 use crate::matcher::{regex_prefilter, Needle, RegexPrefilter};
@@ -17,6 +19,7 @@ pub enum Filter {
     Highlighted,
     Search(String, crate::matcher::SearchMatcher),
     Exact(String, String),
+    Attribute(Attribute),
     Contains(Needle),
     Regex {
         re: Regex,
@@ -163,6 +166,7 @@ impl Filter {
             Filter::Bookmarked => cx.bookmarked,
             Filter::Highlighted => cx.highlighted,
             Filter::Search(_, matcher) => matcher.is_match(cx.text),
+            Filter::Attribute(_) => false,
             Filter::Exact(k, v) if k == "log.template" => {
                 log_template(cx.plugin, cx.event_head.unwrap_or(cx.text)) == *v
             }
@@ -226,6 +230,7 @@ impl Filter {
             Filter::Bookmarked => "bm:".to_string(),
             Filter::Highlighted => "hl:".into(),
             Filter::Search(token, _) => format!("\"{token}\""),
+            Filter::Attribute(a) => format!("\"{}\"", a.term),
             Filter::Exact(k, v) => exact_term(k, v),
             Filter::Id(needle) => format!("id:{}", needle.raw()),
             Filter::FieldNum { key, op, value } => format!("field:{key}{}{value}", op.token()),
@@ -649,10 +654,19 @@ fn encode(value: &str) -> String {
 }
 fn decode(value: &str) -> String {
     value
+        .replace("%3E", ">")
+        .replace("%3C", "<")
+        .replace("%21", "!")
         .replace("%3D", "=")
         .replace("%29", ")")
         .replace("%22", "\"")
         .replace("%25", "%")
+}
+pub fn attribute_path(key: &str) -> String {
+    encode(key)
+        .replace('>', "%3E")
+        .replace('<', "%3C")
+        .replace('!', "%21")
 }
 pub fn exact_term(k: &str, v: &str) -> String {
     format!("\"exact:{}={}\"", encode(k), encode(v))
@@ -663,6 +677,12 @@ pub fn search_term(text: &str, opts: crate::matcher::SearchOptions) -> String {
 }
 fn parse_positive(term: &str) -> Result<Filter, String> {
     if let Some((key, value)) = term.split_once(':') {
+        if matches!(
+            key.split('@').next(),
+            Some("attr" | "exists" | "delta" | "rate" | "transition" | "changed")
+        ) {
+            return Attribute::parse(term, key, value).map(Filter::Attribute);
+        }
         if matches!(key, "host" | "process" | "pid" | "facility") {
             return parse_positive(&format!("field:{key}={value}"));
         }
@@ -786,6 +806,9 @@ fn parse_positive(term: &str) -> Result<Filter, String> {
 
 /// Facts already known from a bag index, before a line is formatted.
 pub trait IndexedLine {
+    fn attribute_test(&self, _a: &Attribute) -> bool {
+        false
+    }
     fn matches_attribute(&self, _key: &str, _json: &str) -> bool {
         false
     }
@@ -851,13 +874,16 @@ fn expr_bag(expr: &Expr, row: &dyn IndexedLine, cx: &MatchCtx) -> bool {
         Expr::Atom(filter @ Filter::Exact(key, _)) if key.starts_with("mcap.attr:") => {
             filter_index(filter, row)
         }
-        Expr::Atom(filter @ Filter::McapTimeRange { .. }) => filter_index(filter, row),
+        Expr::Atom(filter @ (Filter::Attribute(_) | Filter::McapTimeRange { .. })) => {
+            filter_index(filter, row)
+        }
         Expr::Atom(filter) => filter.matches(cx),
     }
 }
 
 fn filter_index(filter: &Filter, row: &dyn IndexedLine) -> bool {
     match filter {
+        Filter::Attribute(a) => row.attribute_test(a),
         Filter::Exact(key, json) if key.starts_with("mcap.attr:") => {
             row.matches_attribute(&key["mcap.attr:".len()..], json)
         }

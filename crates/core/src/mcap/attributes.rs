@@ -4,6 +4,100 @@ use super::*;
 use serde_json::Value;
 
 impl McapBag {
+    /// Resolve an alternate clock once per physical record. Zero and
+    /// unavailable samples fall back to recording time independently.
+    pub fn synchronized_times(
+        &self,
+        clock: crate::McapClock,
+        ctl: Option<&crate::session::ScanControl>,
+    ) -> (Vec<i64>, usize) {
+        use crate::McapClock::*;
+        if clock == LogTime {
+            return Default::default();
+        }
+        let mut times = Vec::with_capacity(self.len());
+        let mut fallback = 0;
+        for i in 0..self.len() {
+            if i % 128 == 0
+                && ctl.is_some_and(|c| {
+                    c.report(i, self.len());
+                    c.cancelled()
+                })
+            {
+                return Default::default();
+            }
+            let mut t = self.clock(i);
+            if self.payload_kind(i) == Some(McapPayloadKind::Message) {
+                let raw = match clock {
+                    PublishTime => self.timestamps(i).1,
+                    HeaderStamp => self.header_ns(i),
+                    LogTime => unreachable!(),
+                };
+                if raw > 0 {
+                    t = raw;
+                } else {
+                    fallback += 1;
+                }
+            }
+            times.push(t);
+        }
+        (times, fallback)
+    }
+    pub(crate) fn header_ns(&self, i: usize) -> i64 {
+        let stored = self.slots[i].stamp_ns;
+        if stored > 0 {
+            return stored;
+        }
+        let Ok(v) = self.selected_attributes(
+            i,
+            &[
+                "header.stamp.sec",
+                "header.stamp.nanosec",
+                "stamp.sec",
+                "stamp.nanosec",
+            ],
+        ) else {
+            return 0;
+        };
+        for (sec, ns) in [
+            ("header.stamp.sec", "header.stamp.nanosec"),
+            ("stamp.sec", "stamp.nanosec"),
+        ] {
+            if let (Some(s), Some(n)) = (
+                v.get(sec).and_then(Value::as_i64),
+                v.get(ns).and_then(Value::as_i64),
+            ) {
+                if (0..1_000_000_000).contains(&n) {
+                    return s
+                        .checked_mul(1_000_000_000)
+                        .and_then(|v| v.checked_add(n))
+                        .unwrap_or(0);
+                }
+            }
+        }
+        0
+    }
+    /// Stream matches without allocating the full expanded CDR array. A corrupt
+    /// record can fail after producing values, so callers must discard that row.
+    pub fn visit_attributes(
+        &self,
+        line: usize,
+        mut visitor: impl FnMut(&str, &str, Value) -> bool,
+    ) -> Result<(), String> {
+        if let Some(id) = self.channel_for_line(line) {
+            if let Some(decoder) = self.decoder(id)? {
+                return self.with_record(line, |data| {
+                    decoder.visit(message_payload(data).ok_or("消息头不完整")?, &mut visitor)
+                })?;
+            }
+        }
+        for (key, v) in self.attributes(line)? {
+            if !visitor(&key, "", v) {
+                break;
+            }
+        }
+        Ok(())
+    }
     pub fn attributes(&self, line: usize) -> Result<BTreeMap<String, Value>, String> {
         self.selected_attributes(line, &[])
     }
@@ -12,6 +106,21 @@ impl McapBag {
         &self,
         line: usize,
         wanted: &[&str],
+    ) -> Result<BTreeMap<String, Value>, String> {
+        self.read_attributes(line, wanted, None)
+    }
+    pub fn paged_attributes(
+        &self,
+        line: usize,
+        pages: &BTreeMap<String, usize>,
+    ) -> Result<BTreeMap<String, Value>, String> {
+        self.read_attributes(line, &[], Some(pages))
+    }
+    fn read_attributes(
+        &self,
+        line: usize,
+        wanted: &[&str],
+        pages: Option<&BTreeMap<String, usize>>,
     ) -> Result<BTreeMap<String, Value>, String> {
         if self.payload_kind(line) != Some(McapPayloadKind::Message) {
             return Err("不是消息记录".into());
@@ -23,7 +132,7 @@ impl McapBag {
             let ch = self.schema_channels.get(&channel_id).ok_or("缺少通道")?;
             if ch.encoding.eq_ignore_ascii_case("cdr") {
                 if let Some(decoder) = self.decoder(channel_id)? {
-                    return decoder.decode(payload, wanted);
+                    return decoder.decode_page(payload, wanted, pages);
                 }
             }
             let json = ch.encoding.eq_ignore_ascii_case("json")

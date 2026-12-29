@@ -4,6 +4,8 @@ use std::io::{self, Write};
 
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct SnapshotKey {
+    pub fast: bool,
+    pub folded: bool,
     pub node: String,
     pub row: u32,
     pub mode: Align,
@@ -21,12 +23,12 @@ impl Anchor {
     pub fn new(ix: &Index, b: &McapBag, row: u32) -> Self {
         Self {
             line: ix.all[row as usize],
-            time: ix.time(b, row),
+            time: b.clock(ix.all[row as usize] as usize),
         }
     }
     pub fn row(self, ix: &Index, b: &McapBag) -> Option<u32> {
         ix.row(b, self.line as usize)
-            .filter(|&r| ix.time(b, r) == self.time)
+            .filter(|_| b.clock(self.line as usize) == self.time)
     }
 }
 impl Panel {
@@ -93,6 +95,7 @@ pub(super) fn alarms(
     let total = grouped.keys().map(|&id| ix.streams[id].rows.len()).sum();
     let mut done = 0;
     for (id, rules) in grouped {
+        let names = rules.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>();
         for &r in &ix.streams[id].rows {
             if ctl.cancelled() {
                 return Vec::new();
@@ -101,7 +104,7 @@ pub(super) fn alarms(
                 ctl.report(done, total);
             }
             done += 1;
-            if let Ok(attrs) = b.attributes(ix.all[r as usize] as usize) {
+            if let Ok(attrs) = b.selected_attributes(ix.all[r as usize] as usize, &names) {
                 if rules.iter().any(|(name, lim)| {
                     attrs
                         .get(*name)
@@ -125,7 +128,9 @@ pub(super) struct Ticks {
 }
 impl Index {
     pub(super) fn nearest(&self, b: &McapBag, t: i64) -> u32 {
-        let j = self.all.partition_point(|&l| b.clock(l as usize) < t);
+        let j = self
+            .all
+            .partition_point(|&l| self.line_time(b, l as usize) < t);
         if j > 0
             && (j == self.all.len()
                 || self.time(b, j as u32 - 1).abs_diff(t) <= self.time(b, j as u32).abs_diff(t))
@@ -200,7 +205,15 @@ impl HistoryExport {
         ctl: &ScanControl,
     ) -> io::Result<()> {
         let f = &self.field;
-        w.write_all(b"\xef\xbb\xbflog_time_ns,line,node,topic,attribute,value_json,status\r\n")?;
+        let clock = match self.ix.clock {
+            McapClock::HeaderStamp => "header_stamp",
+            McapClock::PublishTime => "publish_time",
+            McapClock::LogTime => "log_time",
+        };
+        write!(
+            w,
+            "\u{feff}{clock}_ns,line,node,topic,attribute,value_json,status\r\n"
+        )?;
         for (i, &r) in rows.iter().enumerate() {
             if i % 128 == 0 {
                 ctl.report(i, rows.len());

@@ -349,7 +349,12 @@ impl Storage {
             Self::File { reader, .. } => {
                 let (reader, pos) = &mut *reader.lock().unwrap();
                 if *pos != offset {
-                    reader.seek(SeekFrom::Start(offset))?;
+                    if offset >= *pos && offset - *pos <= reader.buffer().len() as u64 {
+                        // Sequential MCAP messages are separated by the record prefix.
+                        reader.seek_relative((offset - *pos) as i64)?;
+                    } else {
+                        reader.seek(SeekFrom::Start(offset))?;
+                    }
                 }
                 *pos = u64::MAX;
                 reader.read_exact(buf)?;
@@ -1239,10 +1244,18 @@ impl McapBag {
             let record = match slot.loc {
                 Loc::MessageFile { at, len }
                 | Loc::Attachment { at, len }
-                | Loc::Metadata { at, len } => {
-                    data = self.slice_file(at, len)?;
-                    data.as_slice()
-                }
+                | Loc::Metadata { at, len } => match &self.storage {
+                    Storage::Memory(bytes) => {
+                        let start = usize::try_from(at).map_err(|_| "记录偏移溢出")?;
+                        bytes
+                            .get(start..start.checked_add(len as usize).ok_or("记录长度溢出")?)
+                            .ok_or("消息超出录包边界")?
+                    }
+                    Storage::File { .. } => {
+                        data = self.slice_file(at, len)?;
+                        data.as_slice()
+                    }
+                },
                 Loc::MessageChunk { chunk, at, len } => {
                     raw = self.chunk_bytes(chunk)?;
                     let start = at as usize;

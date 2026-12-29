@@ -120,6 +120,16 @@ fn ros2_directory_watcher_updates_live_dependency_and_restarts() {
     );
     let drive = f.put("src/pkgs/motors/msg/Drive.msg", "float64 velocity");
     let mut lib = Library::load_from(path.clone());
+    let mut prefer = Definitions {
+        file: s.doc(0).unwrap().path.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    prefer.bind(
+        &b.ros_channels().next().unwrap(),
+        true,
+        ros2::Choice::Directory,
+    );
+    lib.publish(&s, prefer).unwrap();
     lib.dirs.configure(vec![src.clone()]).unwrap();
     lib.open_directories();
     until(&mut lib, &s, |l| l.saved.directory.len() == 2);
@@ -137,13 +147,26 @@ fn ros2_directory_watcher_updates_live_dependency_and_restarts() {
         18.25
     );
     assert!(lib.editor.as_ref().unwrap().source.ends_with("# draft"));
-    assert!(!path.exists());
+    assert!(path.exists());
     drop(lib);
     let mut lib = Library::load_from(path);
     until(&mut lib, &s, |l| l.saved.directory.len() == 2);
     assert_eq!(lib.dirs.report.as_ref().unwrap().reads, 0);
     let later = crate::test_bag::ros2("ros-dir-new", true);
     lib.sync(&later);
+    // A different recording defaults to its own embedded definition.
+    assert_eq!(
+        later.doc(0).unwrap().bag().unwrap().attributes(0).unwrap()["drive.speed"],
+        12.5
+    );
+    let mut prefer = (*lib.saved).clone();
+    prefer.file = later.doc(0).unwrap().path.to_string_lossy().into_owned();
+    prefer.bind(
+        &b.ros_channels().next().unwrap(),
+        true,
+        ros2::Choice::Directory,
+    );
+    lib.publish(&later, prefer).unwrap();
     assert_eq!(
         later.doc(0).unwrap().bag().unwrap().attributes(0).unwrap()["drive.measured"],
         12.5
@@ -200,4 +223,28 @@ fn ros2_directory_binding_keeps_live_sources_out_of_manual_file() {
     lib.publish(&s, manual).unwrap();
     assert_eq!(b.attributes(1).unwrap()["drive.overridden"], 13.);
     until(&mut lib, &s, |l| !l.dirs.job_active());
+}
+
+#[test]
+fn invalid_live_edit_preserves_last_good_dependency_until_repaired() {
+    let f = Fixture::new();
+    let main = f.put("demo/msg/Status.msg", "Drive drive");
+    let dep = f.put("demo/msg/Drive.msg", "float64 speed");
+    let old = f.scan(&["demo"]);
+    fs::write(dep, "int32 a\nint32 a").unwrap();
+    let roots = [f.0.join("demo")];
+    let next = scan::scan(
+        &roots,
+        &f.0.join("cache.json"),
+        Some(&old),
+        scan::Changes {
+            full: true,
+            ..Default::default()
+        },
+        &Definitions::default(),
+        &ScanControl::default(),
+    );
+    assert_eq!(next.valid, old.valid);
+    assert!(next.issues.iter().any(|s| s.contains("上一次有效")));
+    assert_eq!(next.sources["demo/msg/Status"], main);
 }

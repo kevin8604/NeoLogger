@@ -1777,16 +1777,81 @@ impl Session {
     }
 }
 
+// Built only for stateful predicates, shared by all candidates in a scan.
+// The predecessor belongs to the entire stream even in a filtered child view.
+#[derive(Default)]
+struct Predecessors {
+    lines: Vec<u32>,
+    times: Vec<i64>,
+}
+impl Predecessors {
+    fn build(b: &crate::mcap::McapBag, clock: crate::McapClock, ctl: Option<&ScanControl>) -> Self {
+        let (times, _) = b.synchronized_times(clock, ctl);
+        if ctl.is_some_and(ScanControl::cancelled) {
+            return Self::default();
+        }
+        let mut order = Vec::new();
+        if !times.is_empty() {
+            order.extend(0..b.len() as u32);
+            order.sort_unstable_by_key(|&i| (times[i as usize], i));
+        }
+        let mut last = std::collections::HashMap::new();
+        let mut lines = vec![u32::MAX; b.len()];
+        for j in 0..b.len() {
+            if j % 1024 == 0 && ctl.is_some_and(ScanControl::cancelled) {
+                return Self::default();
+            }
+            let i = order.get(j).map_or_else(|| b.log_line(j), |&i| i as usize);
+            if b.payload_kind(i) != Some(crate::McapPayloadKind::Message) {
+                continue;
+            }
+            let topic = b.topic(i);
+            let node = match b.node(i) {
+                "" | "-" => topic,
+                n => n,
+            };
+            if let Some(old) = last.insert((node, topic), i as u32) {
+                lines[i] = old;
+            }
+        }
+        Self { lines, times }
+    }
+}
+type PreviousCache =
+    std::cell::RefCell<std::collections::HashMap<(DocId, crate::McapClock), Predecessors>>;
 struct BagRow<'a> {
+    previous: &'a PreviousCache,
+    ctl: Option<&'a ScanControl>,
+    id: DocId,
     doc: &'a LogDoc,
     line: usize,
 }
 
 impl IndexedLine for BagRow<'_> {
+    fn attribute_test(&self, a: &crate::filter::Attribute) -> bool {
+        let Some(b) = self.doc.bag() else {
+            return false;
+        };
+        a.matches(b, self.line, || {
+            let mut cache = self.previous.borrow_mut();
+            let index = cache
+                .entry((self.id, a.clock))
+                .or_insert_with(|| Predecessors::build(b, a.clock, self.ctl));
+            let prev = *index.lines.get(self.line)?;
+            if prev == u32::MAX {
+                return None;
+            }
+            let time = |i: usize| index.times.get(i).copied().unwrap_or_else(|| b.clock(i));
+            Some((
+                prev as usize,
+                time(self.line).saturating_sub(time(prev as usize)),
+            ))
+        })
+    }
     fn matches_attribute(&self, key: &str, json: &str) -> bool {
         self.doc
             .bag()
-            .and_then(|b| b.attributes(self.line).ok())
+            .and_then(|b| b.selected_attributes(self.line, &[key]).ok())
             .and_then(|mut m| m.remove(key))
             .is_some_and(|v| {
                 serde_json::from_str::<serde_json::Value>(json).is_ok_and(|expected| expected == v)
@@ -1820,7 +1885,12 @@ impl IndexedLine for BagRow<'_> {
     }
 
     fn mcap_time(&self, clock: crate::McapClock) -> Option<i64> {
-        Some(self.doc.bag()?.clock_time(self.line, clock))
+        let b = self.doc.bag()?;
+        if clock == crate::McapClock::HeaderStamp {
+            let t = b.header_ns(self.line);
+            return Some(if t > 0 { t } else { b.clock(self.line) });
+        }
+        Some(b.clock_time(self.line, clock))
     }
 
     fn number(&self, key: &str) -> Option<f64> {

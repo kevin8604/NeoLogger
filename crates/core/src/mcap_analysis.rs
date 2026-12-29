@@ -2,9 +2,12 @@ use crate::mcap::{topics_query, McapBag};
 use crate::Severity;
 use chrono::{DateTime, Utc};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Default, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum McapClock {
     HeaderStamp,
+    #[default]
     LogTime,
     PublishTime,
 }

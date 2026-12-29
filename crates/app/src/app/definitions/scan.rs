@@ -258,7 +258,7 @@ pub(super) fn scan(
     for (ty, path) in &result.sources {
         types.insert(ty.clone(), result.files[path].text.clone());
     }
-    let defs = Definitions {
+    let mut defs = Definitions {
         directory: Arc::new(types),
         ..manual.clone()
     };
@@ -275,10 +275,31 @@ pub(super) fn scan(
             invalid.push(ty.clone());
         }
     }
-    result.valid = defs.directory;
-    for ty in invalid {
-        Arc::make_mut(&mut result.valid).remove(&ty);
+    // Preserve a previously valid live layout on a malformed in-place edit.
+    // A removed or renamed source deliberately drops its old binding.
+    if let Some(prev) = previous {
+        for ty in &invalid {
+            if let Some(old) = prev
+                .valid
+                .get(ty)
+                .filter(|_| prev.sources.get(ty) == result.sources.get(ty))
+            {
+                if defs.directory.get(ty) != Some(old) {
+                    Arc::make_mut(&mut defs.directory).insert(ty.clone(), old.clone());
+                }
+            }
+        }
     }
+    for ty in invalid {
+        if defs.validate_type(&ty).is_ok() {
+            result
+                .issues
+                .push(format!("{ty} · 更新失败，仍使用上一次有效定义"));
+        } else {
+            Arc::make_mut(&mut defs.directory).remove(&ty);
+        }
+    }
+    result.valid = defs.directory;
     if !ctl.cancelled() && *old != result.files {
         let save = serde_json::to_string(&result.files)
             .map_err(|e| e.to_string())

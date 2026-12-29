@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 mod directories;
 mod scan;
+mod versions;
 use directories::Directories;
 
 pub(super) struct Library {
@@ -21,6 +22,7 @@ pub(super) struct Library {
 
 type Preview = Vec<(String, String)>;
 struct Editor {
+    versions: versions::Versions,
     doc: DocId,
     generation: u64,
     id: u16,
@@ -74,14 +76,17 @@ impl Editor {
             .ok()
             .or_else(|| defs.topics.get(ch.topic).cloned())
             .unwrap_or_default();
-        let source = defs
-            .source(&name)
+        let versions = versions::Versions::new(defs, &ch, &name);
+        let source = versions
+            .source()
+            .or_else(|| defs.source(&name))
             .or(ch.embedded)
             .unwrap_or_default()
             .to_owned();
         Some(Self {
             doc,
             generation: b.generation(),
+            versions,
             id,
             line,
             name,
@@ -128,22 +133,18 @@ impl Editor {
     fn start(
         &mut self,
         file: &neolog_core::LogDoc,
-        draft: Definitions,
+        mut draft: Definitions,
         apply: bool,
     ) -> Result<(), String> {
         self.invalidate();
         let line = self.line.ok_or("该通道没有可试解的样本")?;
+        draft.file = file.path.to_string_lossy().into_owned();
         let file = file.clone();
         if apply {
             self.pending = Some(draft.clone());
         }
-        self.job = Some(Job::start(move |_| {
-            let attrs = file.bag().ok_or("录包已关闭")?.preview_ros(line, &draft)?;
-            Ok(attrs
-                .into_iter()
-                .take(32)
-                .map(|(k, v)| (k, truncate_chars(&v.to_string(), 120)))
-                .collect())
+        self.job = Some(Job::start(move |ctl| {
+            versions::validate(&file, &draft, line, &ctl)
         }));
         Ok(())
     }
@@ -172,16 +173,19 @@ impl Library {
         lib
     }
     pub(super) fn sync(&self, s: &Session) {
-        if self.saved.types.is_empty() && self.saved.directory.is_empty() {
+        if self.saved.types.is_empty()
+            && self.saved.directory.is_empty()
+            && self.saved.bindings.is_empty()
+        {
             return;
         }
-        for b in s
-            .docs()
-            .iter()
-            .filter_map(|d| d.bag())
-            .filter(|b| b.definition_revision() == 0)
-        {
-            b.set_ros_definitions(self.saved.clone());
+        self.apply(s, false);
+    }
+    fn apply(&self, s: &Session, force: bool) {
+        for doc in s.docs() {
+            if let Some(b) = doc.bag().filter(|b| force || b.definition_revision() == 0) {
+                b.set_ros_definitions(self.saved.scoped(&doc.path));
+            }
         }
     }
     pub(super) fn open(&mut self, s: &Session, doc: DocId, requested: Option<usize>) {
@@ -192,9 +196,11 @@ impl Library {
             .filter(|&i| b.is_cdr(i))
             .and_then(|i| b.channel_for_line(i))
             .or_else(|| b.ros_channels().map(|c| c.id).min());
-        self.editor = id.and_then(|id| Editor::new(doc, b, &self.saved, id, requested));
+        self.editor = id.and_then(|id| {
+            Editor::new(doc, b, &self.saved.scoped(&s.doc(doc)?.path), id, requested)
+        });
     }
-    fn publish(&mut self, s: &Session, defs: Definitions) -> Result<(), String> {
+    fn publish(&mut self, s: &Session, mut defs: Definitions) -> Result<(), String> {
         if let Some(e) = &self.load_error {
             return Err(format!(
                 "无法读取 {}，为保留原文件已暂停写入 · {e}",
@@ -205,14 +211,16 @@ impl Library {
             &self.path,
             &serde_json::to_string_pretty(&defs).map_err(|e| e.to_string())?,
         )?;
+        defs.file.clear();
         self.saved = Arc::new(defs);
         if self.dirs.report.is_some() || self.dirs.job_active() {
             self.dirs.schedule(false);
         }
-        for b in s.docs().iter().filter_map(|d| d.bag()) {
-            b.set_ros_definitions(self.saved.clone());
-        }
+        self.apply(s, true);
         Ok(())
+    }
+    pub(super) fn reload(&mut self) {
+        self.dirs.schedule(true);
     }
     pub(super) fn open_directories(&mut self) {
         self.dirs.open = true;
@@ -222,16 +230,20 @@ impl Library {
         if self.dirs.poll(ctx, &self.saved) {
             let report = self.dirs.report.as_ref().unwrap().clone();
             Arc::make_mut(&mut self.saved).directory = report.valid.clone();
-            for b in s.docs().iter().filter_map(|d| d.bag()) {
-                b.set_ros_definitions(self.saved.clone());
-            }
+            self.apply(s, true);
             if let Some(mut e) = self.editor.take() {
                 if e.dirty {
                     e.invalidate();
                     e.error = Some("目录已更新，已保留草稿，请重新试解。".into());
                     self.editor = Some(e);
                 } else if let Some(b) = s.doc(e.doc).and_then(|d| d.bag()) {
-                    self.editor = Editor::new(e.doc, b, &self.saved, e.id, e.line);
+                    self.editor = Editor::new(
+                        e.doc,
+                        b,
+                        &self.saved.scoped(&s.doc(e.doc)?.path),
+                        e.id,
+                        e.line,
+                    );
                 }
             }
             if self.editor.is_none() {
@@ -278,8 +290,9 @@ impl Library {
             .saved
             .topics
             .get(ch.topic)
-            .filter(|_| ros2::type_name(ch.name).is_err());
-        let saved_name = ros2::type_name(ch.name).ok().or_else(|| bound.cloned());
+            .filter(|_| ros2::type_name(ch.name).is_err())
+            .cloned();
+        let saved_name = ros2::type_name(ch.name).ok().or_else(|| bound.clone());
         let from_dir = saved_name
             .as_ref()
             .is_some_and(|name| self.saved.directory.contains_key(name));
@@ -306,19 +319,23 @@ impl Library {
                                 );
                             }
                         });
-                    ui.weak(if custom {
-                        "手动定义"
-                    } else if from_dir {
-                        "目录定义"
-                    } else if ch.embedded.is_some() {
-                        "录包内嵌"
-                    } else {
-                        "缺少定义"
-                    });
+                    ui.weak(e.versions.label());
                     if let Some(i) = e.line {
                         ui.weak(format!("试解第 {} 行", i + 1));
                     }
                 });
+                if let Some(choice) = e.versions.draw(ui) {
+                    let mut draft = (*self.saved).clone();
+                    draft.file = file.path.to_string_lossy().into_owned();
+                    let reset = choice == ros2::Choice::Auto;
+                    draft.bind(&ch, e.versions.channel_only, choice);
+                    if reset {
+                        e.invalidate();
+                        e.pending = Some(draft);
+                    } else if let Err(err) = e.start(file, draft, true) {
+                        e.error = Some(err);
+                    }
+                }
                 if ros2::type_name(ch.name).is_err() {
                     if ui
                         .add(TextEdit::singleline(&mut e.name).hint_text("包名/msg/类型名"))
@@ -437,10 +454,16 @@ impl Library {
                             .add_enabled(e.job.is_none(), egui::Button::new(title))
                             .clicked()
                         {
-                            if let Err(err) = e
-                                .draft(&self.saved, &ch)
-                                .and_then(|defs| e.start(file, defs, apply))
-                            {
+                            let result = e.draft(&self.saved, &ch).and_then(|mut defs| {
+                                defs.file = file.path.to_string_lossy().into_owned();
+                                if defs.choice(&ch) != &ros2::Choice::Auto
+                                    && defs.types.contains_key(&ros2::type_name(&e.name)?)
+                                {
+                                    defs.bind(&ch, true, ros2::Choice::Manual);
+                                }
+                                e.start(file, defs, apply)
+                            });
+                            if let Err(err) = result {
                                 e.error = Some(err);
                             }
                         }
@@ -465,12 +488,24 @@ impl Library {
                         });
                 }
             });
+        if e.job.is_none() {
+            if let Some(draft) = e.pending.take() {
+                match self.publish(s, draft) {
+                    Ok(()) => return Some("已解除消息版本绑定".into()),
+                    Err(err) => e.error = Some(err),
+                }
+            }
+        }
         if remove {
             let mut next = (*self.saved).clone();
             if bound.is_some() {
                 next.topics.remove(ch.topic);
             } else if let Some(name) = saved_name {
                 next.types.remove(&name);
+                next.file = file.path.to_string_lossy().into_owned();
+                if next.choice(&ch) == &ros2::Choice::Manual {
+                    next.bind(&ch, true, ros2::Choice::Auto);
+                }
             }
             match self.publish(s, next) {
                 Ok(()) => return Some("已恢复默认解析".into()),
@@ -481,7 +516,7 @@ impl Library {
             self.editor = if id == e.id {
                 Some(e)
             } else {
-                Editor::new(e.doc, b, &self.saved, id, None)
+                Editor::new(e.doc, b, &self.saved.scoped(&file.path), id, None)
             };
         }
         None

@@ -640,6 +640,11 @@ fn ros2_directory_dependency_change_refreshes_selected_history_in_place() {
     let mut original = None;
     for (kind, expected) in [("uint64", 18.25f64.to_bits() as f64), ("float64", 18.25)] {
         let mut defs = Definitions::default();
+        defs.bind(
+            &b.ros_channels().next().unwrap(),
+            true,
+            neolog_core::mcap::ros2::Choice::Directory,
+        );
         let dir = Arc::make_mut(&mut defs.directory);
         dir.insert("demo/msg/Status".into(), "Drive drive\nbool enabled".into());
         dir.insert("demo/msg/Drive".into(), format!("{kind} speed"));
@@ -671,4 +676,329 @@ fn ros2_directory_dependency_change_refreshes_selected_history_in_place() {
             assert!(std::time::Instant::now() < deadline);
         }
     }
+}
+
+#[test]
+fn history_caches_hits_preserves_breaks_and_recovers_spikes_at_zoom() {
+    let n = 20000u64;
+    let values: Vec<_> = (0..n)
+        .map(|i| {
+            (
+                1,
+                1000 + i,
+                match i {
+                    8000 => r#"{"node":"test","x":777}"#,
+                    8001 => r#"{"node":"test","x":-123}"#,
+                    8002 => r#"{"node":"test"}"#,
+                    _ => r#"{"node":"test","x":1}"#,
+                },
+            )
+        })
+        .collect();
+    let s = crate::test_bag::custom("history-buckets", &values);
+    let (b, ix) = inspect(&s);
+    let field = [(metric("test", "/a", "x"), egui::Color32::WHITE)];
+    let ctl = ScanControl::default();
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let h = History::progress(&ix, b, &field, &ctl, Some((8000, slot.clone())));
+    let partial = slot.lock().unwrap().take().unwrap();
+    assert_eq!(partial.series[0].points.len(), 1023);
+    assert_eq!(partial.point(8001).unwrap().0, -123.);
+    assert_eq!(h.gaps[0], vec![8002]);
+    assert!(h.point(8002).is_none());
+    assert_eq!(h.point(8003).unwrap().1, None);
+    let pts = &h.series[0].points;
+    assert!(pts.len() < 1000);
+    assert!(pts.iter().any(|p| p.value == 777.) && pts.iter().any(|p| p.value == -123.));
+    let detail = h.detail(&ix, b, (ix.time(b, 7990), ix.time(b, 8020)));
+    assert!(detail[0].points.iter().any(|p| p.line == 8005));
+    let again = History::build(&ix, b, &field, &ctl);
+    assert!(Arc::ptr_eq(&again, &h));
+    let c = ScanControl::default();
+    c.cancel();
+    let missing = [(metric("test", "/a", "y"), egui::Color32::WHITE)];
+    assert!(History::build(&ix, b, &missing, &c).series.is_empty());
+    assert_eq!(History::build(&ix, b, &missing, &ctl).series.len(), 1);
+}
+
+#[test]
+fn weighted_lru_evicts_cold_entries_and_rejects_oversized_items() {
+    let mut l = memo::Lru::<u8, u8, 10>::default();
+    for i in 0..2 {
+        l.put(i, Arc::new(i), 5);
+    }
+    assert!(l.get(&0).is_some());
+    l.put(2, Arc::new(2), 5);
+    assert!(l.get(&0).is_some() && l.get(&1).is_none() && l.get(&2).is_some());
+    l.put(3, Arc::new(3), 11);
+    assert!(l.get(&3).is_none());
+}
+
+#[test]
+fn search_and_monitor_cross_nodes_with_typed_cdr_and_missing_samples() {
+    let ctl = ScanControl::default();
+    let s = crate::test_bag::ros2("p1-finder", true);
+    let (b, ix) = inspect(&s);
+    for q in ["type:float64", "name:drive.sPEED", "value:18.25"] {
+        let result = Results::find(&ix, b, 2, Align::Past, q, &ctl);
+        assert_eq!(result.hits.len(), 1, "{q}");
+        assert_eq!(result.hits[0].field.name, "drive.speed");
+    }
+    let s = crate::test_bag::custom(
+        "p1-watch",
+        &[
+            (1, 110, r#"{"node":"a","v":1}"#),
+            (2, 115, r#"{"node":"b","v":2}"#),
+            (1, 120, r#"{"node":"a","v":4}"#),
+            (2, 125, r#"{"node":"b","v":6}"#),
+        ],
+    );
+    let (b, ix) = inspect(&s);
+    let unaligned = Results::find(&ix, b, 0, Align::Past, "name:v", &ctl);
+    assert_eq!(unaligned.hits.len(), 2);
+    assert!(unaligned.hits.iter().any(|h| !h.aligned));
+    assert!(Results::find(&ix, b, 0, Align::Past, "value:2", &ctl)
+        .hits
+        .is_empty());
+    let hits = Results::find(&ix, b, 2, Align::Past, "name:v", &ctl);
+    assert_eq!(hits.hits.len(), 2);
+    let fields = vec![metric("a", "/a", "v"), metric("b", "/b", "v")];
+    let rows = monitor(&ix, b, 2, Align::Past, fields.clone(), &ctl);
+    assert_eq!(rows[0].delta(), Some(3.));
+    assert_eq!(rows[0].spark, vec![1., 4.]);
+    assert_eq!(rows[1].value, Some(json!(2)));
+    assert_eq!(rows[1].sample, Some(1));
+    let rows = monitor(&ix, b, 2, Align::Exact, fields.clone(), &ctl);
+    assert_eq!(rows[1].value, None);
+    let mut p = Panel {
+        clock: McapClock::PublishTime,
+        ..Default::default()
+    };
+    p.desk.watches.push(Watch {
+        field: fields[0].clone(),
+        alias: "转速".into(),
+        group: "发动机".into(),
+        unit: "rpm".into(),
+        precision: Some(2),
+    });
+    p.desk.plans.insert("motor".into(), p.desk.watches.clone());
+    p.desk.search = "temporary".into();
+    let p: Panel = serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap();
+    assert_eq!(p.clock, McapClock::PublishTime);
+    assert_eq!(p.desk.plans["motor"][0].alias, "转速");
+    assert_eq!(p.desk.watches[0].precision, Some(2));
+    assert!(p.desk.search.is_empty());
+}
+#[test]
+fn alternate_clocks_and_queries_use_identical_predecessors() {
+    let mut s = crate::test_bag::custom(
+        "p1-order",
+        &[
+            (
+                1,
+                100,
+                r#"{"node":"a","stamp":3,"v":7,"ok":true,"mode":"run"}"#,
+            ),
+            (
+                1,
+                200,
+                r#"{"node":"a","stamp":1,"v":2,"ok":true,"mode":"idle"}"#,
+            ),
+            (2, 250, r#"{"node":"a","v":99}"#),
+            (
+                1,
+                300,
+                r#"{"node":"a","stamp":2,"v":4,"ok":false,"mode":"idle"}"#,
+            ),
+            (1, 310, r#"{"node":"b","v":15}"#),
+        ],
+    );
+    let (b, ix) = inspect(&s);
+    let ctl = ScanControl::default();
+    let a = Anchor::new(&ix, b, 0);
+    let hdr = Index::with_clock(b, McapClock::HeaderStamp, &ctl);
+    assert_eq!(hdr.all, vec![2, 4, 1, 3, 0]);
+    assert_eq!(hdr.fallback, 2);
+    assert_eq!(a.row(&hdr, b), Some(4));
+    assert_eq!(hdr.nearest(b, 2_000_000_000), 3);
+    let publish = Index::with_clock(b, McapClock::PublishTime, &ctl);
+    assert_eq!(publish.time(b, 0), 90_000_000);
+    let root = s.roots()[0];
+    for (q, expected) in [
+        ("attr:ok=true AND (attr:v>5 OR attr:v<1)", vec![0]),
+        ("exists:mode attr:v=2..4", vec![1, 3]),
+        ("transition@header:mode=idle->run", vec![0]),
+        ("changed:mode", vec![1]),
+        ("delta:v>1", vec![3]),
+        ("delta@publish:v<=-5", vec![1]),
+        ("rate@header:v>=3", vec![0]),
+        ("rate:v>19 AND attr:ok=false", vec![3]),
+        ("attr:mode=idle", vec![1, 3]),
+        ("attr:v=7 AND run", vec![0]),
+    ] {
+        let v = s.fork_view(root, q).unwrap();
+        let rows = (0..s.visible_len(v))
+            .map(|i| s.line_ref(v, i).unwrap().line)
+            .collect::<Vec<_>>();
+        assert_eq!(rows, expected, "{q}");
+    }
+    let child = s.fork_view(root, "attr:v=4").unwrap();
+    let leaf = s.fork_view(child, "changed:v").unwrap();
+    assert_eq!(s.visible_len(leaf), 1);
+    for q in [
+        "attr:>2",
+        "rate:v>abc",
+        "attr:v=9..2",
+        "exists:",
+        "transition:v=2",
+        "changed@bad:v",
+    ] {
+        assert!(neolog_core::filter::parse_query(q).is_err(), "{q}");
+    }
+}
+#[test]
+fn anomaly_navigation_uses_raw_history_and_breaks_at_missing_values() {
+    let s = crate::test_bag::custom(
+        "p1-events",
+        &[
+            (1, 100, r#"{"node":"a","v":1}"#),
+            (1, 110, r#"{"node":"a","v":9}"#),
+            (1, 120, r#"{"node":"a","v":10}"#),
+            (1, 130, r#"{"node":"a","v":2}"#),
+            (1, 140, r#"{"node":"a","v":14}"#),
+            (1, 150, r#"{"node":"a"}"#),
+            (1, 160, r#"{"node":"a","v":-1}"#),
+        ],
+    );
+    let (b, ix) = inspect(&s);
+    let ctl = ScanControl::default();
+    let h = History::build(
+        &ix,
+        b,
+        &[(metric("a", "/a", "v"), egui::Color32::WHITE)],
+        &ctl,
+    );
+    let e = h.events(
+        &ix,
+        Bounds {
+            high: Some(5.),
+            low: None,
+        },
+        Some(7.),
+        &ctl,
+    );
+    assert_eq!(e.alarms, vec![1, 4]);
+    assert_eq!(e.recoveries, vec![3]);
+    assert_eq!(e.jumps, vec![1, 3, 4]);
+    assert_eq!(e.low, Some((6, -1.)));
+    assert_eq!(e.high, Some((4, 14.)));
+    assert_eq!(e.largest, Some((4, 12.)));
+}
+
+#[test]
+fn custom_cdr_header_sync_and_predicate_use_loaded_definition() {
+    use neolog_core::mcap::ros2::Definitions;
+    let mut s = crate::test_bag::ros_samples("p1-header", false, [3, 1, 2].map(f64::from_bits));
+    let b = s.doc(0).unwrap().bag().unwrap();
+    let mut d = Definitions::default();
+    d.topics
+        .insert("/motor/state".into(), "demo/Stamped".into());
+    d.types.insert(
+        "demo/msg/Stamped".into(),
+        "Header header\nbool enabled\n========\nMSG: demo/Header\nbuiltin_interfaces/Time stamp"
+            .into(),
+    );
+    b.set_ros_definitions(Arc::new(d));
+    let ix = Index::with_clock(b, McapClock::HeaderStamp, &ScanControl::default());
+    assert_eq!(ix.fallback, 0);
+    assert_eq!(ix.all, vec![1, 2, 0]);
+    assert_eq!(ix.time(b, 1), 2_000_000_000);
+    let v = s
+        .fork_view(
+            s.roots()[0],
+            "changed@header:enabled AND attr:header.stamp.sec>2",
+        )
+        .unwrap();
+    assert_eq!(s.visible_len(v), 1);
+    assert_eq!(s.line_ref(v, 0), Some(LineRef::new(0, 0)));
+}
+
+#[test]
+fn floating_attribute_tools_render_and_seek_across_topics() {
+    use egui::{vec2, Event, Pos2, Rect};
+    let s = crate::test_bag::session("p1-windows");
+    let mut ws = Workspace::default();
+    let ctx = egui::Context::default();
+    let mut line = Some(0);
+    let mut time = 0.;
+    let mut frame = |ws: &mut Workspace, click: Option<(Pos2, bool)>| {
+        time += 0.1;
+        let input = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 720.))),
+            events: click.map_or_else(Vec::new, |(pos, pressed)| {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: Default::default(),
+                    },
+                ]
+            }),
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                line = ws.show(ui, &s, 0, line, &mut vec![]).line.or(line);
+            });
+        })
+        .shapes
+        .into_iter()
+        .filter_map(|shape| {
+            let egui::Shape::Text(t) = shape.shape else {
+                return None;
+            };
+            let rect = Rect::from_min_size(t.pos, t.galley.size()).intersect(shape.clip_rect);
+            rect.is_positive()
+                .then(|| (t.galley.text().to_string(), rect.center()))
+        })
+        .collect::<Vec<_>>()
+    };
+    let p = ws.panels.entry(0).or_default();
+    p.desk.searching = true;
+    p.desk.search = "topic:/b".into();
+    let mut click = |ws: &mut Workspace, needle: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let labels = frame(ws, None);
+            if let Some((_, pos)) = labels
+                .iter()
+                .find(|(v, _)| v == needle || (needle.starts_with('/') && v.contains(needle)))
+            {
+                for pressed in [true, false] {
+                    frame(ws, Some((*pos, pressed)));
+                }
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{needle} {labels:?}");
+        }
+    };
+    click(&mut ws, "/b  /  pos.x");
+    assert_eq!(ws.panels[&0].line, Some(1));
+    assert_eq!(ws.panels[&0].fields, vec![metric("test", "/b", "pos.x")]);
+    let d = &mut ws.panels.get_mut(&0).unwrap().desk;
+    d.watching = true;
+    d.watches = vec![Watch {
+        field: metric("test", "/a", "pos.x"),
+        ..Default::default()
+    }];
+    click(&mut ws, "叠加曲线");
+    assert_eq!(ws.panels[&0].fields[0].topic, "/a");
+    let d = &mut ws.panels.get_mut(&0).unwrap().desk;
+    d.watching = false;
+    d.navigation = true;
+    click(&mut ws, "最大 3");
+    assert_eq!(ws.panels[&0].line, Some(2));
 }

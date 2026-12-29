@@ -2,7 +2,7 @@ use super::*;
 use neolog_core::{session::ScanControl, McapPayloadKind, Severity};
 use std::collections::BTreeMap;
 
-#[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Align {
     #[default]
     Past,
@@ -12,7 +12,11 @@ pub enum Align {
 
 #[derive(Default)]
 pub struct Index {
-    // Rows are positions on the recording clock; only all[] contains file line IDs.
+    pub(super) memo: memo::Memo,
+    pub clock: McapClock,
+    pub fallback: usize,
+    times: Vec<i64>,
+    // Rows are positions on the selected clock; only all[] contains file line IDs.
     pub all: Vec<u32>,
     pub owner: Vec<u32>,
     pub streams: Vec<Stream>,
@@ -39,8 +43,26 @@ pub fn ancestors(path: &str) -> impl Iterator<Item = &str> {
         .chain(std::iter::once(path))
 }
 impl Index {
+    #[cfg(test)]
     pub fn build(b: &McapBag, ctl: &ScanControl) -> Self {
-        let mut ix = Self::default();
+        Self::with_clock(b, McapClock::LogTime, ctl)
+    }
+    pub fn with_clock(b: &McapBag, clock: McapClock, ctl: &ScanControl) -> Self {
+        let (times, fallback) = b.synchronized_times(clock, Some(ctl));
+        let mut ix = Self {
+            clock,
+            times,
+            fallback,
+            ..Default::default()
+        };
+        if ctl.cancelled() {
+            return ix;
+        }
+        let mut order = Vec::new();
+        if clock != McapClock::LogTime {
+            order.extend(0..b.len() as u32);
+            order.sort_unstable_by_key(|&l| (ix.times[l as usize], l));
+        }
         let mut ids = HashMap::new();
         for i in 0..b.len() {
             if i % 4096 == 0 {
@@ -49,7 +71,7 @@ impl Index {
                     break;
                 }
             }
-            let line = b.log_line(i);
+            let line = order.get(i).map_or_else(|| b.log_line(i), |&l| l as usize);
             if b.payload_kind(line) != Some(McapPayloadKind::Message) {
                 continue;
             }
@@ -84,15 +106,23 @@ impl Index {
         }
         ix
     }
+    pub fn line_time(&self, b: &McapBag, line: usize) -> i64 {
+        self.times
+            .get(line)
+            .copied()
+            .unwrap_or_else(|| b.clock(line))
+    }
     pub fn time(&self, b: &McapBag, row: u32) -> i64 {
-        b.clock(self.all[row as usize] as usize)
+        self.line_time(b, self.all[row as usize] as usize)
     }
     pub fn row(&self, b: &McapBag, line: usize) -> Option<u32> {
         if line >= b.len() {
             return None;
         }
         self.all
-            .binary_search_by_key(&(b.clock(line), line as u32), |&l| (b.clock(l as usize), l))
+            .binary_search_by_key(&(self.line_time(b, line), line as u32), |&l| {
+                (self.line_time(b, l as usize), l)
+            })
             .ok()
             .map(|i| i as u32)
     }
@@ -130,7 +160,7 @@ impl Index {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Snapshot {
     pub cells: Vec<Cell>,
     pub pair: Option<(u32, u32)>,
@@ -138,6 +168,7 @@ pub struct Snapshot {
     pub alarms: HashSet<String>,
     pub errors: Vec<String>,
 }
+#[derive(Clone)]
 pub struct Cell {
     pub field: Field,
     pub sample: Option<u32>,
@@ -218,7 +249,18 @@ impl Snapshot {
             ctl,
         )
     }
+    #[cfg(test)]
     pub fn inspect(ix: &Index, b: &McapBag, request: Inspection<'_>, ctl: &ScanControl) -> Self {
+        Self::paged(ix, b, request, ctl, &Pages::new(), false)
+    }
+    pub fn paged(
+        ix: &Index,
+        b: &McapBag,
+        request: Inspection<'_>,
+        ctl: &ScanControl,
+        pages: &Pages,
+        fast: bool,
+    ) -> Self {
         let Inspection {
             node,
             row,
@@ -227,15 +269,34 @@ impl Snapshot {
             baseline,
             pins,
         } = request;
+        let key = memo::ShotKey(
+            b.definition_revision(),
+            node.into(),
+            row,
+            mode,
+            baseline,
+            pages.clone(),
+            fast,
+        );
+        let cacheable = pins.is_empty() && limits.is_empty();
+        if cacheable {
+            if let Some(s) = ix.memo.shots.lock().unwrap().get(&key) {
+                return (*s).clone();
+            }
+        }
         let mut out = Self {
             pair: baseline.map(|a| (a, row)),
             ..Default::default()
         };
         let time = ix.time(b, row);
-        let first = ix.all.partition_point(|&l| b.clock(l as usize) < time);
+        let first = ix
+            .all
+            .partition_point(|&l| ix.line_time(b, l as usize) < time);
         let mut ids: HashSet<_> = ix.nodes[node].iter().copied().collect();
         ids.extend(pins.iter().filter_map(|k| ix.stream(k)));
-        let end = ix.all.partition_point(|&l| b.clock(l as usize) <= time);
+        let end = ix
+            .all
+            .partition_point(|&l| ix.line_time(b, l as usize) <= time);
         ids.extend(ix.owner[first..end].iter().map(|&id| id as usize));
         // Even if two samples share a timestamp, keep warnings from both.
         let start = ix.warnings.partition_point(|&r| (r as usize) < first);
@@ -266,30 +327,54 @@ impl Snapshot {
             let i = idx
                 .or_else(|| ix.sample(b, id, row, Align::Nearest))
                 .unwrap();
-            let read = |i: usize| b.attributes(ix.all[rows[i] as usize] as usize);
-            let mut current = match read(i) {
+            let prefix = format!("{}\0{}\0", stream.node, stream.topic);
+            let pages = pages
+                .iter()
+                .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|s| (s.to_owned(), *v)))
+                .collect::<Pages>();
+            let read = |i: usize| {
+                let line = ix.all[rows[i] as usize] as usize;
+                let mut values = ix.memo.read(b, line, &pages)?;
+                if b.is_cdr(line) && (!pins.is_empty() || !limits.is_empty()) {
+                    let extra = pins
+                        .iter()
+                        .chain(limits.keys())
+                        .filter(|k| {
+                            k.node == stream.node
+                                && k.topic == stream.topic
+                                && !values.contains_key(&k.name)
+                        })
+                        .map(|k| k.name.as_str())
+                        .collect::<Vec<_>>();
+                    if !extra.is_empty() {
+                        Arc::make_mut(&mut values).extend(b.selected_attributes(line, &extra)?);
+                    }
+                }
+                Ok::<_, String>(values)
+            };
+            let current = match read(i) {
                 Ok(v) => v,
                 Err(e) => {
                     if selected {
                         out.errors.push(format!("{} · {e}", stream.topic))
                     }
                     out.alarms.extend(ancestors(&stream.node).map(String::from));
-                    BTreeMap::new()
+                    Arc::default()
                 }
             };
             let previous = match baseline {
                 Some(a) => ix.sample(b, id, a, mode),
                 None => idx.and_then(|i| i.checked_sub(1)),
             };
-            let mut prev = match previous.map(read) {
+            let prev = match previous.map(read) {
                 Some(Ok(v)) => v,
                 Some(Err(e)) => {
                     if selected {
                         out.errors.push(format!("{} · {e}", stream.topic))
                     }
-                    BTreeMap::new()
+                    Arc::default()
                 }
-                None => BTreeMap::new(),
+                None => Arc::default(),
             };
             let changed = if baseline.is_some() {
                 if idx.is_none() {
@@ -321,15 +406,19 @@ impl Snapshot {
                 continue;
             }
             let mut sparks: HashMap<String, Vec<f64>> = HashMap::new();
-            if baseline.is_none() && idx.is_some() && current.values().any(Value::is_number) {
+            if !fast
+                && baseline.is_none()
+                && idx.is_some()
+                && current.values().any(Value::is_number)
+            {
                 for j in i.saturating_sub(15)..i.saturating_sub(1) {
                     if ctl.cancelled() {
                         return out;
                     }
                     if let Ok(values) = read(j) {
-                        for (k, v) in values {
+                        for (k, v) in values.iter() {
                             if let Some(x) = v.as_f64() {
-                                sparks.entry(k).or_default().push(x)
+                                sparks.entry(k.clone()).or_default().push(x)
                             }
                         }
                     }
@@ -342,8 +431,8 @@ impl Snapshot {
                 if !local && !external.iter().any(|k| k.name == name) {
                     continue;
                 }
-                let value = current.remove(&name);
-                let before = prev.remove(&name);
+                let value = current.get(&name).cloned();
+                let before = prev.get(&name).cloned();
                 let mut spark = sparks.remove(&name).unwrap_or_default();
                 if let Some(x) = before.as_ref().and_then(Value::as_f64) {
                     spark.push(x)
@@ -370,6 +459,14 @@ impl Snapshot {
                 });
             }
         }
+        if cacheable && !ctl.cancelled() && out.errors.is_empty() {
+            let size = out.bytes() + memo::page_bytes(pages) + node.len();
+            ix.memo
+                .shots
+                .lock()
+                .unwrap()
+                .put(key, Arc::new(out.clone()), size);
+        }
         out
     }
 }
@@ -379,140 +476,5 @@ pub fn display(v: &Value) -> String {
         .map(str::to_owned)
         .unwrap_or_else(|| v.to_string())
 }
-#[derive(Default)]
-pub struct History {
-    pub series: Arc<Vec<chart::PlotSeries>>,
-    pub labels: Vec<Vec<String>>,
-    pub changes: Vec<u32>,
-    pub skipped: usize,
-    pub stats: String,
-}
-// Decode a record once for all overlaid fields on the same stream.
-#[derive(Default)]
-struct Track {
-    points: Vec<chart::PlotPoint>,
-    labels: Vec<String>,
-    codes: HashMap<String, usize>,
-}
-impl Track {
-    fn push(&mut self, row: u32, t: i64, v: &Value) {
-        let n = if let Some(n) = v.as_f64().filter(|_| self.labels.is_empty()) {
-            n
-        } else {
-            let first = self.labels.is_empty();
-            let mut encode = |text: String| {
-                if let Some(code) = self.codes.get(&text) {
-                    return *code as f64;
-                }
-                let id = self.labels.len();
-                self.codes.insert(text.clone(), id);
-                self.labels.push(text);
-                id as f64
-            };
-            if first {
-                for point in &mut self.points {
-                    point.value = encode(point.value.to_string());
-                }
-            }
-            encode(v.to_string())
-        };
-        self.points.push(chart::PlotPoint {
-            time_ns: t,
-            line: row as usize,
-            value: n,
-        });
-    }
-    fn stats(&self) -> String {
-        if !self.labels.is_empty() {
-            return format!("{} 种状态", self.labels.len());
-        }
-        if self.points.is_empty() {
-            return String::new();
-        }
-        let (mut min, mut max, mut mean) = (f64::INFINITY, f64::NEG_INFINITY, 0.);
-        for (i, p) in self.points.iter().enumerate() {
-            min = min.min(p.value);
-            max = max.max(p.value);
-            mean += (p.value - mean) / (i + 1) as f64;
-        }
-        format!("最小 {min}   最大 {max}   均值 {mean:.3}")
-    }
-}
-impl History {
-    pub fn build(
-        ix: &Index,
-        b: &McapBag,
-        fields: &[(Field, egui::Color32)],
-        ctl: &ScanControl,
-    ) -> Self {
-        let mut result = Self::default();
-        let mut groups = BTreeMap::new();
-        let mut tracks: Vec<_> = fields.iter().map(|_| Track::default()).collect();
-        for (k, (field, _)) in fields.iter().enumerate() {
-            if let Some(id) = ix.stream(field) {
-                groups.entry(id).or_insert_with(Vec::new).push(k);
-            }
-        }
-        let total = groups.keys().map(|&id| ix.streams[id].rows.len()).sum();
-        let mut done = 0;
-        for (id, keys) in groups {
-            let wanted = keys
-                .iter()
-                .map(|&k| fields[k].0.name.as_str())
-                .collect::<Vec<_>>();
-            let mut last = None;
-            for &r in &ix.streams[id].rows {
-                if ctl.cancelled() {
-                    return Self::default();
-                }
-                if done % 128 == 0 {
-                    ctl.report(done, total);
-                }
-                done += 1;
-                let Ok(mut attrs) = b.selected_attributes(ix.all[r as usize] as usize, &wanted)
-                else {
-                    result.skipped += 1;
-                    continue;
-                };
-                for &k in &keys {
-                    let value = attrs.remove(&fields[k].0.name);
-                    if let Some(v) = &value {
-                        tracks[k].push(r, ix.time(b, r), v);
-                    }
-                    if k == 0 {
-                        if last.as_ref().is_some_and(|previous| *previous != value) {
-                            result.changes.push(r)
-                        }
-                        last = Some(value);
-                    }
-                }
-            }
-        }
-        let mut series = Vec::new();
-        for (track, (field, color)) in tracks.into_iter().zip(fields) {
-            if series.is_empty() {
-                result.stats = track.stats();
-            }
-            result.labels.push(track.labels);
-            series.push(chart::PlotSeries {
-                name: format!("{} · {} · {}", field.node, field.topic, field.name),
-                color: *color,
-                points: track.points,
-            });
-        }
-        result.series = Arc::new(series);
-        result
-    }
-    pub fn point(&self, row: u32) -> Option<(chart::PlotPoint, Option<f64>)> {
-        let pts = &self.series.first()?.points;
-        let i = pts.binary_search_by_key(&(row as usize), |p| p.line).ok()?;
-        Some((pts[i], i.checked_sub(1).map(|j| pts[j].value)))
-    }
-    pub fn value(&self, n: f64) -> String {
-        self.labels
-            .first()
-            .and_then(|l| l.get(n as usize))
-            .cloned()
-            .unwrap_or_else(|| n.to_string())
-    }
-}
+mod history;
+pub use history::{Events, History};

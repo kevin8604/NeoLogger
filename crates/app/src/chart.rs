@@ -304,6 +304,7 @@ pub fn show_shared(
 }
 
 pub struct SnapshotOverlay<'a> {
+    pub gaps: &'a [Vec<u32>],
     pub labels: &'a [Vec<String>],
     pub anchors: [Option<i64>; 2],
     pub bounds: &'a [[Option<f64>; 2]],
@@ -522,38 +523,58 @@ fn show_impl(
                 );
             }
         }
-        let screen_points: Vec<_> = points
-            .iter()
-            .map(|point| {
-                let ratio = plot_ratio(point.value, series_bounds, all_bounds, options.normalize);
-                pos2(
-                    axis.x_for(point.time_ns),
-                    plot_rect.bottom() - ratio as f32 * plot_rect.height(),
-                )
-            })
-            .collect();
-        let screen_points = if labels
-            .and_then(|l| l.get(index))
-            .is_some_and(|l| !l.is_empty())
-        {
-            let mut steps = Vec::new();
-            for (i, &p) in screen_points.iter().enumerate() {
-                if i > 0 {
-                    steps.push(pos2(p.x, screen_points[i - 1].y))
+        let gaps = overlay
+            .as_ref()
+            .and_then(|o| o.gaps.get(index))
+            .map_or(&[][..], Vec::as_slice);
+        let mut start = 0;
+        for end in 1..=points.len() {
+            if end < points.len() {
+                let before = points[end - 1].line;
+                let after = points[end].line;
+                if !gaps
+                    .get(gaps.partition_point(|&r| r as usize <= before))
+                    .is_some_and(|&r| (r as usize) < after)
+                {
+                    continue;
                 }
-                steps.push(p);
             }
-            steps
-        } else {
-            screen_points
-        };
-        if screen_points.len() == 1 {
-            plot_painter.circle_filled(screen_points[0], 2.5, series.color);
-        } else if screen_points.len() > 1 {
-            plot_painter.add(egui::Shape::line(
-                screen_points,
-                Stroke::new(1.5_f32, series.color),
-            ));
+            let points = &points[start..end];
+            start = end;
+            let screen_points: Vec<_> = points
+                .iter()
+                .map(|point| {
+                    let ratio =
+                        plot_ratio(point.value, series_bounds, all_bounds, options.normalize);
+                    pos2(
+                        axis.x_for(point.time_ns),
+                        plot_rect.bottom() - ratio as f32 * plot_rect.height(),
+                    )
+                })
+                .collect();
+            let screen_points = if labels
+                .and_then(|l| l.get(index))
+                .is_some_and(|l| !l.is_empty())
+            {
+                let mut steps = Vec::new();
+                for (i, &p) in screen_points.iter().enumerate() {
+                    if i > 0 {
+                        steps.push(pos2(p.x, screen_points[i - 1].y))
+                    }
+                    steps.push(p);
+                }
+                steps
+            } else {
+                screen_points
+            };
+            if screen_points.len() == 1 {
+                plot_painter.circle_filled(screen_points[0], 2.5, series.color);
+            } else if screen_points.len() > 1 {
+                plot_painter.add(egui::Shape::line(
+                    screen_points,
+                    Stroke::new(1.5_f32, series.color),
+                ));
+            }
         }
     }
 

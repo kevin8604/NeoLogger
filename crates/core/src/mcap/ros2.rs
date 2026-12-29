@@ -15,6 +15,10 @@ type Attributes = BTreeMap<String, Value>;
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Definitions {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: BTreeMap<String, BTreeMap<String, Choice>>,
+    #[serde(skip)]
+    pub file: String,
     /// Canonical package/msg/Type => definition, optionally including MSG blocks.
     pub types: BTreeMap<String, String>,
     /// Derived from watched files. Never copy these into manual overrides.
@@ -24,6 +28,8 @@ pub struct Definitions {
     pub topics: BTreeMap<String, String>,
 }
 
+mod versions;
+pub use versions::{Choice, Version};
 pub struct Channel<'a> {
     pub id: u16,
     pub topic: &'a str,
@@ -105,6 +111,29 @@ impl McapBag {
             .iter()
             .find_map(|(&id, &n)| (n == slot.channel).then_some(id))
     }
+    pub fn verify_ros(&self, line: usize) -> Result<(), String> {
+        if self.payload_kind(line) != Some(McapPayloadKind::Message) {
+            return Err("不是消息记录".into());
+        }
+        self.with_record(line, |record| {
+            let payload = message_payload(record).ok_or("消息头不完整")?;
+            let id = u16::from_le_bytes([record[0], record[1]]);
+            self.decoder(id)?
+                .ok_or("缺少 .msg 定义")?
+                .run(payload, &[], None, true)
+                .map(|_| ())
+        })?
+    }
+    pub fn version_conflict(&self, ch: &Channel<'_>) -> bool {
+        let defs = self.ros2.state.read().unwrap().definitions.clone();
+        let mut layouts = [Choice::Embedded, Choice::Directory, Choice::Manual]
+            .into_iter()
+            .filter_map(|c| defs.version(ch, &c).ok().map(|v| v.layout));
+        let Some(first) = layouts.next() else {
+            return false;
+        };
+        layouts.any(|l| l != first)
+    }
     /// Preview a single physical sample, without publishing draft definitions.
     pub fn preview_ros(&self, line: usize, defs: &Definitions) -> Result<Attributes, String> {
         if self.payload_kind(line) != Some(McapPayloadKind::Message) {
@@ -114,9 +143,9 @@ impl McapBag {
             let payload = message_payload(record).ok_or("消息头不完整")?;
             let id = u16::from_le_bytes([record[0], record[1]]);
             let channel = self.ros_channel(id).ok_or("不是 ROS 2 CDR 通道")?;
-            defs.compile(&channel)?
-                .ok_or("缺少 .msg 定义")?
-                .decode(payload, &[])
+            let msg = defs.compile(&channel)?.ok_or("缺少 .msg 定义")?;
+            msg.run(payload, &[], None, true)?;
+            msg.decode_page(payload, &[], Some(&BTreeMap::new()))
         })?
     }
 }
@@ -167,34 +196,8 @@ impl Definitions {
     }
 
     fn compile(&self, ch: &Channel<'_>) -> Compiled {
-        let name = match type_name(ch.name) {
-            Ok(n) => n,
-            Err(err) => match self.topics.get(ch.topic) {
-                Some(name) => type_name(name)?,
-                None if ch.embedded.is_none() => return Ok(None),
-                None => return Err(err),
-            },
-        };
-        let explicit = self.source(&name);
-        let Some(source) = explicit.or(ch.embedded) else {
-            return Ok(None);
-        };
-        let mut b = Builder::new(self);
-        b.add(&name, source)?;
-        if explicit.is_some() {
-            if let Some(text) = ch.embedded {
-                // A recorded dependency is a fallback for a local root. A
-                // directory edit must not be hidden by the old recorded block.
-                let mut recorded = Builder::new(self);
-                recorded.dependencies(text)?;
-                for (ty, block) in recorded.blocks {
-                    if self.source(&ty).is_none() {
-                        b.blocks.entry(ty).or_insert(block);
-                    }
-                }
-            }
-        }
-        b.message(&name, 0).map(Some)
+        self.resolve(ch, self.choice(ch))
+            .map(|v| v.map(|(msg, _)| msg))
     }
 }
 
@@ -204,6 +207,7 @@ enum Shape {
     Fixed(usize),
     Sequence(Option<usize>),
 }
+#[derive(Clone)]
 enum Kind {
     Bool,
     U8,
@@ -220,11 +224,13 @@ enum Kind {
     Nested(Arc<Message>),
 }
 struct Field {
+    spec: String,
     name: String,
     kind: Kind,
     shape: Shape,
 }
-pub(super) struct Message(Vec<Field>);
+mod layout;
+pub(super) struct Message(Vec<Field>, Option<[usize; 8]>);
 
 struct Builder<'a> {
     defs: &'a Definitions,
@@ -324,13 +330,14 @@ impl<'a> Builder<'a> {
             }
             let (kind, shape) = self.field(spec, package, depth).map_err(|e| err(&e))?;
             fields.push(Field {
+                spec: spec.into(),
                 name: name.into(),
                 kind,
                 shape,
             });
         }
         self.active.remove(ty);
-        let msg = Arc::new(Message(fields));
+        let msg = Arc::new(Message::new(fields)?);
         self.compiled.insert(ty.into(), msg.clone());
         Ok(msg)
     }
@@ -403,38 +410,60 @@ impl Kind {
     }
 }
 
+pub(super) type Visitor<'a> = dyn FnMut(&str, &str, Value) -> bool + 'a;
 struct Reader<'a> {
+    visitor: Option<&'a mut Visitor<'a>>,
+    spec: String,
     bytes: &'a [u8],
     pos: usize,
     le: bool,
     values: Attributes,
     wanted: &'a [&'a str],
     steps: usize,
+    skipped: usize,
+    verify: bool,
     strings: usize,
+    pages: Option<&'a BTreeMap<String, usize>>,
 }
 impl Message {
-    pub(super) fn decode(&self, payload: &[u8], wanted: &[&str]) -> Result<Attributes, String> {
-        let le = match payload.get(..2) {
-            Some([0, 1]) => true,
-            Some([0, 0]) => false,
-            Some(tag) => {
-                return Err(format!(
-                    "不支持 CDR 表示 {:02x}{:02x}，需要 CDR1",
-                    tag[0], tag[1]
-                ))
-            }
-            None => return Err("CDR 消息缺少封装头".into()),
-        };
-        let mut reader = Reader {
-            bytes: payload.get(4..).ok_or("CDR 封装头不完整")?,
-            pos: 0,
-            le,
-            values: Attributes::new(),
-            wanted,
-            steps: 0,
-            strings: 0,
-        };
+    #[cfg(test)]
+    fn decode(self: &Arc<Self>, payload: &[u8], wanted: &[&str]) -> Result<Attributes, String> {
+        self.decode_page(payload, wanted, None)
+    }
+    pub(super) fn decode_page(
+        self: &Arc<Self>,
+        payload: &[u8],
+        wanted: &[&str],
+        pages: Option<&BTreeMap<String, usize>>,
+    ) -> Result<Attributes, String> {
+        self.run(payload, wanted, pages, false)
+    }
+    fn run(
+        self: &Arc<Self>,
+        payload: &[u8],
+        wanted: &[&str],
+        pages: Option<&BTreeMap<String, usize>>,
+        verify: bool,
+    ) -> Result<Attributes, String> {
+        let mut reader = Reader::new(payload, wanted, pages, verify)?;
+        if wanted.is_empty() || !reader.project(self)? {
+            reader.message(self, "", 0)?;
+        }
+        Self::finish(reader, payload)
+    }
+
+    pub(super) fn visit<'a>(
+        &self,
+        payload: &'a [u8],
+        visitor: &'a mut Visitor<'a>,
+    ) -> Result<(), String> {
+        let mut reader = Reader::new(payload, &[], None, false)?;
+        reader.visitor = Some(visitor);
         reader.message(self, "", 0)?;
+        Self::finish(reader, payload).map(drop)
+    }
+
+    fn finish(reader: Reader<'_>, payload: &[u8]) -> Result<Attributes, String> {
         let extra = reader.bytes.len() - reader.pos;
         // Some writers pad to a 4-byte boundary. Do not silently accept
         // unconsumed nonzero fields as padding during a definition preview.
@@ -450,15 +479,50 @@ impl Message {
     }
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(
+        payload: &'a [u8],
+        wanted: &'a [&'a str],
+        pages: Option<&'a BTreeMap<String, usize>>,
+        verify: bool,
+    ) -> Result<Self, String> {
+        let le = match payload.get(..2) {
+            Some([0, 1]) => true,
+            Some([0, 0]) => false,
+            Some(tag) => {
+                return Err(format!(
+                    "不支持 CDR 表示 {:02x}{:02x}，需要 CDR1",
+                    tag[0], tag[1]
+                ))
+            }
+            None => return Err("CDR 消息缺少封装头".into()),
+        };
+        Ok(Self {
+            bytes: payload.get(4..).ok_or("CDR 封装头不完整")?,
+            pos: 0,
+            le,
+            values: Attributes::new(),
+            visitor: None,
+            spec: String::new(),
+            wanted,
+            steps: 0,
+            skipped: 0,
+            verify,
+            strings: 0,
+            pages,
+        })
+    }
+
     fn take(&mut self, n: usize, align: usize) -> Result<&[u8], String> {
         // Offsets are relative to the end of the encapsulation header.
         let at = self.pos.next_multiple_of(align);
         let end = at.checked_add(n).ok_or("长度溢出")?;
-        let data = self
-            .bytes
-            .get(at..end)
-            .ok_or_else(|| format!("CDR 数据不足，偏移 {at} 需要 {n} 字节"))?;
+        let data = self.bytes.get(at..end).ok_or_else(|| {
+            format!(
+                "CDR 数据不足，偏移 {at} 需要 {n} 字节，剩余 {}",
+                self.bytes.len().saturating_sub(at)
+            )
+        })?;
         self.pos = end;
         Ok(data)
     }
@@ -473,6 +537,15 @@ impl Reader<'_> {
         Ok(u32::from_le_bytes(self.read()?) as usize)
     }
     fn save(&mut self, key: &str, val: Value) -> Result<(), String> {
+        if self.verify {
+            return Ok(());
+        }
+        if let Some(visit) = &mut self.visitor {
+            if !visit(key, &self.spec, val) {
+                return Err("搜索已停止".into());
+            }
+            return Ok(());
+        }
         if self.wanted.is_empty() || self.wanted.contains(&key) {
             if self.values.len() >= MAX_VALUES {
                 return Err("单条消息展开超过 16384 个值".into());
@@ -491,11 +564,39 @@ impl Reader<'_> {
             return Ok(());
         }
         for f in &msg.0 {
+            if !self.wanted.is_empty()
+                && !self.wanted.iter().any(|k| {
+                    let tail = if parent.is_empty() {
+                        Some(*k)
+                    } else {
+                        k.strip_prefix(parent).and_then(|s| s.strip_prefix('.'))
+                    };
+                    tail.and_then(|s| s.strip_prefix(&f.name))
+                        .is_some_and(|s| s.is_empty() || s.starts_with(['.', '[']))
+                })
+            {
+                self.skip_field(f, depth)
+                    .map_err(|e| format!("{} · {e}", f.name))?;
+                continue;
+            }
             let path = if parent.is_empty() {
                 f.name.clone()
             } else {
                 format!("{parent}.{}", f.name)
             };
+            if self
+                .pages
+                .is_some_and(|p| p.get(&path) == Some(&usize::MAX))
+            {
+                let start = self.pos;
+                self.skip_field(f, depth)
+                    .map_err(|e| format!("{path} · {e}"))?;
+                self.folded(&path, start)?;
+                continue;
+            }
+            if self.visitor.is_some() {
+                self.spec.clone_from(&f.spec);
+            }
             let n = match f.shape {
                 Shape::One => {
                     self.item(&f.kind, &path, depth)?;
@@ -514,58 +615,98 @@ impl Reader<'_> {
             if n == 0 {
                 continue;
             }
-            if let Some(width) = f.kind.width() {
-                let size = n.checked_mul(width).ok_or("数组长度溢出")?;
-                self.take(size, width)
-                    .map_err(|e| format!("{path} · {e}"))?;
-                let end = self.pos;
-                let start = end - size;
-                if self.wanted.is_empty() {
-                    self.pos = start;
-                    for i in 0..n.min(MAX_ELEMENTS) {
-                        self.item(&f.kind, &format!("{path}[{i}]"), depth)?;
-                    }
-                    if n > MAX_ELEMENTS {
-                        self.save(&format!("{path}.@omitted"), (n - MAX_ELEMENTS).into())?;
+            if self.verify {
+                if f.kind.width().is_some() && !matches!(f.kind, Kind::Bool) {
+                    self.skip_many(&f.kind, n, depth)
+                        .map_err(|e| format!("{path} · {e}"))?;
+                } else if matches!(f.kind, Kind::Bool) {
+                    let at = self.pos;
+                    let bytes = self.take(n, 1).map_err(|e| format!("{path} · {e}"))?;
+                    if let Some(i) = bytes.iter().position(|&v| v > 1) {
+                        return Err(format!("{path}[{i}] · 无效的布尔值，偏移 {}", at + i));
                     }
                 } else {
-                    for &key in self.wanted {
-                        if let Some(i) = key
-                            .strip_prefix(&path)
-                            .and_then(|s| s.strip_prefix('['))
-                            .and_then(|s| s.strip_suffix(']'))
-                            .and_then(|s| s.parse::<usize>().ok())
-                            .filter(|&i| i < n)
-                        {
-                            self.pos = start + i * width;
-                            self.item(&f.kind, key, depth)?;
-                        }
-                    }
-                    if n > MAX_ELEMENTS {
-                        self.save(&format!("{path}.@omitted"), (n - MAX_ELEMENTS).into())?;
+                    for i in 0..n {
+                        self.item(&f.kind, &format!("{path}[{i}]"), depth)?;
                     }
                 }
-                self.pos = end;
+                continue;
+            }
+            let (lo, hi) = if self.visitor.is_some() {
+                (0, n)
+            } else if let Some(pages) = self.pages.filter(|_| n > 256) {
+                let start = pages.get(&path).copied().unwrap_or(0).min((n - 1) / 100) * 100;
+                (start, n.min(start.saturating_add(100)))
             } else {
-                if n > MAX_ELEMENTS {
-                    return Err(format!("{path} · 非定长元素数组超过 {MAX_ELEMENTS} 项"));
-                }
-                for i in 0..n {
+                (0, n.min(MAX_ELEMENTS))
+            };
+            if self.wanted.is_empty() {
+                self.skip_many(&f.kind, lo, depth)
+                    .map_err(|e| format!("{path} · {e}"))?;
+                for i in lo..hi {
                     self.item(&f.kind, &format!("{path}[{i}]"), depth)?;
                 }
+                self.skip_many(&f.kind, n - hi, depth)
+                    .map_err(|e| format!("{path} · {e}"))?;
+            } else {
+                let mut ids = self
+                    .wanted
+                    .iter()
+                    .filter_map(|k| {
+                        k.strip_prefix(&path)?
+                            .strip_prefix('[')?
+                            .split_once(']')?
+                            .0
+                            .parse::<usize>()
+                            .ok()
+                    })
+                    .filter(|&i| i < n)
+                    .collect::<Vec<_>>();
+                ids.sort_unstable();
+                ids.dedup();
+                let mut pos = 0;
+                for i in ids {
+                    self.skip_many(&f.kind, i - pos, depth)
+                        .map_err(|e| format!("{path} · {e}"))?;
+                    self.item(&f.kind, &format!("{path}[{i}]"), depth)?;
+                    pos = i + 1;
+                }
+                self.skip_many(&f.kind, n - pos, depth)
+                    .map_err(|e| format!("{path} · {e}"))?;
+            }
+            if hi - lo < n && self.pages.is_none() {
+                self.save(&format!("{path}.@omitted"), (n - hi).into())?;
             }
         }
         Ok(())
     }
+    fn folded(&mut self, path: &str, start: usize) -> Result<(), String> {
+        use std::hash::{DefaultHasher, Hasher};
+        let mut h = DefaultHasher::new();
+        h.write(&self.bytes[start..self.pos]);
+        self.save(&format!("{path}.@folded"), h.finish().to_string().into())
+    }
     fn item(&mut self, kind: &Kind, path: &str, depth: usize) -> Result<(), String> {
         self.steps += 1;
-        if self.steps > 65536 {
+        if self.steps
+            > if self.verify || self.visitor.is_some() {
+                2_000_000
+            } else {
+                65536
+            }
+        {
             return Err("单条消息解码工作量超限".into());
         }
         use Kind::*;
         if let Nested(msg) = kind {
+            if self.pages.is_some_and(|p| p.get(path) == Some(&usize::MAX)) {
+                let start = self.pos;
+                self.skip_many(kind, 1, depth)?;
+                return self.folded(path, start);
+            }
             return self.message(msg, path, depth + 1);
         }
+        let field_offset = self.pos;
         let val = (|| {
             Ok::<Value, String>(match kind {
                 Bool => match self.read::<1>()?[0] {
@@ -602,7 +743,7 @@ impl Reader<'_> {
                 Nested(_) => unreachable!(),
             })
         })()
-        .map_err(|e| format!("{path} · {e}"))?;
+        .map_err(|e| format!("{path} · 偏移 {field_offset} · {e}"))?;
         self.save(path, val)
     }
 }
@@ -692,5 +833,130 @@ mod tests {
         ] {
             assert!(plan(text).unwrap().decode(&data, &[]).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod p0_tests {
+    use super::*;
+    fn schema(text: &str) -> Arc<Message> {
+        Definitions::default()
+            .compile(&Channel {
+                id: 1,
+                topic: "/car",
+                name: "car/Status",
+                embedded: Some(text),
+            })
+            .unwrap()
+            .unwrap()
+    }
+    #[test]
+    fn large_nested_array_pages_direct_access_and_dynamic_skip() {
+        let msg = schema(
+            "string label\nWheel[] items\nuint32 end\n====\nMSG: car/Wheel\nfloat64 rpm\nuint8 id",
+        );
+        let mut payload = vec![0, 1, 0, 0, 2, 0, 0, 0, b'x', 0, 0, 0];
+        payload.extend(100000u32.to_le_bytes());
+        for i in 0..100000u32 {
+            while payload.len() % 8 != 4 {
+                payload.push(0);
+            }
+            payload.extend((i as f64).to_le_bytes());
+            payload.push(1);
+        }
+        payload.extend([0; 3]);
+        payload.extend(99u32.to_le_bytes());
+        let mut found = false;
+        msg.visit(&payload, &mut |path, ty, value| {
+            if path == "items[99999].rpm" {
+                assert_eq!(ty, "float64");
+                assert_eq!(value, 99999.);
+                found = true;
+            }
+            true
+        })
+        .unwrap();
+        assert!(found);
+        let values = msg.decode(&payload, &["items[99999].rpm", "end"]).unwrap();
+        assert_eq!(values["items[99999].rpm"], 99999.);
+        assert_eq!(values["end"], 99);
+        let pages = BTreeMap::from([("items".to_owned(), 999)]);
+        let page = msg.decode_page(&payload, &[], Some(&pages)).unwrap();
+        assert_eq!(page.len(), 203);
+        assert_eq!(page["items[99900].rpm"], 99900.);
+        assert!(!page.contains_key("items[0].rpm"));
+        let folded = BTreeMap::from([("items".to_owned(), usize::MAX)]);
+        let page = msg.decode_page(&payload, &[], Some(&folded)).unwrap();
+        assert_eq!(page.len(), 3);
+        assert_eq!(page["end"], 99);
+        assert!(msg.decode(&payload[..payload.len() - 1], &["end"]).is_err());
+    }
+    #[test]
+    fn fixed_layout_matches_full_decode_even_with_unaligned_nested_fields() {
+        let msg=schema("uint8 prefix\nItem[5] items\nuint32 end\nMSG: car/msg/Item\nuint8 a\nfloat64 b\nuint16 c");
+        let mut bytes = vec![0, 1, 0, 0, 1];
+        for i in 0..5u8 {
+            bytes.push(i);
+            while bytes.len() % 8 != 4 {
+                bytes.push(0);
+            }
+            bytes.extend((i as f64).to_le_bytes());
+            bytes.extend(32u16.to_le_bytes());
+        }
+        while bytes.len() % 4 != 0 {
+            bytes.push(0);
+        }
+        bytes.extend(9u32.to_le_bytes());
+        let all = msg.decode(&bytes, &[]).unwrap();
+        for (path, value) in all {
+            assert_eq!(
+                msg.decode(&bytes, &[&path]).unwrap()[&path],
+                value,
+                "{path}"
+            );
+        }
+    }
+    #[test]
+    fn scoped_choices_freeze_dependencies_and_compare_layouts() {
+        let ch = Channel {
+            id: 3,
+            topic: "/car",
+            name: "car/Status",
+            embedded: Some("Item x\nMSG: car/Item\nint32 before"),
+        };
+        let mut defs = Definitions {
+            file: "A".into(),
+            ..Default::default()
+        };
+        let dir = Arc::make_mut(&mut defs.directory);
+        dir.insert("car/msg/Status".into(), "Item x".into());
+        dir.insert("car/msg/Item".into(), "int32 after".into());
+        let local = defs.version(&ch, &Choice::Directory).unwrap();
+        let embedded = defs.version(&ch, &Choice::Embedded).unwrap();
+        assert_ne!(local.fingerprint, embedded.fingerprint);
+        assert_eq!(defs.active(&ch), Choice::Embedded);
+        defs.bind(&ch, false, Choice::Directory);
+        let other = Channel { id: 4, ..ch };
+        assert_eq!(defs.choice(&other), &Choice::Directory);
+        defs.bind(&ch, true, Choice::Frozen(local.layout.join("\n")));
+        Arc::make_mut(&mut defs.directory).insert("car/msg/Item".into(), "int32 changed".into());
+        let bytes = [0, 1, 0, 0, 42, 0, 0, 0];
+        let decode = |ch: &Channel| {
+            defs.compile(ch)
+                .unwrap()
+                .unwrap()
+                .decode(&bytes, &[])
+                .unwrap()
+        };
+        assert_eq!(decode(&ch)["x.after"], 42);
+        assert_eq!(decode(&other)["x.changed"], 42);
+        let saved = serde_json::to_string(&defs).unwrap();
+        let mut loaded: Definitions = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.active(&ch), Choice::Embedded);
+        loaded.file = "A".into();
+        assert_eq!(
+            loaded.version(&ch, loaded.choice(&ch)).unwrap().fingerprint,
+            local.fingerprint
+        );
     }
 }

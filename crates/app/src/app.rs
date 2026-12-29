@@ -3,6 +3,7 @@ mod background;
 pub(crate) mod cases;
 mod chrome;
 mod definitions;
+mod diagnostics;
 mod linked;
 mod monitor;
 mod patterns;
@@ -162,6 +163,7 @@ pub struct NeoLogApp {
     browser: mcap_tree::Browser,
     browser_doc: Option<DocId>,
     ros: definitions::Library,
+    ros_diagnostics: Option<diagnostics::Window>,
     mcap_health_doc: Option<DocId>,
     mcap_topic_selected: HashMap<DocId, HashSet<String>>,
     mcap_topic_presets: Vec<config::TopicPreset>,
@@ -615,6 +617,7 @@ impl NeoLogApp {
             browser: mcap_tree::Browser::new(user.mcap_favorites),
             browser_doc: None,
             ros: definitions::Library::load(),
+            ros_diagnostics: None,
             mcap_health_doc: None,
             mcap_topic_selected: HashMap::new(),
             mcap_topic_preset_open: false,
@@ -4519,6 +4522,9 @@ impl NeoLogApp {
                         .map(|l| l.line as usize),
                 );
             }
+            if bag.ros_channels().next().is_some() && ui.small_button("解析诊断").clicked() {
+                self.ros_diagnostics = Some(diagnostics::Window::new(file));
+            }
             analysis = ui.small_button("分析工作台").clicked();
             preset = ui.small_button("Topic 预设…").clicked();
         });
@@ -5064,6 +5070,9 @@ impl NeoLogApp {
                 selected,
                 &mut self.browser.favorites,
             );
+            if out.diagnose {
+                self.start_diagnostics(doc);
+            }
             if let Some(line) = out.definition {
                 self.ros.open(&self.session, doc, Some(line));
             }
@@ -5089,6 +5098,9 @@ impl NeoLogApp {
             }
             if out.save {
                 self.save_ui_prefs();
+            }
+            if out.checkpoint {
+                self.save_session(true);
             }
             if out.messages {
                 self.snapshots.enable(doc, false);
@@ -6560,6 +6572,7 @@ impl eframe::App for NeoLogApp {
         }
         self.check_tail(ctx);
         self.ros.sync(&self.session);
+        self.diagnostics_window(ctx);
         if let Some(msg) = self.ros.dialog(ctx, &self.session) {
             self.status = msg;
         }
