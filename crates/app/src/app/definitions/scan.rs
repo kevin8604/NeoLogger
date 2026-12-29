@@ -7,11 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use xml::reader::{EventReader, XmlEvent};
 
-#[derive(Serialize, Deserialize, PartialEq)]
+// Bump when changing IDL conversion. A single file can define many types.
+const CACHE_VERSION: u32 = 2;
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct Cached {
     modified: SystemTime,
     len: u64,
-    text: String,
+    package: Option<String>,
+    blocks: BTreeMap<String, String>,
 }
 type Cache = BTreeMap<PathBuf, Cached>;
 
@@ -32,9 +35,11 @@ pub(super) struct Changes {
     pub paths: BTreeSet<PathBuf>,
 }
 
-pub(super) fn is_msg(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("msg"))
+pub(super) fn is_definition(path: &Path) -> bool {
+    is_idl(path)
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("msg"))
 }
 fn package_name(path: &Path) -> Result<String, String> {
     let text = read_msg(path)?;
@@ -75,6 +80,7 @@ fn package_name(path: &Path) -> Result<String, String> {
 struct Scan<'a> {
     ctl: &'a ScanControl,
     previous: &'a Cache,
+    live: Option<&'a Report>,
     changes: Changes,
     seen: BTreeSet<PathBuf>,
     result: Report,
@@ -152,66 +158,108 @@ impl Scan<'_> {
                         }
                         dirs.push(path);
                     }
-                    Ok(t) if t.is_file() && is_msg(&path) => files.push(path),
+                    Ok(t) if t.is_file() && is_definition(&path) => files.push(path),
                     Err(e) => self.error(&path, e),
                     _ => {}
                 }
             }
             dirs.sort();
             stack.extend(dirs.into_iter().rev().map(|d| (d, package.clone())));
-            files.sort();
+            // Keep the original .msg when the generated .idl is alongside it.
+            files.sort_by(|a, b| is_idl(a).cmp(&is_idl(b)).then_with(|| a.cmp(b)));
             for path in files {
                 if self.ctl.cancelled() {
                     return;
                 }
                 let pkg = package.as_deref().or_else(|| dir.file_name()?.to_str());
-                let Some(ty) = pkg
-                    .zip(path.file_stem().and_then(|s| s.to_str()))
-                    .and_then(|(p, n)| ros2::type_name(&format!("{p}/msg/{n}")).ok())
-                else {
-                    self.error(&path, "无法识别包名或消息类型");
-                    continue;
+                let ty = if is_idl(&path) {
+                    None
+                } else {
+                    let Some(ty) = pkg
+                        .zip(path.file_stem().and_then(|s| s.to_str()))
+                        .and_then(|(p, n)| ros2::type_name(&format!("{p}/msg/{n}")).ok())
+                    else {
+                        self.error(&path, "无法识别包名或消息类型");
+                        continue;
+                    };
+                    if self.duplicate(&ty, &path) {
+                        continue;
+                    }
+                    Some(ty)
                 };
-                if let Some(first) = self.result.sources.get(&ty) {
-                    self.result.issues.push(format!(
-                        "重复类型 {ty} · 使用 {} · 忽略 {}",
-                        first.display(),
-                        path.display()
-                    ));
-                    continue;
-                }
-                match self.read(&path) {
+                match self.read(&path, pkg, ty) {
                     Ok(data) => {
-                        self.result.sources.insert(ty, path.clone());
+                        for name in data.blocks.keys() {
+                            if !self.duplicate(name, &path) {
+                                self.result.sources.insert(name.clone(), path.clone());
+                            }
+                        }
                         self.result.files.insert(path, data);
                     }
-                    Err(err) => self.error(&path, err),
+                    Err(err) => {
+                        self.error(&path, err);
+                        // A broken IDL file may no longer even yield its type
+                        // names. Keep only live bindings, never cache the error.
+                        if let Some(old) = self.live {
+                            for (name, file) in &old.sources {
+                                if file == &path
+                                    && old.valid.contains_key(name)
+                                    && !self.duplicate(name, &path)
+                                {
+                                    self.result.sources.insert(name.clone(), path.clone());
+                                    self.result
+                                        .issues
+                                        .push(format!("{name} · 更新失败，仍使用上一次有效定义"));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    fn read(&mut self, path: &Path) -> Result<Cached, String> {
+    fn duplicate(&mut self, ty: &str, path: &Path) -> bool {
+        let Some(first) = self.result.sources.get(ty) else {
+            return false;
+        };
+        self.result.issues.push(format!(
+            "重复类型 {ty} · 使用 {} · 忽略 {}",
+            first.display(),
+            path.display()
+        ));
+        true
+    }
+
+    fn read(
+        &mut self,
+        path: &Path,
+        package: Option<&str>,
+        ty: Option<String>,
+    ) -> Result<Cached, String> {
         let meta = fs::metadata(path).map_err(|e| e.to_string())?;
         let modified = meta.modified().map_err(|e| e.to_string())?;
         let len = meta.len();
         let old = self
             .previous
             .get(path)
-            .filter(|v| v.modified == modified && v.len == len);
-        let text = if let Some(old) =
-            old.filter(|_| !self.changes.full && !self.changes.paths.contains(path))
+            .filter(|v| v.modified == modified && v.len == len && v.package.as_deref() == package);
+        if let Some(old) = old.filter(|_| !self.changes.full && !self.changes.paths.contains(path))
         {
             self.result.reused += 1;
-            old.text.clone()
-        } else {
-            self.result.reads += 1;
-            read_msg(path)?
+            return Ok(old.clone());
+        }
+        self.result.reads += 1;
+        let text = read_msg(path)?;
+        let blocks = match ty {
+            Some(ty) => BTreeMap::from([(ty, text)]),
+            None => ros2::idl::parse(&text, package)?,
         };
         Ok(Cached {
             modified,
             len,
-            text,
+            package: package.map(str::to_owned),
+            blocks,
         })
     }
 }
@@ -227,7 +275,9 @@ pub(super) fn scan(
     let cold: Cache = if previous.is_none() && !changes.full {
         fs::read(cache_path)
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|b| serde_json::from_slice::<(u32, Cache)>(&b).ok())
+            .filter(|(version, _)| *version == CACHE_VERSION)
+            .map(|(_, files)| files)
             .unwrap_or_default()
     } else {
         Cache::new()
@@ -236,6 +286,7 @@ pub(super) fn scan(
     let mut scan = Scan {
         ctl,
         previous: old,
+        live: previous,
         changes,
         seen: BTreeSet::new(),
         result: Report::default(),
@@ -256,7 +307,13 @@ pub(super) fn scan(
     }
     let mut types = BTreeMap::new();
     for (ty, path) in &result.sources {
-        types.insert(ty.clone(), result.files[path].text.clone());
+        let text = result
+            .files
+            .get(path)
+            .and_then(|f| f.blocks.get(ty))
+            .or_else(|| previous?.valid.get(ty))
+            .expect("registered definition");
+        types.insert(ty.clone(), text.clone());
     }
     let mut defs = Definitions {
         directory: Arc::new(types),
@@ -301,7 +358,7 @@ pub(super) fn scan(
     }
     result.valid = defs.directory;
     if !ctl.cancelled() && *old != result.files {
-        let save = serde_json::to_string(&result.files)
+        let save = serde_json::to_string(&(CACHE_VERSION, &result.files))
             .map_err(|e| e.to_string())
             .and_then(|json| config::save_atomic(cache_path, &json));
         if let Err(err) = save {

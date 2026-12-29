@@ -12,6 +12,7 @@ impl Panel {
         );
         ui.toggle_value(&mut self.desk.conditions, "条件");
         ui.toggle_value(&mut self.desk.navigation, "异常定位");
+        self.visual_menu(ui);
     }
     fn open_field(&mut self, ix: &Index, field: &Field, layout: &mut Layout) {
         if ix.stream(field).is_none() {

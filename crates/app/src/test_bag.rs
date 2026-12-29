@@ -89,3 +89,32 @@ pub fn ros_samples(name: &str, embedded: bool, samples: [f64; 3]) -> Session {
     }
     open(name, bytes)
 }
+
+pub fn sensor_samples(image: &[u8], cloud: &[u8]) -> Session {
+    let mut bytes = b"\x89MCAP0\r\n".to_vec();
+    let orientation = br#"{"position":{"x":1,"y":4},"orientation":{"x":0,"y":0,"z":0,"w":1}}"#;
+    for (id, name, encoding, data) in [
+        (1u16, "sensor_msgs/msg/Image", "cdr", image),
+        (2, "sensor_msgs/msg/PointCloud2", "cdr2", cloud),
+        (3, "geometry_msgs/msg/Pose", "json", orientation.as_slice()),
+    ] {
+        let mut schema = id.to_le_bytes().to_vec();
+        string(&mut schema, name);
+        string(&mut schema, "");
+        string(&mut schema, "");
+        record(&mut bytes, 3, &schema);
+        let mut channel = id.to_le_bytes().to_vec();
+        channel.extend(id.to_le_bytes());
+        string(&mut channel, &format!("/topic{id}"));
+        string(&mut channel, encoding);
+        channel.extend(0u32.to_le_bytes());
+        record(&mut bytes, 4, &channel);
+        let mut msg = id.to_le_bytes().to_vec();
+        msg.extend(1u32.to_le_bytes());
+        msg.extend(1_000_000_000u64.to_le_bytes());
+        msg.extend(1_000_000_000u64.to_le_bytes());
+        msg.extend(data);
+        record(&mut bytes, 5, &msg);
+    }
+    open("sensor-samples", bytes)
+}

@@ -1,4 +1,6 @@
 mod advanced;
+mod sensors;
+pub(super) mod visual;
 mod workbench;
 use super::*;
 use crate::annotations::delta;
@@ -335,7 +337,7 @@ impl Panel {
         if let Some(line) = key {
             if ui
                 .small_button("消息定义")
-                .on_hover_text("查看或导入 ROS 2 .msg，预览当前节点的 CDR 数据")
+                .on_hover_text("查看或导入 ROS 2 .msg / .idl，预览当前节点的 CDR 数据")
                 .clicked()
             {
                 out.definition = Some(line);
@@ -1273,6 +1275,7 @@ impl Panel {
         }
         resp.context_menu(|ui| {
             self.field_actions(ui, c, out);
+            self.visual_actions(ui, f, c);
             if ui
                 .button(if self.fields.contains(field) {
                     "移除曲线"

@@ -362,10 +362,27 @@ fn gigabyte_index_benchmark() {
 
 #[test]
 fn ros2_warm_index_preserves_schema_and_delays_decompression() {
+    for (encoding, source, tag) in [
+        ("ros2msg", "uint32 rpm", 1),
+        (
+            "ros2idl",
+            "module demo { module msg { struct Status { unsigned long rpm; }; }; };",
+            7,
+        ),
+        (
+            "ros2idl",
+            "module demo { module msg { @appendable struct Status { uint32 rpm; }; }; };",
+            9,
+        ),
+    ] {
+        check_ros_index(encoding, source, tag);
+    }
+}
+fn check_ros_index(encoding: &str, source: &str, tag: u8) {
     let files = Fixture::new();
     let mut raw = vec![];
     let mut schema = 1u16.to_le_bytes().to_vec();
-    for item in ["demo/msg/Status", "ros2msg", "uint32 rpm"] {
+    for item in ["demo/msg/Status", encoding, source] {
         push_string(&mut schema, item);
     }
     push_record(&mut raw, 3, &schema);
@@ -376,7 +393,10 @@ fn ros2_warm_index_preserves_schema_and_delays_decompression() {
     push_record(&mut raw, 4, &channel);
     let mut msg = vec![0; 22];
     msg[0] = 1;
-    msg.extend([0, 1, 0, 0]);
+    msg.extend([0, tag, 0, 0]);
+    if tag == 9 {
+        msg.extend(4u32.to_le_bytes());
+    }
     msg.extend(800u32.to_le_bytes());
     push_record(&mut raw, 5, &msg);
     let mut data = MAGIC.to_vec();
@@ -389,10 +409,7 @@ fn ros2_warm_index_preserves_schema_and_delays_decompression() {
     assert_eq!(files.open().attributes(0).unwrap()["rpm"], 800);
     let b = files.open();
     assert_eq!(b.health().index_status, "已复用本地索引");
-    assert_eq!(
-        b.ros_channels().next().unwrap().embedded,
-        Some("uint32 rpm")
-    );
+    assert_eq!(b.ros_channels().next().unwrap().embedded, Some(source));
     assert_eq!(b.health().decompressions, 0);
     assert_eq!(b.attributes(0).unwrap()["rpm"], 800);
     let mut defs = ros2::Definitions::default();

@@ -22,7 +22,7 @@ impl Kind {
     }
 }
 impl Message {
-    pub(super) fn new(fields: Vec<Field>) -> Result<Self, String> {
+    pub(super) fn new(fields: Vec<Field>, extent: Extent) -> Result<Self, String> {
         let mut sizes = [0; 8];
         for (start, size) in sizes.iter_mut().enumerate() {
             let mut at = start + usize::from(fields.is_empty());
@@ -30,18 +30,18 @@ impl Message {
                 let n = match field.shape {
                     Shape::One => 1,
                     Shape::Fixed(n) => n,
-                    Shape::Sequence(_) => return Ok(Self(fields, None)),
+                    Shape::Sequence(_) => return Ok(Self(fields, None, extent)),
                 };
                 if matches!(field.kind, Kind::Text(_))
                     || matches!(&field.kind,Kind::Nested(m) if m.1.is_none())
                 {
-                    return Ok(Self(fields, None));
+                    return Ok(Self(fields, None, extent));
                 }
                 at = field.kind.end(at, n).ok_or("消息长度溢出")?;
             }
             *size = at - start;
         }
-        Ok(Self(fields, Some(sizes)))
+        Ok(Self(fields, Some(sizes), extent))
     }
     fn locate(&self, mut at: usize, path: &str) -> Option<(usize, Kind)> {
         for field in &self.0 {
@@ -83,6 +83,9 @@ struct Projection {
 thread_local! {static LAST:RefCell<Projection>=RefCell::default();}
 impl Reader<'_> {
     pub(super) fn project(&mut self, message: &Arc<Message>) -> Result<bool, String> {
+        if self.v2() {
+            return Ok(false);
+        }
         let Some(sizes) = message.1 else {
             return Ok(false);
         };
@@ -126,7 +129,15 @@ impl Reader<'_> {
         self.skip_many(&f.kind, n, depth)
     }
     pub(super) fn skip_many(&mut self, k: &Kind, n: usize, depth: usize) -> Result<(), String> {
-        if let Some(end) = k.end(self.pos, n) {
+        if n == 0 {
+            return Ok(());
+        }
+        if self.v2() {
+            if let Some(w) = k.width() {
+                self.take(n.checked_mul(w).ok_or("数组长度溢出")?, w)?;
+                return Ok(());
+            }
+        } else if let Some(end) = k.end(self.pos, n) {
             self.take(end - self.pos, 1)?;
             return Ok(());
         }
@@ -140,10 +151,8 @@ impl Reader<'_> {
                     let len = self.len()?;
                     self.take(len, 1)?;
                 }
-                Kind::Nested(m) if m.1.is_none() => {
-                    for f in &m.0 {
-                        self.skip_field(f, depth + 1)?;
-                    }
+                Kind::Nested(m) if self.v2() || m.1.is_none() => {
+                    self.walk(m, depth + 1, |r, f| r.skip_field(f, depth + 1))?;
                 }
                 _ => return Err("消息长度溢出".into()),
             }
@@ -162,13 +171,13 @@ impl McapBag {
         self.with_record(line, |record| {
             let payload = message_payload(record).ok_or("消息头不完整")?;
             let id = u16::from_le_bytes([record[0], record[1]]);
-            let msg = self.decoder(id)?.ok_or("缺少 .msg 定义")?;
+            let msg = self.decoder(id)?.ok_or("缺少 .msg 或 .idl 定义")?;
             Reader::new(payload, &[], None, false)?.json(&msg, path, 0, &mut 200_000)
         })?
     }
 }
 impl Reader<'_> {
-    fn json(
+    pub(super) fn json(
         &mut self,
         m: &Message,
         path: &str,
@@ -179,84 +188,97 @@ impl Reader<'_> {
             return Err("消息层数超限".into());
         }
         let mut object = serde_json::Map::new();
-        if m.0.is_empty() {
-            self.take(1, 1)?;
-        }
-        for f in &m.0 {
-            let tail = if path.is_empty() {
-                ""
-            } else if let Some(t) = path
-                .strip_prefix(&f.name)
-                .filter(|t| t.is_empty() || t.starts_with(['[', '.']))
-            {
-                t
-            } else {
-                self.skip_field(f, depth)?;
-                continue;
-            };
-            let n = match f.shape {
-                Shape::One => None,
-                Shape::Fixed(n) => Some(n),
-                Shape::Sequence(max) => {
-                    let n = self.len()?;
-                    if max.is_some_and(|v| n > v) {
-                        return Err("数组长度超过定义上限".into());
-                    }
-                    Some(n)
-                }
-            };
-            let mut item = |r: &mut Self, sub: &str| -> Result<Value, String> {
-                *budget = budget
-                    .checked_sub(1)
-                    .ok_or("结构体超过 20 万项，请复制当前页")?;
-                if let Kind::Nested(inner) = &f.kind {
-                    return r.json(
-                        inner,
-                        sub.strip_prefix('.').unwrap_or(sub),
-                        depth + 1,
-                        budget,
-                    );
-                }
-                if !sub.is_empty() {
-                    return Err("字段路径不存在".into());
-                }
-                r.steps = 0;
-                r.item(&f.kind, &f.name, depth)?;
-                r.values
-                    .remove(&f.name)
-                    .ok_or_else(|| "读取属性失败".into())
-            };
-            let value = if let Some(n) = n {
-                if tail.is_empty() {
-                    let mut array = Vec::new();
-                    for _ in 0..n {
-                        array.push(item(self, "")?);
-                    }
-                    Value::Array(array)
+        let mut selected = None;
+        self.walk(m, depth, |r, f| {
+            if let Some(value) = r.json_field(f, path, depth, budget)? {
+                if path.is_empty() {
+                    object.insert(f.name.clone(), value);
                 } else {
-                    let (index, sub) = tail
-                        .strip_prefix('[')
-                        .and_then(|v| v.split_once(']'))
-                        .ok_or("缺少数组下标")?;
-                    let index = index
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|&i| i < n)
-                        .ok_or("下标越界")?;
-                    self.skip_many(&f.kind, index, depth)?;
-                    item(self, sub)?
+                    selected = Some(value);
                 }
-            } else {
-                item(self, tail)?
-            };
-            if !path.is_empty() {
-                return Ok(value);
             }
-            object.insert(f.name.clone(), value);
-        }
+            Ok(())
+        })?;
         if !path.is_empty() {
-            return Err("字段路径不存在".into());
+            return selected.ok_or_else(|| "字段路径不存在".into());
         }
         Ok(Value::Object(object))
+    }
+    fn json_field(
+        &mut self,
+        f: &Field,
+        path: &str,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Result<Option<Value>, String> {
+        let tail = if path.is_empty() {
+            ""
+        } else if let Some(t) = path
+            .strip_prefix(&f.name)
+            .filter(|t| t.is_empty() || t.starts_with(['[', '.']))
+        {
+            t
+        } else {
+            self.skip_field(f, depth)?;
+            return Ok(None);
+        };
+        let n = match f.shape {
+            Shape::One => None,
+            Shape::Fixed(n) => Some(n),
+            Shape::Sequence(max) => {
+                let n = self.len()?;
+                if max.is_some_and(|v| n > v) {
+                    return Err("数组长度超过定义上限".into());
+                }
+                Some(n)
+            }
+        };
+        let mut item = |r: &mut Self, sub: &str| -> Result<Value, String> {
+            *budget = budget
+                .checked_sub(1)
+                .ok_or("结构体超过 20 万项，请复制当前页")?;
+            if let Kind::Nested(inner) = &f.kind {
+                return r.json(
+                    inner,
+                    sub.strip_prefix('.').unwrap_or(sub),
+                    depth + 1,
+                    budget,
+                );
+            }
+            if !sub.is_empty() {
+                return Err("字段路径不存在".into());
+            }
+            r.steps = 0;
+            r.item(&f.kind, &f.name, depth)?;
+            r.values
+                .remove(&f.name)
+                .ok_or_else(|| "读取属性失败".into())
+        };
+        let value = if let Some(n) = n {
+            if tail.is_empty() {
+                let mut array = Vec::new();
+                for _ in 0..n {
+                    array.push(item(self, "")?);
+                }
+                Value::Array(array)
+            } else {
+                let (index, sub) = tail
+                    .strip_prefix('[')
+                    .and_then(|v| v.split_once(']'))
+                    .ok_or("缺少数组下标")?;
+                let index = index
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&i| i < n)
+                    .ok_or("下标越界")?;
+                self.skip_many(&f.kind, index, depth)?;
+                let result = item(self, sub)?;
+                self.skip_many(&f.kind, n - index - 1, depth)?;
+                result
+            }
+        } else {
+            item(self, tail)?
+        };
+        Ok(Some(value))
     }
 }

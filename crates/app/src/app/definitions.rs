@@ -42,6 +42,11 @@ fn read_msg(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("无法读取 {} · {e}", path.display()))
 }
 
+fn is_idl(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("idl"))
+}
+
 fn type_from_path(path: &Path, default_package: Option<&str>) -> Option<String> {
     let parent = path.parent()?;
     let package = if parent.ends_with("msg") {
@@ -104,21 +109,62 @@ impl Editor {
         self.job = None;
         self.pending = None;
     }
-    fn append_dependency(&mut self, path: &Path) -> Result<(), String> {
-        let ty = type_from_path(path, self.name.split('/').next())
-            .ok_or("请先填写消息类型，或从 包名/msg/类型.msg 导入依赖")?;
+    fn import(&mut self, path: &Path) -> Result<(), String> {
         let source = read_msg(path)?;
-        if self.source.len() + source.len() + ty.len() + 20 > ros2::MAX_SOURCE {
+        let mut inferred = type_from_path(path, None);
+        if is_idl(path) {
+            let package = self
+                .name
+                .split_once('/')
+                .or_else(|| inferred.as_deref()?.split_once('/'))
+                .map(|(pkg, _)| pkg);
+            let blocks = ros2::idl::parse(&source, package)?;
+            if !self.name.is_empty() && !blocks.contains_key(&ros2::type_name(&self.name)?) {
+                return Err(format!("IDL 未声明 {}", self.name));
+            }
+            if self.name.is_empty() {
+                let stem = path.file_stem().and_then(|s| s.to_str());
+                let mut matches = blocks
+                    .keys()
+                    .filter(|ty| blocks.len() == 1 || ty.rsplit('/').next() == stem);
+                inferred = matches.next().cloned().filter(|_| matches.next().is_none());
+            }
+        }
+        if self.name.is_empty() {
+            self.name = inferred.unwrap_or_default();
+        }
+        self.source = source;
+        self.dirty = true;
+        Ok(())
+    }
+    fn append_dependency(&mut self, path: &Path) -> Result<(), String> {
+        let source = read_msg(path)?;
+        let inferred = type_from_path(path, self.name.split('/').next());
+        let mut blocks = String::new();
+        if is_idl(path) {
+            let package = inferred.as_deref().and_then(|ty| ty.split('/').next());
+            for (ty, body) in ros2::idl::parse(&source, package)? {
+                blocks.push_str(&format!("\n========\nMSG: {ty}\n{body}"));
+            }
+        } else {
+            let ty = inferred.ok_or("请先填写消息类型，或从 包名/msg/类型.msg 导入依赖")?;
+            blocks.push_str(&format!("\n========\nMSG: {ty}\n{source}\n"));
+        }
+        // An editable .msg bundle can combine dependencies of both formats.
+        let normalized = ros2::idl::normalize(&self.name, &self.source)?;
+        if normalized.as_deref().unwrap_or(&self.source).len() + blocks.len() > ros2::MAX_SOURCE {
             return Err("含依赖的定义超过 1 MiB".into());
         }
-        self.source
-            .push_str(&format!("\n========\nMSG: {ty}\n{source}\n"));
+        if let Some(text) = normalized {
+            self.source = text;
+        }
+        self.source.push_str(&blocks);
         Ok(())
     }
     fn draft(&self, saved: &Definitions, ch: &ros2::Channel) -> Result<Definitions, String> {
         let name = ros2::type_name(&self.name)?;
         if self.source.trim().is_empty() {
-            return Err("请导入或粘贴 .msg 定义".into());
+            return Err("请导入或粘贴 .msg 或 .idl 定义".into());
         }
         let mut draft = saved.clone();
         if ros2::type_name(ch.name).is_err() {
@@ -374,33 +420,26 @@ impl Library {
                     if ui.button("消息目录…").clicked() {
                         self.dirs.open = true;
                     }
-                    if ui.button("导入 .msg").clicked() {
+                    if ui.button("导入 .msg / .idl").clicked() {
                         if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("ROS 2", &["msg"])
+                            .add_filter("ROS 2", &["msg", "idl"])
                             .pick_file()
                         {
                             e.invalidate();
-                            match read_msg(&path) {
-                                Ok(text) => {
-                                    e.source = text;
-                                    e.dirty = true;
-                                    if e.name.is_empty() {
-                                        if let Some(name) = type_from_path(&path, None) {
-                                            e.name = name;
-                                        }
-                                    }
-                                }
-                                Err(err) => e.error = Some(err),
+                            if let Err(err) = e.import(&path) {
+                                e.error = Some(err);
                             }
                         }
                     }
                     if ui
                         .button("添加依赖…")
-                        .on_hover_text("从 包名/msg/类型.msg 推断依赖名，可编辑 MSG: 行修正")
+                        .on_hover_text(
+                            "从 .msg 路径或 .idl 声明推断依赖名，合并为可编辑的 MSG: 定义",
+                        )
                         .clicked()
                     {
                         if let Some(paths) = rfd::FileDialog::new()
-                            .add_filter("ROS 2", &["msg"])
+                            .add_filter("ROS 2", &["msg", "idl"])
                             .pick_files()
                         {
                             e.invalidate();
@@ -436,7 +475,9 @@ impl Library {
                                     .code_editor()
                                     .desired_width(f32::INFINITY)
                                     .desired_rows(10)
-                                    .hint_text("粘贴 .msg 定义，例如\nfloat64 speed\nbool enabled"),
+                                    .hint_text(
+                                        "粘贴 .msg 或 .idl 定义，例如\nfloat64 speed\nbool enabled",
+                                    ),
                             )
                             .changed()
                         {

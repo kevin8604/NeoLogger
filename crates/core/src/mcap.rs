@@ -1915,7 +1915,10 @@ fn parse_schema(data: &[u8]) -> Option<(u16, SchemaRec)> {
     let id = take_u16(&mut rest)?;
     let name = take_string(&mut rest)?;
     let encoding = take_string(&mut rest)?;
-    let definition = if encoding.eq_ignore_ascii_case("ros2msg") {
+    let definition = if matches!(
+        encoding.to_ascii_lowercase().as_str(),
+        "ros2msg" | "ros2idl" | "idl"
+    ) {
         take_u32(&mut rest).and_then(|len| {
             let len = len as usize;
             if len == 0 || len > ros2::MAX_SOURCE {

@@ -19,7 +19,7 @@ impl Pending {
             } else {
                 let mut relevant = false;
                 for path in event.paths {
-                    if scan::is_msg(&path) || path.ends_with("package.xml") {
+                    if scan::is_definition(&path) || path.ends_with("package.xml") {
                         relevant = true;
                         if self.changes.paths.len() < 256 {
                             self.changes.paths.insert(path);
@@ -235,7 +235,7 @@ impl Directories {
                     }
                     if ui
                         .add_enabled(!roots.is_empty(), egui::Button::new("重新扫描"))
-                        .on_hover_text("忽略文件缓存，重新读取所有 .msg")
+                        .on_hover_text("忽略文件缓存，重新读取所有 .msg 和 .idl")
                         .clicked()
                     {
                         self.schedule(true);
@@ -283,7 +283,7 @@ impl Directories {
                 }
                 ui.separator();
                 let Some(r) = &self.report else {
-                    ui.label("选择工作区、包或 msg 文件夹，自动查找子目录中的 .msg 和跨包依赖。");
+                    ui.label("选择工作区、包或 msg 文件夹，自动查找 .msg、.idl 和跨包依赖。");
                     return;
                 };
                 ui.horizontal_wrapped(|ui| {

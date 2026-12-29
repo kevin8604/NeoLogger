@@ -146,9 +146,9 @@ impl Definitions {
         if matches!(choice, Choice::Directory | Choice::Manual) {
             if let Some(text) = ch.embedded {
                 let mut recorded = Builder::new(self);
-                if recorded.dependencies(text).is_ok() {
+                if recorded.add(&name, text).is_ok() {
                     for (ty, block) in recorded.blocks {
-                        if self.source(&ty).is_none() {
+                        if ty != name && self.source(&ty).is_none() {
                             b.blocks.entry(ty).or_insert(block);
                         }
                     }
@@ -167,12 +167,37 @@ impl Definitions {
             .to_string();
         let (_, b) = self.resolve(ch, choice)?.ok_or("缺少定义")?;
         let mut layout = vec![];
+        // Compare resolved types, so local .msg names and fully scoped IDL
+        // references to the same structure also freeze to the same layout.
+        let names: HashMap<_, _> = b
+            .compiled
+            .iter()
+            .map(|(ty, msg)| (Arc::as_ptr(msg), ty))
+            .collect();
         for ty in std::iter::once(&name).chain(b.compiled.keys().filter(|t| *t != &name)) {
             if ty != &name {
                 layout.push(format!("MSG: {ty}"));
             }
-            for f in &b.compiled[ty].0 {
-                layout.push(format!("{} {}", f.spec, f.name));
+            let message = &b.compiled[ty];
+            match message.2 {
+                Extent::Appendable => layout.push("#@appendable".into()),
+                Extent::Mutable => layout.push("#@mutable".into()),
+                Extent::Final => {}
+            }
+            let mut next_id = 0;
+            for f in &message.0 {
+                let mut line = match &f.kind {
+                    Kind::Nested(child) => {
+                        let suffix = f.spec.find('[').map_or("", |i| &f.spec[i..]);
+                        format!("{}{suffix} {}", names[&Arc::as_ptr(child)], f.name)
+                    }
+                    _ => format!("{} {}", f.spec, f.name),
+                };
+                if f.id != next_id {
+                    line.push_str(&format!(" #@id({})", f.id));
+                }
+                next_id = f.id + 1;
+                layout.push(line);
             }
         }
         let mut hash = 0xcbf29ce484222325u64;
@@ -194,7 +219,7 @@ impl McapBag {
         let defs = &state.definitions;
         let active = defs.active(&ch);
         if active == Choice::Auto {
-            return Err("缺少 .msg 定义".into());
+            return Err("缺少 .msg 或 .idl 定义".into());
         }
         let v = defs.version(&ch, &active)?;
         Ok(format!("{} · {}", active.label(), v.fingerprint))

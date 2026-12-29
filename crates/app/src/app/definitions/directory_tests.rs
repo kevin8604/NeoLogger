@@ -248,3 +248,128 @@ fn invalid_live_edit_preserves_last_good_dependency_until_repaired() {
     assert!(next.issues.iter().any(|s| s.contains("上一次有效")));
     assert_eq!(next.sources["demo/msg/Status"], main);
 }
+
+#[test]
+fn idl_directory_discovers_bundles_across_packages_and_versions_cache() {
+    let f = Fixture::new();
+    let bundle = f.put(
+        "src/misc/types.IDL",
+        r#"
+        module motors { module msg {
+            struct Drive { double speed; };
+            struct Info { unsigned long serial; };
+        }; };
+    "#,
+    );
+    f.put("src/demo/msg/Status.msg", "motors/Drive drive\nbool ready");
+    f.put(
+        "src/demo/msg/Device.idl",
+        "struct Device { Status status; motors::msg::Info info; };",
+    );
+    f.put(
+        "src/demo/msg/Broken.idl",
+        "struct Broken { Unknown unknown; };",
+    );
+    let r = f.scan(&["src"]);
+    assert_eq!(r.valid.len(), 4, "{:?}", r.issues);
+    assert_eq!(r.sources["motors/msg/Drive"], bundle);
+    assert_eq!(r.sources["motors/msg/Info"], bundle);
+    assert!(r.valid.contains_key("demo/msg/Device"));
+    assert!(r.issues.iter().any(|s| s.contains("demo/msg/Unknown")));
+    let warm = f.scan(&["src"]);
+    assert_eq!(warm.reads, 0);
+    assert_eq!(warm.reused, 4);
+    assert_eq!(r.valid, warm.valid);
+    let path = f.0.join("cache.json");
+    let mut cache: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    cache[0] = 0.into();
+    fs::write(path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    assert_eq!(f.scan(&["src"]).reads, 4);
+    f.put(
+        "src/demo/package.xml",
+        "<package><name>renamed</name></package>",
+    );
+    let renamed = f.scan(&["src"]);
+    assert!(renamed.valid.contains_key("renamed/msg/Device"));
+    assert!(!renamed.valid.contains_key("demo/msg/Device"));
+    f.put(
+        "src/demo/msg/Status.idl",
+        "struct Status { long generated; };",
+    );
+    let duplicate = f.scan(&["src"]);
+    assert_eq!(
+        duplicate.valid["renamed/msg/Status"],
+        "motors/Drive drive\nbool ready"
+    );
+    assert!(duplicate
+        .issues
+        .iter()
+        .any(|s| s.contains("重复类型 renamed/msg/Status")));
+}
+
+#[test]
+fn idl_watcher_keeps_valid_layout_on_parse_error_then_recovers() {
+    let f = Fixture::new();
+    let s = crate::test_bag::ros2("idl-watcher", false);
+    let b = s.doc(0).unwrap().bag().unwrap();
+    f.put(
+        "src/demo/msg/Status.idl",
+        "struct Status { Drive drive; boolean ready; };",
+    );
+    let dep = f.put("src/demo/msg/Drive.idl", "struct Drive { double speed; };");
+    let mut lib = Library::load_from(f.0.join("ros2-messages.json"));
+    let mut defs = Definitions::default();
+    defs.topics
+        .insert("/motor/state".into(), "demo/msg/Status".into());
+    lib.publish(&s, defs).unwrap();
+    lib.dirs.configure(vec![f.0.join("src")]).unwrap();
+    until(&mut lib, &s, |l| l.saved.directory.len() == 2);
+    let revision = b.definition_revision();
+    fs::write(&dep, "struct Drive {").unwrap();
+    until(&mut lib, &s, |l| {
+        l.dirs
+            .report
+            .as_ref()
+            .is_some_and(|r| r.issues.iter().any(|e| e.contains("上一次有效")))
+    });
+    assert_eq!(b.definition_revision(), revision);
+    assert_eq!(b.attributes(0).unwrap()["drive.speed"], 12.5);
+    fs::write(&dep, "struct Drive { double measured; };").unwrap();
+    until(&mut lib, &s, |_| b.definition_revision() > revision);
+    assert_eq!(b.attributes(0).unwrap()["drive.measured"], 12.5);
+    fs::remove_file(dep).unwrap();
+    until(&mut lib, &s, |l| l.saved.directory.is_empty());
+}
+
+#[test]
+fn idl_editor_imports_and_pastes_mixed_dependencies() {
+    let f = Fixture::new();
+    let s = crate::test_bag::ros2("idl-manual", false);
+    let b = s.doc(0).unwrap().bag().unwrap();
+    let ch = b.ros_channels().next().unwrap();
+    let mut lib = Library::load_from(f.0.join("ros2-messages.json"));
+    lib.open(&s, 0, Some(0));
+    let e = lib.editor.as_mut().unwrap();
+    let root = f.put("Status.idl","module demo { module msg { struct Status { motors::msg::Drive drive; boolean ready; }; }; };");
+    e.import(&root).unwrap();
+    assert_eq!(e.name, "demo/msg/Status");
+    let raw = e.source.clone();
+    let dep = f.put("motors/msg/Drive.msg", "float64 rpm");
+    e.append_dependency(&dep).unwrap();
+    let draft = e.draft(&lib.saved, &ch).unwrap();
+    assert_eq!(b.preview_ros(0, &draft).unwrap()["drive.rpm"], 12.5);
+    e.source = "motors/Drive drive\nbool ready".into();
+    let idl = f.put(
+        "bundle.idl",
+        "module motors { module msg { struct Drive { double speed; }; }; };",
+    );
+    e.append_dependency(&idl).unwrap();
+    let draft = e.draft(&lib.saved, &ch).unwrap();
+    assert_eq!(b.preview_ros(0, &draft).unwrap()["drive.speed"], 12.5);
+    e.source = raw;
+    let mut defs = e.draft(&lib.saved, &ch).unwrap();
+    defs.types
+        .insert("motors/msg/Drive".into(), read_msg(&idl).unwrap());
+    assert_eq!(b.preview_ros(0, &defs).unwrap()["drive.speed"], 12.5);
+    assert!(e.import(&idl).is_err());
+}

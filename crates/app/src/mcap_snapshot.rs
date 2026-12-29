@@ -104,6 +104,7 @@ impl<K: PartialEq, T: Send + 'static> Cache<K, T> {
 type DetailSeries = ((i64, i64), Arc<Vec<chart::PlotSeries>>);
 #[derive(Default)]
 struct Data {
+    visuals: ui::visual::Runtime,
     desk: DeskCache,
     copy: Option<Job<Result<String, String>>>,
     copy_error: Option<String>,
@@ -135,6 +136,7 @@ struct TableOrder {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Panel {
+    visuals: ui::visual::Options,
     desk: Desk,
     clock: McapClock,
     #[serde(skip)]
@@ -522,6 +524,7 @@ impl Panel {
         let selected = self.row;
         self.paint(ui, &f, favorites, layout, out);
         self.workbench(ui, &f, ix.clone(), layout, out);
+        self.visual_windows(ui, &f, ix.clone());
         if selected != self.row
             || self.data.history.key.as_deref().unwrap_or_default() != self.fields
             || self.data.snapshot.key.as_ref().is_some_and(|k| {

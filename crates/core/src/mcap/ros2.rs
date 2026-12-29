@@ -53,6 +53,11 @@ impl Decoders {
         self.state.get_mut().unwrap().channels.clear();
     }
 }
+pub(super) fn cdr_encoding(s: &str) -> bool {
+    ["cdr", "cdr2", "xcdr2"]
+        .iter()
+        .any(|name| s.eq_ignore_ascii_case(name))
+}
 impl McapBag {
     pub fn is_cdr(&self, i: usize) -> bool {
         self.slots.get(i).is_some_and(|slot| {
@@ -60,12 +65,12 @@ impl McapBag {
                 .schema
                 .split('/')
                 .next()
-                .is_some_and(|s| s.eq_ignore_ascii_case("cdr"))
+                .is_some_and(cdr_encoding)
         })
     }
     fn ros_channel(&self, id: u16) -> Option<Channel<'_>> {
         let ch = self.schema_channels.get(&id)?;
-        if !ch.encoding.eq_ignore_ascii_case("cdr") {
+        if !cdr_encoding(&ch.encoding) {
             return None;
         }
         let s = self.schemas.get(&ch.schema_id);
@@ -119,7 +124,7 @@ impl McapBag {
             let payload = message_payload(record).ok_or("消息头不完整")?;
             let id = u16::from_le_bytes([record[0], record[1]]);
             self.decoder(id)?
-                .ok_or("缺少 .msg 定义")?
+                .ok_or("缺少 .msg 或 .idl 定义")?
                 .run(payload, &[], None, true)
                 .map(|_| ())
         })?
@@ -143,7 +148,7 @@ impl McapBag {
             let payload = message_payload(record).ok_or("消息头不完整")?;
             let id = u16::from_le_bytes([record[0], record[1]]);
             let channel = self.ros_channel(id).ok_or("不是 ROS 2 CDR 通道")?;
-            let msg = defs.compile(&channel)?.ok_or("缺少 .msg 定义")?;
+            let msg = defs.compile(&channel)?.ok_or("缺少 .msg 或 .idl 定义")?;
             msg.run(payload, &[], None, true)?;
             msg.decode_page(payload, &[], Some(&BTreeMap::new()))
         })?
@@ -175,6 +180,13 @@ fn builtin(ty: &str) -> Option<&'static str> {
             "float64 x\nfloat64 y\nfloat64 z"
         }
         "geometry_msgs/msg/Quaternion" => "float64 x\nfloat64 y\nfloat64 z\nfloat64 w",
+        "geometry_msgs/msg/PoseStamped" => "std_msgs/Header header\nPose pose",
+        "geometry_msgs/msg/PointStamped" => "std_msgs/Header header\nPoint point",
+        "geometry_msgs/msg/TransformStamped" => "std_msgs/Header header\nstring child_frame_id\nTransform transform",
+        "geometry_msgs/msg/PoseWithCovariance" => "Pose pose\nfloat64[36] covariance",
+        "geometry_msgs/msg/TwistWithCovariance" => "Twist twist\nfloat64[36] covariance",
+        "nav_msgs/msg/Odometry" => "std_msgs/Header header\nstring child_frame_id\ngeometry_msgs/PoseWithCovariance pose\ngeometry_msgs/TwistWithCovariance twist",
+        "sensor_msgs/msg/Imu" => "std_msgs/Header header\ngeometry_msgs/Quaternion orientation\nfloat64[9] orientation_covariance\ngeometry_msgs/Vector3 angular_velocity\nfloat64[9] angular_velocity_covariance\ngeometry_msgs/Vector3 linear_acceleration\nfloat64[9] linear_acceleration_covariance",
         "geometry_msgs/msg/Pose" => "Point position\nQuaternion orientation",
         "geometry_msgs/msg/Twist" => "Vector3 linear\nVector3 angular",
         "geometry_msgs/msg/Transform" => "Vector3 translation\nQuaternion rotation",
@@ -196,8 +208,15 @@ impl Definitions {
     }
 
     fn compile(&self, ch: &Channel<'_>) -> Compiled {
-        self.resolve(ch, self.choice(ch))
-            .map(|v| v.map(|(msg, _)| msg))
+        if let Some((msg, _)) = self.resolve(ch, self.choice(ch))? {
+            return Ok(Some(msg));
+        }
+        if let Ok(name) = type_name(ch.name) {
+            if builtin(&name).is_some() {
+                return Builder::new(self).message(&name, 0).map(Some);
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -224,17 +243,26 @@ enum Kind {
     Nested(Arc<Message>),
 }
 struct Field {
+    id: u32,
     spec: String,
     name: String,
     kind: Kind,
     shape: Shape,
 }
+pub mod idl;
 mod layout;
-pub(super) struct Message(Vec<Field>, Option<[usize; 8]>);
+mod xcdr;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Extent {
+    Final,
+    Appendable,
+    Mutable,
+}
+pub(super) struct Message(Vec<Field>, Option<[usize; 8]>, Extent);
 
 struct Builder<'a> {
     defs: &'a Definitions,
-    blocks: BTreeMap<String, &'a str>,
+    blocks: BTreeMap<String, String>,
     active: BTreeSet<String>,
     compiled: BTreeMap<String, Arc<Message>>,
     count: usize,
@@ -249,26 +277,30 @@ impl<'a> Builder<'a> {
             count: 0,
         }
     }
-    fn add(&mut self, name: &str, source: &'a str) -> Result<(), String> {
+    fn add(&mut self, name: &str, source: &str) -> Result<(), String> {
         if source.len() > MAX_SOURCE {
             return Err("单个消息定义超过 1 MiB".into());
         }
+        let converted = idl::normalize(name, source)?;
+        let source = converted.as_deref().unwrap_or(source);
         let end = source
             .split_inclusive('\n')
             .take_while(|line| !line.trim_start().starts_with("MSG:"))
             .map(str::len)
             .sum::<usize>();
-        self.blocks.insert(name.to_owned(), &source[..end]);
+        self.blocks.insert(name.to_owned(), source[..end].into());
         self.dependencies(source)
     }
-    fn dependencies(&mut self, source: &'a str) -> Result<(), String> {
+    fn dependencies(&mut self, source: &str) -> Result<(), String> {
         let mut dep = None;
         let mut start = 0;
         let mut offset = 0;
         for line in source.split_inclusive('\n') {
             if let Some(ty) = line.trim().strip_prefix("MSG:") {
                 if let Some(name) = dep.take() {
-                    self.blocks.entry(name).or_insert(&source[start..offset]);
+                    self.blocks
+                        .entry(name)
+                        .or_insert_with(|| source[start..offset].to_owned());
                 }
                 dep = Some(type_name(ty)?);
                 start = offset + line.len();
@@ -276,7 +308,9 @@ impl<'a> Builder<'a> {
             offset += line.len();
         }
         if let Some(name) = dep {
-            self.blocks.entry(name).or_insert(&source[start..]);
+            self.blocks
+                .entry(name)
+                .or_insert_with(|| source[start..].to_owned());
         }
         Ok(())
     }
@@ -297,15 +331,23 @@ impl<'a> Builder<'a> {
         }
         let text = self
             .blocks
-            .get(ty)
-            .copied()
-            .or_else(|| builtin(ty))
-            .ok_or_else(|| format!("缺少依赖 {ty}，请导入对应 .msg"))?;
+            .remove(ty)
+            .or_else(|| builtin(ty).map(str::to_owned))
+            .ok_or_else(|| format!("缺少依赖 {ty}，请导入对应 .msg 或 .idl"))?;
         let package = ty.split('/').next().unwrap();
         let mut fields = vec![];
         let mut names = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        let mut next_id = 0;
+        let mut extent = Extent::Final;
         for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
-            let line = line.split('#').next().unwrap().trim();
+            let (line, annotation) = line.split_once('#').unwrap_or((line, ""));
+            let line = line.trim();
+            match annotation.trim() {
+                "@appendable" => extent = Extent::Appendable,
+                "@mutable" => extent = Extent::Mutable,
+                _ => {}
+            }
             if line.is_empty() || line.bytes().all(|c| c == b'=') {
                 continue;
             }
@@ -329,7 +371,21 @@ impl<'a> Builder<'a> {
                 return Err(err("消息字段数量超限"));
             }
             let (kind, shape) = self.field(spec, package, depth).map_err(|e| err(&e))?;
+            let id = if let Some(value) = annotation
+                .trim()
+                .strip_prefix("@id(")
+                .and_then(|v| v.strip_suffix(')'))
+            {
+                value.parse::<u32>().map_err(|_| err("成员编号无效"))?
+            } else {
+                next_id
+            };
+            if id > 0x0fff_ffff || !ids.insert(id) {
+                return Err(err("成员编号重复或超限"));
+            }
+            next_id = id + 1;
             fields.push(Field {
+                id,
                 spec: spec.into(),
                 name: name.into(),
                 kind,
@@ -337,7 +393,7 @@ impl<'a> Builder<'a> {
             });
         }
         self.active.remove(ty);
-        let msg = Arc::new(Message::new(fields)?);
+        let msg = Arc::new(Message::new(fields, extent)?);
         self.compiled.insert(ty.into(), msg.clone());
         Ok(msg)
     }
@@ -383,6 +439,7 @@ impl<'a> Builder<'a> {
                 let nested = if s == "Header"
                     && self.defs.source(&format!("{pkg}/msg/Header")).is_none()
                     && !self.blocks.contains_key(&format!("{pkg}/msg/Header"))
+                    && !self.compiled.contains_key(&format!("{pkg}/msg/Header"))
                 {
                     "std_msgs/msg/Header".into()
                 } else if s.contains('/') {
@@ -417,6 +474,7 @@ struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
     le: bool,
+    representation: u8,
     values: Attributes,
     wanted: &'a [&'a str],
     steps: usize,
@@ -486,21 +544,20 @@ impl<'a> Reader<'a> {
         pages: Option<&'a BTreeMap<String, usize>>,
         verify: bool,
     ) -> Result<Self, String> {
-        let le = match payload.get(..2) {
-            Some([0, 1]) => true,
-            Some([0, 0]) => false,
-            Some(tag) => {
-                return Err(format!(
-                    "不支持 CDR 表示 {:02x}{:02x}，需要 CDR1",
-                    tag[0], tag[1]
-                ))
-            }
+        let representation = match payload.get(..2) {
+            Some([0, id @ (0 | 1 | 6..=11)]) => *id,
+            Some([0, id @ (16 | 17)]) => id - 10,
+            Some([0, id @ (20 | 21)]) => id - 12,
+            Some([0, id @ (18 | 19)]) => id - 8,
+            Some(tag) => return Err(format!("不支持 CDR 表示 {:02x}{:02x}", tag[0], tag[1])),
             None => return Err("CDR 消息缺少封装头".into()),
         };
+        let le = representation & 1 != 0;
         Ok(Self {
             bytes: payload.get(4..).ok_or("CDR 封装头不完整")?,
             pos: 0,
             le,
+            representation,
             values: Attributes::new(),
             visitor: None,
             spec: String::new(),
@@ -515,7 +572,9 @@ impl<'a> Reader<'a> {
 
     fn take(&mut self, n: usize, align: usize) -> Result<&[u8], String> {
         // Offsets are relative to the end of the encapsulation header.
-        let at = self.pos.next_multiple_of(align);
+        let at = self
+            .pos
+            .next_multiple_of(if self.v2() { align.min(4) } else { align });
         let end = at.checked_add(n).ok_or("长度溢出")?;
         let data = self.bytes.get(at..end).ok_or_else(|| {
             format!(
@@ -558,125 +617,121 @@ impl<'a> Reader<'a> {
         if depth >= MAX_DEPTH {
             return Err("嵌套层数超限".into());
         }
-        // ROS 2 serializes an otherwise empty structure with a dummy octet.
-        if msg.0.is_empty() {
-            self.take(1, 1)?;
+        self.walk(msg, depth, |r, field| r.read_field(field, parent, depth))
+    }
+    fn read_field(&mut self, f: &Field, parent: &str, depth: usize) -> Result<(), String> {
+        if !self.wanted.is_empty()
+            && !self.wanted.iter().any(|k| {
+                let tail = if parent.is_empty() {
+                    Some(*k)
+                } else {
+                    k.strip_prefix(parent).and_then(|s| s.strip_prefix('.'))
+                };
+                tail.and_then(|s| s.strip_prefix(&f.name))
+                    .is_some_and(|s| s.is_empty() || s.starts_with(['.', '[']))
+            })
+        {
+            self.skip_field(f, depth)
+                .map_err(|e| format!("{} · {e}", f.name))?;
             return Ok(());
         }
-        for f in &msg.0 {
-            if !self.wanted.is_empty()
-                && !self.wanted.iter().any(|k| {
-                    let tail = if parent.is_empty() {
-                        Some(*k)
-                    } else {
-                        k.strip_prefix(parent).and_then(|s| s.strip_prefix('.'))
-                    };
-                    tail.and_then(|s| s.strip_prefix(&f.name))
-                        .is_some_and(|s| s.is_empty() || s.starts_with(['.', '[']))
+        let path = if parent.is_empty() {
+            f.name.clone()
+        } else {
+            format!("{parent}.{}", f.name)
+        };
+        if self
+            .pages
+            .is_some_and(|p| p.get(&path) == Some(&usize::MAX))
+        {
+            let start = self.pos;
+            self.skip_field(f, depth)
+                .map_err(|e| format!("{path} · {e}"))?;
+            self.folded(&path, start)?;
+            return Ok(());
+        }
+        if self.visitor.is_some() {
+            self.spec.clone_from(&f.spec);
+        }
+        let n = match f.shape {
+            Shape::One => {
+                self.item(&f.kind, &path, depth)?;
+                return Ok(());
+            }
+            Shape::Fixed(n) => n,
+            Shape::Sequence(max) => {
+                let n = self.len().map_err(|e| format!("{path} · {e}"))?;
+                if max.is_some_and(|m| n > m) {
+                    return Err(format!("{path} · 数组长度 {n} 超过定义上限"));
+                }
+                n
+            }
+        };
+        self.save(&format!("{path}.len"), n.into())?;
+        if n == 0 {
+            return Ok(());
+        }
+        if self.verify {
+            if f.kind.width().is_some() && !matches!(f.kind, Kind::Bool) {
+                self.skip_many(&f.kind, n, depth)
+                    .map_err(|e| format!("{path} · {e}"))?;
+            } else if matches!(f.kind, Kind::Bool) {
+                let at = self.pos;
+                let bytes = self.take(n, 1).map_err(|e| format!("{path} · {e}"))?;
+                if let Some(i) = bytes.iter().position(|&v| v > 1) {
+                    return Err(format!("{path}[{i}] · 无效的布尔值，偏移 {}", at + i));
+                }
+            } else {
+                for i in 0..n {
+                    self.item(&f.kind, &format!("{path}[{i}]"), depth)?;
+                }
+            }
+            return Ok(());
+        }
+        let (lo, hi) = if self.visitor.is_some() {
+            (0, n)
+        } else if let Some(pages) = self.pages.filter(|_| n > 256) {
+            let start = pages.get(&path).copied().unwrap_or(0).min((n - 1) / 100) * 100;
+            (start, n.min(start.saturating_add(100)))
+        } else {
+            (0, n.min(MAX_ELEMENTS))
+        };
+        if self.wanted.is_empty() {
+            self.skip_many(&f.kind, lo, depth)
+                .map_err(|e| format!("{path} · {e}"))?;
+            for i in lo..hi {
+                self.item(&f.kind, &format!("{path}[{i}]"), depth)?;
+            }
+            self.skip_many(&f.kind, n - hi, depth)
+                .map_err(|e| format!("{path} · {e}"))?;
+        } else {
+            let mut ids = self
+                .wanted
+                .iter()
+                .filter_map(|k| {
+                    k.strip_prefix(&path)?
+                        .strip_prefix('[')?
+                        .split_once(']')?
+                        .0
+                        .parse::<usize>()
+                        .ok()
                 })
-            {
-                self.skip_field(f, depth)
-                    .map_err(|e| format!("{} · {e}", f.name))?;
-                continue;
-            }
-            let path = if parent.is_empty() {
-                f.name.clone()
-            } else {
-                format!("{parent}.{}", f.name)
-            };
-            if self
-                .pages
-                .is_some_and(|p| p.get(&path) == Some(&usize::MAX))
-            {
-                let start = self.pos;
-                self.skip_field(f, depth)
+                .filter(|&i| i < n)
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids.dedup();
+            let mut pos = 0;
+            for i in ids {
+                self.skip_many(&f.kind, i - pos, depth)
                     .map_err(|e| format!("{path} · {e}"))?;
-                self.folded(&path, start)?;
-                continue;
+                self.item(&f.kind, &format!("{path}[{i}]"), depth)?;
+                pos = i + 1;
             }
-            if self.visitor.is_some() {
-                self.spec.clone_from(&f.spec);
-            }
-            let n = match f.shape {
-                Shape::One => {
-                    self.item(&f.kind, &path, depth)?;
-                    continue;
-                }
-                Shape::Fixed(n) => n,
-                Shape::Sequence(max) => {
-                    let n = self.len().map_err(|e| format!("{path} · {e}"))?;
-                    if max.is_some_and(|m| n > m) {
-                        return Err(format!("{path} · 数组长度 {n} 超过定义上限"));
-                    }
-                    n
-                }
-            };
-            self.save(&format!("{path}.len"), n.into())?;
-            if n == 0 {
-                continue;
-            }
-            if self.verify {
-                if f.kind.width().is_some() && !matches!(f.kind, Kind::Bool) {
-                    self.skip_many(&f.kind, n, depth)
-                        .map_err(|e| format!("{path} · {e}"))?;
-                } else if matches!(f.kind, Kind::Bool) {
-                    let at = self.pos;
-                    let bytes = self.take(n, 1).map_err(|e| format!("{path} · {e}"))?;
-                    if let Some(i) = bytes.iter().position(|&v| v > 1) {
-                        return Err(format!("{path}[{i}] · 无效的布尔值，偏移 {}", at + i));
-                    }
-                } else {
-                    for i in 0..n {
-                        self.item(&f.kind, &format!("{path}[{i}]"), depth)?;
-                    }
-                }
-                continue;
-            }
-            let (lo, hi) = if self.visitor.is_some() {
-                (0, n)
-            } else if let Some(pages) = self.pages.filter(|_| n > 256) {
-                let start = pages.get(&path).copied().unwrap_or(0).min((n - 1) / 100) * 100;
-                (start, n.min(start.saturating_add(100)))
-            } else {
-                (0, n.min(MAX_ELEMENTS))
-            };
-            if self.wanted.is_empty() {
-                self.skip_many(&f.kind, lo, depth)
-                    .map_err(|e| format!("{path} · {e}"))?;
-                for i in lo..hi {
-                    self.item(&f.kind, &format!("{path}[{i}]"), depth)?;
-                }
-                self.skip_many(&f.kind, n - hi, depth)
-                    .map_err(|e| format!("{path} · {e}"))?;
-            } else {
-                let mut ids = self
-                    .wanted
-                    .iter()
-                    .filter_map(|k| {
-                        k.strip_prefix(&path)?
-                            .strip_prefix('[')?
-                            .split_once(']')?
-                            .0
-                            .parse::<usize>()
-                            .ok()
-                    })
-                    .filter(|&i| i < n)
-                    .collect::<Vec<_>>();
-                ids.sort_unstable();
-                ids.dedup();
-                let mut pos = 0;
-                for i in ids {
-                    self.skip_many(&f.kind, i - pos, depth)
-                        .map_err(|e| format!("{path} · {e}"))?;
-                    self.item(&f.kind, &format!("{path}[{i}]"), depth)?;
-                    pos = i + 1;
-                }
-                self.skip_many(&f.kind, n - pos, depth)
-                    .map_err(|e| format!("{path} · {e}"))?;
-            }
-            if hi - lo < n && self.pages.is_none() {
-                self.save(&format!("{path}.@omitted"), (n - hi).into())?;
-            }
+            self.skip_many(&f.kind, n - pos, depth)
+                .map_err(|e| format!("{path} · {e}"))?;
+        }
+        if hi - lo < n && self.pages.is_none() {
+            self.save(&format!("{path}.@omitted"), (n - hi).into())?;
         }
         Ok(())
     }
@@ -827,7 +882,7 @@ mod tests {
         }
         for (text, data) in [
             ("bool x", vec![0, 1, 0, 0, 2]),
-            ("int32 n", vec![0, 7, 0, 0, 1, 0, 0, 0]),
+            ("int32 n", vec![0, 5, 0, 0, 1, 0, 0, 0]),
             ("string s", vec![0, 1, 0, 0, 1, 0, 0, 0, 65]),
             ("float64[<=3] a", vec![0, 1, 0, 0, 255, 255, 255, 255]),
         ] {

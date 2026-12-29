@@ -130,7 +130,7 @@ impl McapBag {
             let mut out = BTreeMap::new();
             let channel_id = u16::from_le_bytes([data[0], data[1]]);
             let ch = self.schema_channels.get(&channel_id).ok_or("缺少通道")?;
-            if ch.encoding.eq_ignore_ascii_case("cdr") {
+            if ros2::cdr_encoding(&ch.encoding) {
                 if let Some(decoder) = self.decoder(channel_id)? {
                     return decoder.decode_page(payload, wanted, pages);
                 }

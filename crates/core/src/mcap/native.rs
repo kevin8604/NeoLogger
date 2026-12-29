@@ -133,7 +133,10 @@ impl Summary {
         }
         for id in hint.offsets.keys() {
             let rec = bag.schema_channels.get(id)?;
-            if !matches!(rec.encoding.as_str(), "cdr" | "protobuf" | "ros1") {
+            if !matches!(
+                rec.encoding.as_str(),
+                "cdr" | "cdr2" | "xcdr2" | "protobuf" | "ros1"
+            ) {
                 return None;
             }
             if rec.schema_id != 0 {
