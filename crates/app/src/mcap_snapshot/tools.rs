@@ -143,7 +143,7 @@ pub(super) struct Reading {
 }
 impl Reading {
     fn read(ix: &Index, b: &McapBag, row: u32, name: &str) -> Self {
-        let (value, error) = match b.attributes(ix.all[row as usize] as usize) {
+        let (value, error) = match b.selected_attributes(ix.all[row as usize] as usize, &[name]) {
             Ok(mut values) => (values.remove(name), None),
             Err(e) => (None, Some(e)),
         };

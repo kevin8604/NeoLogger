@@ -198,6 +198,7 @@ impl Summary {
             let message = templates.entry(channel_id).or_insert_with(|| {
                 let ch = &bag.channels[bag.channel_ids[&channel_id] as usize];
                 Built {
+                    channel_id: Some(channel_id),
                     order: 0,
                     log_ns: 0,
                     stamp_ns: 0,

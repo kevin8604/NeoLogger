@@ -31,6 +31,7 @@ pub enum Action {
 struct Record {
     line: LineRef,
     generation: u64,
+    schema_rev: u64,
     size: usize,
     fields: Fields,
     times: (i64, i64, i64),
@@ -84,13 +85,28 @@ fn flatten(value: &serde_json::Value, path: &str, fields: &mut Fields, depth: us
 impl Record {
     fn load(bag: &McapBag, line: LineRef) -> Self {
         let i = line.line as usize;
-        let (data, size, error) = match bag.payload_prefix(i, LIMIT) {
+        let (data, size, mut error) = match bag.payload_prefix(i, LIMIT) {
             Ok((payload, size)) => (payload.data, size, None),
             Err(e) => (vec![], 0, Some(e)),
         };
         let mut fields = Fields::new();
         let mut limited = size > data.len();
-        if let Some(value) = (!limited)
+        if bag.is_cdr(i) && error.is_none() {
+            match bag.attributes(i) {
+                Ok(values) => {
+                    for (key, value) in values {
+                        fields.insert(
+                            key,
+                            match value {
+                                serde_json::Value::String(s) => s,
+                                v => v.to_string(),
+                            },
+                        );
+                    }
+                }
+                Err(e) => error = Some(e),
+            }
+        } else if let Some(value) = (!limited)
             .then(|| serde_json::from_slice(&data).ok())
             .flatten()
         {
@@ -108,6 +124,7 @@ impl Record {
         Self {
             line,
             generation: bag.generation(),
+            schema_rev: bag.definition_revision(),
             size,
             fields,
             times: bag.timestamps(i),
@@ -119,10 +136,11 @@ impl Record {
         }
     }
     fn ensure(cache: &mut Option<Self>, bag: &McapBag, line: LineRef) {
-        if !cache
-            .as_ref()
-            .is_some_and(|r| r.line == line && r.generation == bag.generation())
-        {
+        if !cache.as_ref().is_some_and(|r| {
+            r.line == line
+                && r.generation == bag.generation()
+                && r.schema_rev == bag.definition_revision()
+        }) {
             *cache = Some(Self::load(bag, line));
         }
     }

@@ -456,6 +456,10 @@ impl History {
         let total = groups.keys().map(|&id| ix.streams[id].rows.len()).sum();
         let mut done = 0;
         for (id, keys) in groups {
+            let wanted = keys
+                .iter()
+                .map(|&k| fields[k].0.name.as_str())
+                .collect::<Vec<_>>();
             let mut last = None;
             for &r in &ix.streams[id].rows {
                 if ctl.cancelled() {
@@ -465,7 +469,8 @@ impl History {
                     ctl.report(done, total);
                 }
                 done += 1;
-                let Ok(mut attrs) = b.attributes(ix.all[r as usize] as usize) else {
+                let Ok(mut attrs) = b.selected_attributes(ix.all[r as usize] as usize, &wanted)
+                else {
                     result.skipped += 1;
                     continue;
                 };

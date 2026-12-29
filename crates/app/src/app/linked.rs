@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 struct Key {
     doc: DocId,
     rev: u64,
+    schema_rev: u64,
     node: String,
     topic: String,
     field: String,
@@ -406,6 +407,10 @@ impl NeoLogApp {
                 let key = Key {
                     doc,
                     rev: s.content_rev(doc),
+                    schema_rev: s
+                        .doc(doc)
+                        .and_then(|d| d.bag())
+                        .map_or(0, |b| b.definition_revision()),
                     time,
                     topic: l.topic.clone(),
                     node: l.node.clone(),

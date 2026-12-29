@@ -359,3 +359,50 @@ fn gigabyte_index_benchmark() {
     );
     assert_eq!(full.len(), 16384);
 }
+
+#[test]
+fn ros2_warm_index_preserves_schema_and_delays_decompression() {
+    let files = Fixture::new();
+    let mut raw = vec![];
+    let mut schema = 1u16.to_le_bytes().to_vec();
+    for item in ["demo/msg/Status", "ros2msg", "uint32 rpm"] {
+        push_string(&mut schema, item);
+    }
+    push_record(&mut raw, 3, &schema);
+    let mut channel = vec![1, 0, 1, 0];
+    push_string(&mut channel, "/motor");
+    push_string(&mut channel, "cdr");
+    channel.extend(0u32.to_le_bytes());
+    push_record(&mut raw, 4, &channel);
+    let mut msg = vec![0; 22];
+    msg[0] = 1;
+    msg.extend([0, 1, 0, 0]);
+    msg.extend(800u32.to_le_bytes());
+    push_record(&mut raw, 5, &msg);
+    let mut data = MAGIC.to_vec();
+    push_record(
+        &mut data,
+        6,
+        &wrapped_chunk(&raw, "zstd", &zstd::bulk::compress(&raw, 1).unwrap()),
+    );
+    fs::write(&files.source, data).unwrap();
+    assert_eq!(files.open().attributes(0).unwrap()["rpm"], 800);
+    let b = files.open();
+    assert_eq!(b.health().index_status, "已复用本地索引");
+    assert_eq!(
+        b.ros_channels().next().unwrap().embedded,
+        Some("uint32 rpm")
+    );
+    assert_eq!(b.health().decompressions, 0);
+    assert_eq!(b.attributes(0).unwrap()["rpm"], 800);
+    let mut defs = ros2::Definitions::default();
+    defs.types
+        .insert("demo/msg/Status".into(), "uint32 speed".into());
+    assert_eq!(b.preview_ros(0, &defs).unwrap()["speed"], 800);
+    assert_eq!(b.attributes(0).unwrap()["rpm"], 800);
+    b.set_ros_definitions(Arc::new(defs));
+    assert_eq!(b.attributes(0).unwrap()["speed"], 800);
+    b.set_ros_definitions(Arc::default());
+    assert_eq!(b.attributes(0).unwrap()["rpm"], 800);
+    assert_eq!(b.health().decompressions, 1);
+}

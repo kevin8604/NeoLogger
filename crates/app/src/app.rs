@@ -2,6 +2,7 @@ mod analysis;
 mod background;
 pub(crate) mod cases;
 mod chrome;
+mod definitions;
 mod linked;
 mod monitor;
 mod patterns;
@@ -160,6 +161,7 @@ pub struct NeoLogApp {
     workspace_page: bool,
     browser: mcap_tree::Browser,
     browser_doc: Option<DocId>,
+    ros: definitions::Library,
     mcap_health_doc: Option<DocId>,
     mcap_topic_selected: HashMap<DocId, HashSet<String>>,
     mcap_topic_presets: Vec<config::TopicPreset>,
@@ -612,6 +614,7 @@ impl NeoLogApp {
             workspace_page: false,
             browser: mcap_tree::Browser::new(user.mcap_favorites),
             browser_doc: None,
+            ros: definitions::Library::load(),
             mcap_health_doc: None,
             mcap_topic_selected: HashMap::new(),
             mcap_topic_preset_open: false,
@@ -3465,6 +3468,9 @@ impl NeoLogApp {
             self.pick_dir();
             ui.close_menu();
         }
+        if menu_item(ui, theme::ICON_LIBRARY, "ROS 2 消息目录…", None, true) {
+            self.ros.open_directories();
+        }
         if menu_item(
             ui,
             theme::ICON_RELOAD,
@@ -4504,6 +4510,15 @@ impl NeoLogApp {
             if ui.small_button("健康摘要").clicked() {
                 self.mcap_health_doc = Some(doc);
             }
+            if bag.ros_channels().next().is_some() && ui.small_button("消息定义…").clicked() {
+                self.ros.open(
+                    &self.session,
+                    doc,
+                    self.selected
+                        .filter(|l| l.doc == doc)
+                        .map(|l| l.line as usize),
+                );
+            }
             analysis = ui.small_button("分析工作台").clicked();
             preset = ui.small_button("Topic 预设…").clicked();
         });
@@ -5049,6 +5064,9 @@ impl NeoLogApp {
                 selected,
                 &mut self.browser.favorites,
             );
+            if let Some(line) = out.definition {
+                self.ros.open(&self.session, doc, Some(line));
+            }
             if let Some(line) = out.line {
                 self.selected = Some(LineRef::new(doc, line));
                 self.top_row = line;
@@ -6541,6 +6559,10 @@ impl eframe::App for NeoLogApp {
             self.tail.paused = true;
         }
         self.check_tail(ctx);
+        self.ros.sync(&self.session);
+        if let Some(msg) = self.ros.dialog(ctx, &self.session) {
+            self.status = msg;
+        }
 
         if self.read_saved != self.read_prefs && !ctx.input(|i| i.pointer.any_down()) {
             self.read_saved = self.read_prefs.clone();

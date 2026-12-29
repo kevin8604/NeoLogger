@@ -2098,6 +2098,7 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode-width",
+ "xml-rs",
 ]
 
 [[package]]

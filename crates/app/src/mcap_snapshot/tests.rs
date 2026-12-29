@@ -146,8 +146,18 @@ fn draw_small_and_large_layouts_and_jump_by_change() {
 
 #[test]
 fn click_attribute_and_chart_then_return_to_same_document() {
+    click_history(crate::test_bag::session("snapshot-click"), "pos.x", "/a");
+}
+#[test]
+fn click_nested_ros2_attribute_and_seek_history() {
+    click_history(
+        crate::test_bag::ros2("ros-click", true),
+        "drive.speed",
+        "/motor/state",
+    );
+}
+fn click_history(s: Session, key: &str, topic: &str) {
     use egui::{pos2, vec2, Event, Pos2, Rect};
-    let s = crate::test_bag::session("snapshot-click");
     let ctx = egui::Context::default();
     let mut ws = Workspace::default();
     let mut time = 0.;
@@ -201,9 +211,17 @@ fn click_attribute_and_chart_then_return_to_same_document() {
         render(&mut ws, None);
     }
     let labels = render(&mut ws, None);
+    if key == "drive.speed" {
+        assert!(labels.iter().any(|(s, _)| s == "消息定义"));
+        let node = labels.iter().find(|(s, _)| s == "motor").unwrap().1;
+        for pressed in [true, false] {
+            render(&mut ws, Some((node, pressed)));
+        }
+        assert_eq!(ws.panels[&0].node, "/robot/motor");
+    }
     let attribute = labels
         .iter()
-        .find(|(s, _)| s.starts_with("pos.x · /a"))
+        .find(|(s, _)| s == key || s.starts_with(&format!("{key} · {topic}")))
         .unwrap_or_else(|| panic!("{labels:?}"))
         .1;
     assert!(attribute.x > 500.);
@@ -237,7 +255,7 @@ fn click_attribute_and_chart_then_return_to_same_document() {
             assert_eq!(ws.show(ui, &s, 0, None, &mut Vec::new()).line, Some(2));
         });
     });
-    assert_eq!(ws.panels[&0].fields[0].name, "pos.x");
+    assert_eq!(ws.panels[&0].fields[0].name, key);
 }
 
 #[test]
@@ -556,4 +574,101 @@ fn real_buttons_switch_between_comparison_table_and_overview() {
     click(&mut ws, "⇄");
     let (b, ix) = inspect(&s);
     assert_eq!(ws.panels[&0].pair(&ix, b), Some((2, 0)));
+}
+
+#[test]
+fn ros2_manual_definition_updates_node_snapshot_and_typed_history() {
+    use neolog_core::mcap::ros2::Definitions;
+    let s = crate::test_bag::ros2("manual", false);
+    let (b, ix) = inspect(&s);
+    let ctl = ScanControl::default();
+    let mut defs = Definitions::default();
+    defs.topics
+        .insert("/motor/state".into(), "demo/Status".into());
+    defs.types
+        .insert("demo/msg/Status".into(), "uint32 wrong".into());
+    assert!(b.preview_ros(1, &defs).is_err());
+    assert!(b.attributes(1).unwrap().contains_key("@payload_bytes"));
+    defs.types
+        .insert("demo/msg/Status".into(), crate::test_bag::MOTOR.into());
+    assert_eq!(b.preview_ros(1, &defs).unwrap()["drive.speed"], 13.);
+    b.set_ros_definitions(std::sync::Arc::new(defs));
+    let snap = Snapshot::read(&ix, b, "/robot/motor", 2, Align::Past, &Limits::new(), &ctl);
+    let find = |name: &str| snap.cells.iter().find(|c| c.field.name == name).unwrap();
+    let speed = find("drive.speed");
+    assert_eq!(speed.value, Some(json!(18.25)));
+    assert_eq!(speed.delta(), Some(5.25));
+    let hist = History::build(
+        &ix,
+        b,
+        &[
+            (speed.field.clone(), egui::Color32::WHITE),
+            (find("enabled").field.clone(), egui::Color32::RED),
+        ],
+        &ctl,
+    );
+    assert_eq!(
+        hist.series[0]
+            .points
+            .iter()
+            .map(|p| p.value)
+            .collect::<Vec<_>>(),
+        vec![12.5, 13., 18.25]
+    );
+    assert_eq!(hist.labels[1], vec!["false", "true"]);
+    assert_eq!(hist.skipped, 0);
+}
+
+#[test]
+fn ros2_directory_dependency_change_refreshes_selected_history_in_place() {
+    use neolog_core::mcap::ros2::Definitions;
+    let s = crate::test_bag::ros2("ros-dir-history", true);
+    let b = s.doc(0).unwrap().bag().unwrap();
+    let ctx = egui::Context::default();
+    let mut ws = Workspace::default();
+    ws.panels.insert(
+        0,
+        Panel {
+            fields: vec![Field {
+                node: "/robot/motor".into(),
+                topic: "/motor/state".into(),
+                name: "drive.speed".into(),
+            }],
+            ..Default::default()
+        },
+    );
+    let mut original = None;
+    for (kind, expected) in [("uint64", 18.25f64.to_bits() as f64), ("float64", 18.25)] {
+        let mut defs = Definitions::default();
+        let dir = Arc::make_mut(&mut defs.directory);
+        dir.insert("demo/msg/Status".into(), "Drive drive\nbool enabled".into());
+        dir.insert("demo/msg/Drive".into(), format!("{kind} speed"));
+        b.set_ros_definitions(Arc::new(defs));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ws.show(ui, &s, 0, Some(2), &mut vec![]);
+                });
+            });
+            let p = &ws.panels[&0];
+            if let (Some(snapshot), Some(hist)) = (&p.data.snapshot.data, &p.data.history.data) {
+                assert_eq!(p.row, 2);
+                let cell = snapshot
+                    .cells
+                    .iter()
+                    .find(|c| c.field.name == "drive.speed")
+                    .unwrap();
+                assert_eq!(cell.value.as_ref().unwrap().as_f64(), Some(expected));
+                assert_eq!(hist.series[0].points[2].value, expected);
+                let index = p.data.index.data.as_ref().unwrap();
+                assert!(Arc::ptr_eq(
+                    original.get_or_insert_with(|| index.clone()),
+                    index
+                ));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+        }
+    }
 }

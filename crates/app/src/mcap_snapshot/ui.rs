@@ -151,7 +151,7 @@ impl Panel {
                 .id_salt("head")
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| self.toolbar(ui, f, layout));
+                    ui.horizontal(|ui| self.toolbar(ui, f, layout, out));
                 });
         }
         let mut area = ui.available_rect_before_wrap();
@@ -251,7 +251,7 @@ impl Panel {
             self.properties(ui, f, favorites, out)
         });
     }
-    fn toolbar(&mut self, ui: &mut Ui, f: &Frame, layout: &mut Layout) {
+    fn toolbar(&mut self, ui: &mut Ui, f: &Frame, layout: &mut Layout, out: &mut Outcome) {
         if ui
             .selectable_label(!layout.hide_time, "时间轴")
             .on_hover_text("显示或收起时间轴")
@@ -283,6 +283,30 @@ impl Panel {
                 }
             });
         align.response.on_hover_text("各 Topic 独立对齐录制时间。最近历史值只取当前及之前的采样，最近采样值允许使用未来采样。");
+        let row = self.pair(f.ix, f.b).map_or(self.row, |(_, b)| b);
+        let current = f.ix.owner[row as usize] as usize;
+        let sample = |id: usize| {
+            let at =
+                f.ix.sample(f.b, id, row, self.align)
+                    .or_else(|| f.ix.sample(f.b, id, row, Align::Nearest))?;
+            let line = f.ix.all[f.ix.streams[id].rows[at] as usize] as usize;
+            f.b.is_cdr(line).then_some(line)
+        };
+        let ids = &f.ix.nodes[&self.node];
+        let key = ids
+            .contains(&current)
+            .then(|| sample(current))
+            .flatten()
+            .or_else(|| ids.iter().find_map(|&id| sample(id)));
+        if let Some(line) = key {
+            if ui
+                .small_button("消息定义")
+                .on_hover_text("查看或导入 ROS 2 .msg，预览当前节点的 CDR 数据")
+                .clicked()
+            {
+                out.definition = Some(line);
+            }
+        }
         ui.menu_button("阈值", |ui| self.settings(ui));
         ui.toggle_value(&mut layout.overview, "导航")
             .on_hover_text("全局时间导航条 · 书签和异常定位");

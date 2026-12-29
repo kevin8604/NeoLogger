@@ -8,7 +8,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 // Bump for changes in parsing semantics as well as layout.
-const FORMAT: &[u8; 8] = b"NEOMCI01";
+const FORMAT: &[u8; 8] = b"NEOMCI02";
 const BLOCK: usize = 4096;
 const LIMIT: usize = 32 << 20;
 const INVALID: io::ErrorKind = io::ErrorKind::InvalidData;

@@ -37,6 +37,7 @@ pub struct Workspace {
 }
 #[derive(Default)]
 pub struct Outcome {
+    pub definition: Option<usize>,
     pub line: Option<usize>,
     pub bookmark: Option<usize>,
     pub query: Option<String>,
@@ -96,6 +97,7 @@ impl<K: PartialEq, T: Send + 'static> Cache<K, T> {
 }
 #[derive(Default)]
 struct Data {
+    definition_revision: u64,
     index: Cache<u64, Index>,
     snapshot: Cache<SnapshotKey, Snapshot>,
     history: Cache<Vec<Field>, History>,
@@ -253,6 +255,15 @@ impl Panel {
             self.zoom = self.data.chart.view.or(self.zoom);
             self.data = Data::default();
             self.reveal = true;
+        }
+        let revision = b.definition_revision();
+        if self.data.definition_revision != revision {
+            self.zoom = self.data.chart.view.or(self.zoom);
+            self.data = Data {
+                definition_revision: revision,
+                index: std::mem::take(&mut self.data.index),
+                ..Default::default()
+            };
         }
         let Some(ix) = self.data.index.get(ui, b.generation(), || {
             let doc = doc.clone();

@@ -5,6 +5,14 @@ use serde_json::Value;
 
 impl McapBag {
     pub fn attributes(&self, line: usize) -> Result<BTreeMap<String, Value>, String> {
+        self.selected_attributes(line, &[])
+    }
+    /// For CDR, skip unrequested primitive array entries without allocating paths.
+    pub fn selected_attributes(
+        &self,
+        line: usize,
+        wanted: &[&str],
+    ) -> Result<BTreeMap<String, Value>, String> {
         if self.payload_kind(line) != Some(McapPayloadKind::Message) {
             return Err("不是消息记录".into());
         }
@@ -13,6 +21,11 @@ impl McapBag {
             let mut out = BTreeMap::new();
             let channel_id = u16::from_le_bytes([data[0], data[1]]);
             let ch = self.schema_channels.get(&channel_id).ok_or("缺少通道")?;
+            if ch.encoding.eq_ignore_ascii_case("cdr") {
+                if let Some(decoder) = self.decoder(channel_id)? {
+                    return decoder.decode(payload, wanted);
+                }
+            }
             let json = ch.encoding.eq_ignore_ascii_case("json")
                 || self
                     .schemas

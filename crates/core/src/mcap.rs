@@ -9,6 +9,7 @@ mod index;
 #[cfg(test)]
 mod index_tests;
 mod native;
+pub mod ros2;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -197,6 +198,7 @@ pub struct McapCatalog {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SchemaRec {
+    definition: Option<String>,
     name: String,
     encoding: String,
 }
@@ -210,6 +212,7 @@ struct ChannelRec {
 }
 
 struct Built {
+    channel_id: Option<u16>,
     order: i64,
     log_ns: i64,
     stamp_ns: i64,
@@ -358,6 +361,7 @@ impl Storage {
 }
 
 pub struct McapBag {
+    ros2: ros2::Decoders,
     generation: u64,
     index_status: &'static str,
     deferred_chunks: usize,
@@ -434,6 +438,7 @@ impl McapBag {
         from: u64,
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<usize> {
+        self.ros2.clear();
         self.cache.get_mut().unwrap().health = None;
         let before = self.slots.len();
         if self.pending.take().is_some() {
@@ -771,6 +776,7 @@ impl McapBag {
 
     fn empty(storage: Storage) -> Self {
         Self {
+            ros2: Default::default(),
             index_status: "内存索引",
             deferred_chunks: 0,
             generation: NEXT_BAG_GENERATION.fetch_add(1, Ordering::Relaxed),
@@ -1051,6 +1057,9 @@ impl McapBag {
     }
 
     fn channel_for(&mut self, message: &Built) -> u32 {
+        if let Some(index) = message.channel_id.and_then(|id| self.channel_ids.get(&id)) {
+            return *index;
+        }
         if let Some(index) = self
             .channels
             .iter()
@@ -1893,7 +1902,27 @@ fn parse_schema(data: &[u8]) -> Option<(u16, SchemaRec)> {
     let id = take_u16(&mut rest)?;
     let name = take_string(&mut rest)?;
     let encoding = take_string(&mut rest)?;
-    Some((id, SchemaRec { name, encoding }))
+    let definition = if encoding.eq_ignore_ascii_case("ros2msg") {
+        take_u32(&mut rest).and_then(|len| {
+            let len = len as usize;
+            if len == 0 || len > ros2::MAX_SOURCE {
+                return None;
+            }
+            std::str::from_utf8(rest.get(..len)?)
+                .ok()
+                .map(str::to_owned)
+        })
+    } else {
+        None
+    };
+    Some((
+        id,
+        SchemaRec {
+            name,
+            encoding,
+            definition,
+        },
+    ))
 }
 
 fn parse_channel(data: &[u8]) -> Option<(u16, ChannelRec)> {
@@ -1946,6 +1975,7 @@ fn parse_message(
     };
     let order = if stamp_ns > 0 { stamp_ns } else { log_ns };
     Some(Built {
+        channel_id: Some(channel_id),
         order,
         log_ns,
         stamp_ns,
@@ -2275,6 +2305,7 @@ impl<'a> Cdr<'a> {
 fn parse_attachment(data: &[u8]) -> Option<Built> {
     let (log_time, name, media, bytes) = attachment_parts(data)?;
     Some(Built {
+        channel_id: None,
         order: u64_ns(log_time),
         log_ns: u64_ns(log_time),
         stamp_ns: 0,
@@ -2309,6 +2340,7 @@ fn parse_metadata(data: &[u8]) -> Option<Built> {
         .collect::<Vec<_>>()
         .join(" ");
     Some(Built {
+        channel_id: None,
         order: 1,
         log_ns: 1,
         stamp_ns: 0,
