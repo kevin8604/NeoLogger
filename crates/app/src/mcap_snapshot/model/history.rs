@@ -12,6 +12,7 @@ pub struct History {
     pub changes: Vec<u32>,
     pub skipped: usize,
     pub stats: String,
+    pub summaries: Vec<String>,
     pub gaps: Vec<Vec<u32>>,
     tracks: Vec<Track>,
 }
@@ -310,6 +311,12 @@ impl History {
                 return Self::default();
             }
             let stats = tr.aggregate(ctl);
+            result.summaries.push(format!(
+                "{} 条采样 · {} 处缺失 · {}",
+                tr.values.len(),
+                tr.gaps.len(),
+                stats
+            ));
             if series.is_empty() {
                 result.stats = stats;
             }
@@ -327,7 +334,12 @@ impl History {
         result
     }
     fn bytes(&self) -> usize {
-        1024 + self.changes.capacity() * 4
+        1024 + self
+            .summaries
+            .iter()
+            .map(|s| 24 + s.capacity())
+            .sum::<usize>()
+            + self.changes.capacity() * 4
             + self
                 .tracks
                 .iter()
@@ -438,7 +450,7 @@ impl History {
             return e;
         };
         let Some(id) = track.id else { return e };
-        if !track.labels.is_empty() {
+        if self.labels.first().is_some_and(|v| !v.is_empty()) {
             return e;
         }
         let mut previous: Option<f64> = None;

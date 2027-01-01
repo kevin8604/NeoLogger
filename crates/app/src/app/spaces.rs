@@ -78,7 +78,6 @@ impl NeoLogApp {
         app.cases.rules = serde_json::from_value(saved.anomaly_rules).unwrap_or_default();
         if let Some(&v) = app.active.last() {
             app.restore_position(app.navigation.position(v));
-            app.workspace_page = app.active_bag().is_none()
         }
         app.arm_watch();
         app.saved_structure = app.session.structure_rev();

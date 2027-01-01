@@ -314,7 +314,7 @@ impl NeoLogApp {
             Edit::Range(..) | Edit::Measure(..) => {}
             Edit::Named(_, _, _, _, results) => {
                 if *results {
-                    self.workbench.open = false;
+                    self.workbench.close();
                     self.find_open = false;
                 }
             }

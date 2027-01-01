@@ -70,6 +70,7 @@ impl Workspace {
                 .panel
                 .and_then(|v| serde_json::from_value::<Panel>(v).ok())
             {
+                p.migrate_watches();
                 p.zoom = state.view.filter(|(a, b)| a < b);
                 p.reveal = true;
                 p.stale_ms = p.stale_ms.min(86_400_000);

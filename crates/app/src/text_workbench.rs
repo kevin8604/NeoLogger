@@ -14,11 +14,16 @@ use std::{
 pub enum Tab {
     #[default]
     Results,
+    Statistics,
     History,
     Chart,
 }
 #[derive(Default)]
 pub struct Workbench {
+    pub stats: crate::stats::StatsCache,
+    pub note: Option<String>,
+    floating: bool,
+    expanded: bool,
     pub open: bool,
     pub tab: Tab,
     pub field: String,
@@ -34,6 +39,25 @@ pub struct Workbench {
     sampled: Option<(ViewId, u64)>,
 }
 impl Workbench {
+    pub fn new(prefs: &crate::config::UiPrefs) -> Self {
+        let open = prefs.stats_open.unwrap_or(false);
+        Self {
+            open,
+            tab: if open { Tab::Statistics } else { Tab::Results },
+            floating: prefs.workbench_float.unwrap_or(open),
+            ..Default::default()
+        }
+    }
+    pub fn floating(&self) -> bool {
+        self.floating
+    }
+    pub fn close(&mut self) {
+        self.open = false;
+        self.expanded = false;
+    }
+    pub fn statistics_open(&self) -> bool {
+        self.open && self.tab == Tab::Statistics
+    }
     pub fn history(&mut self, key: String, chart: bool) {
         self.field = key;
         self.open = true;
@@ -107,10 +131,24 @@ impl Workbench {
         let mut action = None;
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Results, "查找结果");
+            ui.selectable_value(&mut self.tab, Tab::Statistics, "统计");
             ui.selectable_value(&mut self.tab, Tab::History, "字段历史");
             ui.selectable_value(&mut self.tab, Tab::Chart, "数值曲线");
+            if ui
+                .small_button(if self.floating { "停靠" } else { "浮动" })
+                .clicked()
+            {
+                self.floating = !self.floating;
+                self.expanded = false;
+            }
+            if ui
+                .small_button(if self.expanded { "还原" } else { "最大化" })
+                .clicked()
+            {
+                self.expanded = !self.expanded;
+            }
             if ui.small_button("收起").on_hover_text("F7").clicked() {
-                self.open = false;
+                self.close();
             }
             if self.tab == Tab::Results {
                 ui.label(format!("{} 行", hits.len())).on_hover_text(input);
@@ -125,7 +163,7 @@ impl Workbench {
                         action = Some(Action::ResultsView);
                     }
                 });
-            } else {
+            } else if self.tab != Tab::Statistics {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.field)
                         .hint_text("字段路径")
@@ -154,6 +192,21 @@ impl Workbench {
                 }
             }
         });
+        if self.tab == Tab::Statistics {
+            let a = egui::ScrollArea::vertical()
+                .id_salt("view-statistics")
+                .auto_shrink([false, false])
+                .show(ui, |ui| crate::stats::show(ui, s, v, &mut self.stats))
+                .inner;
+            return match a {
+                Some(crate::stats::Action::Filter(q)) => Some(Action::Query(q)),
+                Some(crate::stats::Action::Jump { row, note }) => {
+                    self.note = Some(note);
+                    Some(Action::Jump(row))
+                }
+                None => action,
+            };
+        }
         if self.tab != Tab::Results {
             if self.field.is_empty() {
                 ui.weak("选择字段，或在日志详情中点击历史、曲线");
@@ -271,6 +324,26 @@ impl Workbench {
         if !self.open {
             return None;
         }
+        if self.floating || self.expanded {
+            let mut open = true;
+            let mut window = egui::Window::new("查找与分析")
+                .id(egui::Id::new(("analysis-tools", self.expanded)))
+                .open(&mut open)
+                .default_size(egui::vec2(600., 360.));
+            if self.expanded {
+                window = window
+                    .fixed_rect(ctx.available_rect().shrink(12.))
+                    .title_bar(false);
+            }
+            let action = window
+                .show(ctx, |ui| self.content(ui, s, v, selected, hits, input))
+                .and_then(|r| r.inner)
+                .flatten();
+            if !open {
+                self.close();
+            }
+            return action;
+        }
         let max = (ctx.available_rect().height() * 0.46).max(1.);
         egui::TopBottomPanel::bottom("text-workbench")
             .resizable(true)
@@ -284,6 +357,18 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_statistics_preference_opens_the_shared_workbench() {
+        let mut w = Workbench::new(&crate::config::UiPrefs {
+            stats_open: Some(true),
+            ..Default::default()
+        });
+        assert!(w.statistics_open() && w.floating);
+        w.results();
+        assert!(!w.statistics_open() && w.open);
+        assert!(!Workbench::new(&Default::default()).open);
+    }
+
     #[test]
     fn history_and_chart_keep_filtered_row_coordinates() {
         let mut s = Session::new(neolog_core::PluginRegistry::new(

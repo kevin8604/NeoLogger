@@ -229,7 +229,17 @@ impl Panel {
             x += 6.;
         }
         let mut right = Rect::from_x_y_ranges(x..=area.right(), area.y_range());
-        if !self.fields.is_empty() {
+        if !self.fields.is_empty() && self.history_float {
+            let mut open = true;
+            egui::Window::new("属性历史")
+                .id(egui::Id::new(("attribute_history", f.id)))
+                .default_size([720., 360.])
+                .open(&mut open)
+                .show(ui.ctx(), |ui| self.history(ui, f, favorites, out));
+            if !open {
+                self.close_history();
+            }
+        } else if !self.fields.is_empty() {
             let cap = (right.height() - 88.).max(24.);
             let h = if self.mini {
                 26.
@@ -262,21 +272,6 @@ impl Panel {
         });
     }
     fn toolbar(&mut self, ui: &mut Ui, f: &Frame, layout: &mut Layout, out: &mut Outcome) {
-        if ui
-            .selectable_label(!layout.hide_time, "时间轴")
-            .on_hover_text("显示或收起时间轴")
-            .clicked()
-        {
-            layout.hide_time = !layout.hide_time;
-        }
-        if ui
-            .selectable_label(!layout.hide_tree, theme::marked(theme::ICON_TREE, "节点"))
-            .on_hover_text("显示或收起节点树")
-            .clicked()
-        {
-            layout.hide_tree = !layout.hide_tree;
-        }
-        ui.separator();
         self.desk_buttons(ui);
         let old = self.clock;
         egui::ComboBox::from_id_salt("clock")
@@ -319,42 +314,97 @@ impl Panel {
                 }
             });
         align.response.on_hover_text("各 Topic 独立对齐所选时钟。最近历史值只取当前及之前的采样，最近采样值允许使用未来采样。");
-        let row = self.pair(f.ix, f.b).map_or(self.row, |(_, b)| b);
-        let current = f.ix.owner[row as usize] as usize;
-        let sample = |id: usize| {
-            let at =
-                f.ix.sample(f.b, id, row, self.align)
-                    .or_else(|| f.ix.sample(f.b, id, row, Align::Nearest))?;
-            let line = f.ix.all[f.ix.streams[id].rows[at] as usize] as usize;
-            f.b.is_cdr(line).then_some(line)
-        };
-        let ids = &f.ix.nodes[&self.node];
-        let key = ids
-            .contains(&current)
-            .then(|| sample(current))
-            .flatten()
-            .or_else(|| ids.iter().find_map(|&id| sample(id)));
-        if let Some(line) = key {
+        ui.menu_button("⋯", |ui| {
+            if ui.button("分析工作台    F7").clicked() {
+                out.analysis = true;
+                ui.close_menu();
+            }
+            if ui.button("编辑过滤条件…    Ctrl+L").clicked() {
+                out.filter = true;
+                ui.close_menu();
+            }
             if ui
-                .small_button("消息定义")
-                .on_hover_text("查看或导入 ROS 2 .msg / .idl，预览当前节点的 CDR 数据")
+                .button("设 A")
+                .on_hover_text("用当前时间开始对比")
                 .clicked()
             {
-                out.definition = Some(line);
+                self.mark(f, 0, self.row);
+                ui.close_menu();
             }
+            if ui.button("设 B").clicked() {
+                self.mark(f, 1, self.row);
+                ui.close_menu();
+            }
+            ui.separator();
+            let row = self.pair(f.ix, f.b).map_or(self.row, |(_, b)| b);
+            let current = f.ix.owner[row as usize] as usize;
+            let sample = |id: usize| {
+                let at =
+                    f.ix.sample(f.b, id, row, self.align)
+                        .or_else(|| f.ix.sample(f.b, id, row, Align::Nearest))?;
+                let line = f.ix.all[f.ix.streams[id].rows[at] as usize] as usize;
+                f.b.is_cdr(line).then_some(line)
+            };
+            let ids = &f.ix.nodes[&self.node];
+            let key = ids
+                .contains(&current)
+                .then(|| sample(current))
+                .flatten()
+                .or_else(|| ids.iter().find_map(|&id| sample(id)))
+                .or_else(|| {
+                    f.b.ros_channels()
+                        .next()
+                        .map(|_| f.ix.all[row as usize] as usize)
+                });
+            if let Some(line) = key {
+                if ui
+                    .small_button("消息定义")
+                    .on_hover_text("查看或导入 ROS 2 .msg / .idl，预览当前节点的 CDR 数据")
+                    .clicked()
+                {
+                    out.definition = Some(line);
+                }
+            }
+            if key.is_some()
+                && ui
+                    .small_button("诊断")
+                    .on_hover_text("检查本录包全部 CDR 通道的解码结果和定义冲突")
+                    .clicked()
+            {
+                out.diagnose = true;
+            }
+            if ui.button("ROS 2 消息目录…").clicked() {
+                out.directories = true;
+                ui.close_menu();
+            }
+            if ui.button("录包健康摘要").clicked() {
+                out.health = true;
+                ui.close_menu();
+            }
+            if out.definition.is_some() || out.diagnose {
+                ui.close_menu();
+            }
+            ui.separator();
+            let mut time = !layout.hide_time;
+            let mut tree = !layout.hide_tree;
+            if ui.checkbox(&mut time, "时间轴").changed() {
+                layout.hide_time = !time;
+            }
+            if ui.checkbox(&mut tree, "节点树").changed() {
+                layout.hide_tree = !tree;
+            }
+            ui.checkbox(&mut layout.overview, "时间导航条");
+            if ui.button("恢复默认布局").clicked() {
+                *layout = Layout::default();
+                out.save = true;
+                ui.close_menu();
+            }
+        })
+        .response
+        .on_hover_text("时间对比、消息定义、诊断和布局");
+        if self.anchors.iter().any(Option::is_some) {
+            self.anchor_buttons(ui, f);
         }
-        if key.is_some()
-            && ui
-                .small_button("诊断")
-                .on_hover_text("检查本录包全部 CDR 通道的解码结果和定义冲突")
-                .clicked()
-        {
-            out.diagnose = true;
-        }
-        ui.menu_button("阈值", |ui| self.settings(ui));
-        ui.toggle_value(&mut layout.overview, "导航")
-            .on_hover_text("全局时间导航条 · 书签和异常定位");
-        self.anchor_buttons(ui, f);
         ui.separator();
         ui.strong(&self.node);
         if let Some((a, b)) = self.pair(f.ix, f.b) {
@@ -679,24 +729,110 @@ impl Panel {
             }
         });
     }
-    fn select_node(&mut self, node: &str) {
+    pub(super) fn select_node(&mut self, node: &str) {
         if node != self.node {
             self.node = node.to_owned();
-            if !self.hold {
-                self.carry = self.fields.first().map(|v| v.name.clone());
-                self.fields.clear();
-            }
             self.search.clear();
             self.max = false;
-            if self.mode == Mode::Changes && self.carry.is_none() && self.fields.is_empty() {
+            if self.mode == Mode::Changes && self.fields.is_empty() {
                 self.mode = Mode::All
             }
         }
     }
     fn nodes(&mut self, ui: &mut Ui, f: &Frame, favorites: &mut Vec<Item>, out: &mut Outcome) {
+        use mcap_tree::{Action, Page};
         let p = theme::p();
+        ScrollArea::horizontal()
+            .id_salt("catalog_pages")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (page, title) in [
+                        (None, "节点"),
+                        (Some(Page::Topics), "Topic"),
+                        (Some(Page::Favorites), "收藏"),
+                        (Some(Page::Recent), "最近"),
+                    ] {
+                        if ui.selectable_value(&mut self.page, page, title).changed() {
+                            out.checkpoint = true;
+                        }
+                    }
+                });
+            });
+        if let Some(page) = self.page {
+            self.catalog.switch(page);
+            let catalog = f.b.catalog();
+            if let Some(error) = &catalog.error {
+                ui.add(egui::Label::new(RichText::new(error).color(alarm())).truncate())
+                    .on_hover_text(error);
+            }
+            if page == Page::Topics || !self.checked.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .small_button("预设…")
+                        .on_hover_text("打开或保存勾选的 Topic")
+                        .clicked()
+                    {
+                        out.preset = true;
+                    }
+                    if !self.checked.is_empty() {
+                        if ui
+                            .small_button(format!("打开 ({})", self.checked.len()))
+                            .clicked()
+                        {
+                            let mut topics: Vec<_> = self.checked.iter().cloned().collect();
+                            topics.sort();
+                            out.topics = Some(topics);
+                        }
+                        if ui.small_button("清空").clicked() {
+                            self.checked.clear();
+                        }
+                    } else {
+                        ui.weak(format!("{} 个 Topic", catalog.topics.len()));
+                    }
+                });
+            }
+            match self.catalog.show(
+                ui,
+                (f.id, f.b.generation()),
+                catalog,
+                |n| f.ix.nodes.contains_key(n),
+                &mut self.checked,
+                favorites,
+            ) {
+                Some(Action::Focus(item)) => {
+                    let node = match &item {
+                        Item::Node(n) if f.ix.nodes.contains_key(n) => Some(n),
+                        Item::Topic(t) => {
+                            f.ix.streams
+                                .iter()
+                                .filter(|s| &s.topic == t)
+                                .max_by_key(|s| s.node == self.node)
+                                .map(|s| &s.node)
+                        }
+                        _ => None,
+                    };
+                    if let Some(node) = node {
+                        self.select_node(node);
+                    }
+                    // A first click must not reorder the target before the second click.
+                    if page != Page::Recent {
+                        self.catalog.remember(item);
+                    }
+                }
+                other => out.catalog = other,
+            }
+            return;
+        }
         ui.horizontal(|ui| {
-            ui.strong(format!("节点 {}", f.ix.nodes.len()));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.tree_search)
+                    .desired_width((ui.available_width() - 78.).max(28.))
+                    .hint_text(format!("搜索 {} 节点", f.ix.nodes.len())),
+            );
+            if !self.tree_search.is_empty() && ui.small_button("×").clicked() {
+                self.tree_search.clear();
+            }
             ui.toggle_value(&mut self.favorites_only, "★")
                 .on_hover_text("仅收藏");
             if ui.small_button("＋").on_hover_text("全部展开").clicked() {
@@ -712,7 +848,6 @@ impl Panel {
                 self.tree_search.clear();
             }
         });
-        search(ui, &mut self.tree_search, "搜索节点路径");
         let needle = self.tree_search.to_lowercase();
         let fav: HashSet<_> = favorites
             .iter()
@@ -935,9 +1070,15 @@ impl Panel {
                         .cmp(&b.value.as_ref().map(display))
                 }),
             };
-            self.pinned
-                .contains(&b.field)
-                .cmp(&self.pinned.contains(&a.field))
+            let rank = |c: &Cell| {
+                self.data
+                    .watch_rank
+                    .get(&c.field)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            };
+            rank(a)
+                .cmp(&rank(b))
                 .then(if self.reverse { cmp.reverse() } else { cmp })
         });
 
@@ -1155,7 +1296,7 @@ impl Panel {
         let multi = f.ix.nodes[&self.node].len() > 1;
         let p = theme::p();
         let field = &c.field;
-        let pin = self.pinned.contains(field);
+        let pin = self.desk.watches.iter().any(|w| w.field == *field);
         let (r, resp) = row(ui, self.fields.contains(field));
         let value = c.value.as_ref().map(display).unwrap_or_else(|| "—".into());
         let before = c.prev.as_ref().map(display).unwrap_or_else(|| "—".into());
@@ -1258,35 +1399,24 @@ impl Panel {
                 .interact_pointer_pos()
                 .is_some_and(|pos| pos.x < r.left() + 22.)
             {
-                self.revision += 1;
-                self.data.table = None;
-                if !self.pinned.remove(field) {
-                    self.pinned.insert(field.clone());
-                }
+                self.toggle_watch(field);
+                out.checkpoint = true;
             } else {
                 if ui.input(|i| i.modifiers.command) {
                     self.toggle_curve(field);
                 } else {
                     self.fields = vec![field.clone()];
-                    self.hold = false;
                 }
                 self.mini = false;
             }
         }
         resp.context_menu(|ui| {
-            self.field_actions(ui, c, out);
-            self.visual_actions(ui, f, c);
-            if ui
-                .button(if self.fields.contains(field) {
-                    "移除曲线"
-                } else {
-                    "叠加到历史曲线"
-                })
-                .clicked()
-            {
-                self.toggle_curve(field);
+            if ui.button("查看历史").clicked() {
+                self.fields = vec![field.clone()];
+                self.show_curves();
                 ui.close_menu();
             }
+            self.field_actions(ui, c, out);
             let item = Item::Field(field.topic.clone(), field.name.clone());
             let favorite = favorites.contains(&item);
             if ui
@@ -1305,65 +1435,78 @@ impl Panel {
                 out.favorites_changed = true;
                 ui.close_menu();
             }
-            if c.value.as_ref().is_some_and(Value::is_number) || self.limits.contains_key(field) {
-                ui.menu_button("异常阈值", |ui| self.rule_editor(ui, field));
-            }
-            if ui.button("导出完整属性历史 CSV…").clicked() {
-                self.export_field(out, field);
-                ui.close_menu();
-            }
-            if ui.button("复制属性路径").clicked() {
-                ui.ctx()
-                    .copy_text(format!("{} · {} · {}", field.node, field.topic, field.name));
-                ui.close_menu();
-            }
-            if ab && c.prev.is_some() && ui.button("复制 A 值").clicked() {
-                ui.ctx().copy_text(before.clone());
-                ui.close_menu();
-            }
-            if let Some(query) = c.query() {
+            ui.menu_button("过滤", |ui| {
+                if let Some(query) = c.query() {
+                    if ui
+                        .button(if ab {
+                            "按 B 值派生过滤 Tab"
+                        } else {
+                            "按此值派生过滤 Tab"
+                        })
+                        .clicked()
+                    {
+                        out.query = Some(query);
+                        ui.close_menu();
+                    }
+                }
+                self.condition_menu(ui, c, out);
+            });
+            self.visual_actions(ui, f, c);
+            ui.menu_button("复制", |ui| {
+                if ui.button("复制属性路径").clicked() {
+                    ui.ctx()
+                        .copy_text(format!("{} · {} · {}", field.node, field.topic, field.name));
+                    ui.close_menu();
+                }
+                if ab && c.prev.is_some() && ui.button("复制 A 值").clicked() {
+                    ui.ctx().copy_text(before.clone());
+                    ui.close_menu();
+                }
+                if let Some(query) = c.query() {
+                    if ui
+                        .button(if ab {
+                            "复制 B 值"
+                        } else {
+                            "复制当前值"
+                        })
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(value.clone());
+                        ui.close_menu();
+                    }
+                    if ui.button("复制查询").clicked() {
+                        ui.ctx().copy_text(query.clone());
+                        ui.close_menu();
+                    }
+                }
+            });
+            ui.menu_button("更多", |ui| {
                 if ui
-                    .button(if ab {
-                        "复制 B 值"
+                    .button(if self.fields.contains(field) {
+                        "移除曲线"
                     } else {
-                        "复制当前值"
+                        "叠加到历史曲线"
                     })
                     .clicked()
                 {
-                    ui.ctx().copy_text(value.clone());
+                    self.toggle_curve(field);
                     ui.close_menu();
                 }
-                if ui.button("复制查询").clicked() {
-                    ui.ctx().copy_text(query.clone());
+                if ui.button("变化和异常定位").clicked() {
+                    self.fields = vec![field.clone()];
+                    self.show_curves();
+                    self.desk.navigation = true;
                     ui.close_menu();
                 }
-                if ui
-                    .button(if ab {
-                        "按 B 值派生过滤 Tab"
-                    } else {
-                        "按此值派生过滤 Tab"
-                    })
-                    .clicked()
+                if c.value.as_ref().is_some_and(Value::is_number) || self.limits.contains_key(field)
                 {
-                    out.query = Some(query);
+                    ui.menu_button("异常阈值", |ui| self.rule_editor(ui, field));
+                }
+                if ui.button("导出完整属性历史 CSV…").clicked() {
+                    self.export_field(out, field);
                     ui.close_menu();
                 }
-            }
-            if ui
-                .button(if pin {
-                    "取消固定"
-                } else {
-                    "跨节点固定属性"
-                })
-                .clicked()
-            {
-                self.revision += 1;
-                self.data.table = None;
-                if !self.pinned.remove(field) {
-                    self.pinned.insert(field.clone());
-                }
-                ui.close_menu();
-            }
+            });
         });
         resp.on_hover_ui(|ui| {
             ui.strong(format!("{} · {}", field.topic, field.name));
@@ -1386,8 +1529,16 @@ impl Panel {
             if let Some(r) = c.sample {
                 ui.label(stamp(f.ix.time(f.b, r)));
             }
-            ui.weak("单击打开历史 · Ctrl+单击叠加 · 双击复制 · 右键过滤");
+            ui.weak("图钉切换监视 · 单击历史 · Ctrl+单击叠加 · 双击复制 · 右键过滤");
         });
+    }
+    fn close_history(&mut self) {
+        self.fields.clear();
+        self.max = false;
+        self.mini = false;
+        if self.mode == Mode::Changes {
+            self.mode = Mode::All;
+        }
     }
     fn history(&mut self, ui: &mut Ui, f: &Frame, favorites: &[Item], out: &mut Outcome) {
         let mut close = false;
@@ -1409,28 +1560,67 @@ impl Panel {
                         self.max = !self.max;
                         self.mini = false;
                     }
-                    if !self.max
-                        && ui
-                            .small_button(if self.mini { "展开" } else { "收起" })
+                    if !self.max {
+                        if ui
+                            .small_button(if self.history_float {
+                                "停靠"
+                            } else {
+                                "浮动"
+                            })
                             .clicked()
-                    {
-                        self.mini = !self.mini;
+                        {
+                            self.history_float = !self.history_float;
+                            self.mini = false;
+                        }
+                        if !self.history_float
+                            && ui
+                                .small_button(if self.mini { "展开" } else { "收起" })
+                                .clicked()
+                        {
+                            self.mini = !self.mini;
+                        }
                     }
-                    if ui
-                        .small_button(if self.list { "曲线" } else { "表格" })
-                        .on_hover_text("切换主属性的曲线与逐条采样")
-                        .clicked()
-                    {
-                        self.list = !self.list;
-                        self.mini = false;
-                        self.data.focus_table = None;
+                    for (list, stats, title) in [
+                        (false, false, "曲线"),
+                        (true, false, "表格"),
+                        (false, true, "统计"),
+                    ] {
+                        if ui
+                            .selectable_label(
+                                (self.list, self.history_stats) == (list, stats),
+                                title,
+                            )
+                            .clicked()
+                        {
+                            self.list = list;
+                            self.history_stats = stats;
+                            self.mini = false;
+                            self.data.focus_table = None;
+                        }
                     }
                     ui.menu_button("＋", |ui| self.favorite_menu(ui, f, favorites, false))
                         .response
                         .on_hover_text("添加跨节点属性");
-                    ui.toggle_value(&mut self.hold, "锁定")
-                        .on_hover_text("切换节点时保留当前曲线");
+                    if !self.list && !self.history_stats {
+                        if let Some((a, b)) = self.data.chart.selection {
+                            if ui
+                                .small_button("筛选选区")
+                                .on_hover_text("在当前时钟下打开选中时间范围内所有 Topic 的消息")
+                                .clicked()
+                            {
+                                out.range = Some((a, b, f.ix.clock));
+                            }
+                        }
+                        if ui
+                            .small_button("缩小")
+                            .on_hover_text("缩小时间轴范围内的曲线")
+                            .clicked()
+                        {
+                            self.data.chart.zoom_out();
+                        }
+                    }
                     if !self.list
+                        && !self.history_stats
                         && ui
                             .small_button("复位")
                             .on_hover_text(
@@ -1447,7 +1637,7 @@ impl Panel {
                                 self.export_field(out, field)
                             }
                         }
-                    } else if self.fields.len() > 1 {
+                    } else if !self.history_stats && self.fields.len() > 1 {
                         ui.checkbox(&mut self.normalize, "独立刻度");
                     }
                     if let Some(h) = f.hist {
@@ -1471,13 +1661,7 @@ impl Panel {
                 })
             });
         if close {
-            self.fields.clear();
-            self.hold = false;
-            self.max = false;
-            self.mini = false;
-            if self.mode == Mode::Changes {
-                self.mode = Mode::All
-            }
+            self.close_history();
             return;
         }
         if self.mini {
@@ -1514,7 +1698,7 @@ impl Panel {
             self.fields.swap(0, i);
             return;
         }
-        if self.fields.is_empty() {
+        if self.fields.is_empty() || self.data.history.key.as_ref() != Some(&self.fields) {
             return;
         }
         if self.list {
@@ -1526,6 +1710,27 @@ impl Panel {
             self.data.history.status(ui, "正在读取属性历史");
             return;
         };
+        if self.history_stats {
+            ScrollArea::vertical()
+                .id_salt("series_stats")
+                .show(ui, |ui| {
+                    for (i, (series, summary)) in h.series.iter().zip(&h.summaries).enumerate() {
+                        if ui
+                            .selectable_label(
+                                i == 0,
+                                RichText::new(&series.name).color(series.color),
+                            )
+                            .on_hover_text("设为主属性")
+                            .clicked()
+                            && i < self.fields.len()
+                        {
+                            self.fields.swap(0, i);
+                        }
+                        ui.label(summary);
+                    }
+                });
+            return;
+        }
         let t = f.ix.time(f.b, self.row);
         let state = &mut self.data.chart;
         state.set_cursor(t, self.row as usize);

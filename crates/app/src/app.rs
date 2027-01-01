@@ -13,6 +13,7 @@ mod spaces;
 mod tabs;
 mod undo;
 pub(crate) mod workspace_ui;
+use crate::mcap_snapshot::HistoryTarget;
 use background::Edit;
 mod text_tools;
 use std::collections::{HashMap, HashSet};
@@ -80,6 +81,7 @@ pub struct NeoLogApp {
     tail: crate::ordinary::Follow,
     focus_reading: bool,
     workbench: crate::text_workbench::Workbench,
+    saved_stats: (bool, bool),
     inspector: crate::log_fields::Inspector,
     facets: crate::log_fields::Browser,
     notes: crate::annotations::Notes,
@@ -136,8 +138,6 @@ pub struct NeoLogApp {
     global_focus: bool,
     analysis: analysis::Analysis,
     global_error: Option<String>,
-    stats_open: bool,
-    stats_cache: stats::StatsCache,
     navigation: navigation::History,
     top_row: usize,
     last_scroll_offset: f32,
@@ -159,13 +159,10 @@ pub struct NeoLogApp {
     sidebar_guard: bool,
     sidebar_width: f32,
     sidebar_pinned: bool,
-    workspace_page: bool,
-    browser: mcap_tree::Browser,
-    browser_doc: Option<DocId>,
+    mcap_favorites: Vec<mcap_tree::Item>,
     ros: definitions::Library,
     ros_diagnostics: Option<diagnostics::Window>,
     mcap_health_doc: Option<DocId>,
-    mcap_topic_selected: HashMap<DocId, HashSet<String>>,
     mcap_topic_presets: Vec<config::TopicPreset>,
     mcap_topic_preset_open: bool,
     mcap_topic_preset_doc: Option<DocId>,
@@ -456,7 +453,6 @@ impl NeoLogApp {
         app.record_leaf();
         if let Some(&view) = app.active.last() {
             app.restore_position(app.navigation.position(view));
-            app.workspace_page = app.active_bag().is_none();
         }
         app.arm_watch();
         app
@@ -478,6 +474,12 @@ impl NeoLogApp {
 
         let saved_structure = session.structure_rev();
         let tab_seed = active.first().copied();
+        let mut workbench = crate::text_workbench::Workbench::new(&ui_prefs);
+        if tab_seed.and_then(|id| session.view(id)).is_some_and(
+            |v| matches!(v.base,Base::Doc(d) if session.doc(d).and_then(|doc|doc.bag()).is_some()),
+        ) {
+            workbench.close();
+        }
         Self {
             loader: Loader::default(),
             probe: None,
@@ -524,7 +526,8 @@ impl NeoLogApp {
             report: None,
             tail: Default::default(),
             focus_reading: false,
-            workbench: Default::default(),
+            saved_stats: (workbench.statistics_open(), workbench.floating()),
+            workbench,
             inspector: Default::default(),
             facets: Default::default(),
             notes: crate::annotations::Notes::new(),
@@ -590,8 +593,6 @@ impl NeoLogApp {
             global_focus: false,
             analysis: Default::default(),
             global_error: None,
-            stats_open: ui_prefs.stats_open.unwrap_or(false),
-            stats_cache: stats::StatsCache::default(),
             navigation: Default::default(),
             top_row: 0,
             last_scroll_offset: 0.0,
@@ -613,13 +614,10 @@ impl NeoLogApp {
             sidebar_guard: false,
             sidebar_width: ui_prefs.sidebar_width.unwrap_or(338).clamp(290, 800) as f32,
             sidebar_pinned: ui_prefs.sidebar_pinned.unwrap_or(false),
-            workspace_page: false,
-            browser: mcap_tree::Browser::new(user.mcap_favorites),
-            browser_doc: None,
+            mcap_favorites: user.mcap_favorites,
             ros: definitions::Library::load(),
             ros_diagnostics: None,
             mcap_health_doc: None,
-            mcap_topic_selected: HashMap::new(),
             mcap_topic_preset_open: false,
             mcap_topic_preset_doc: None,
             mcap_topic_preset_name: String::new(),
@@ -1560,7 +1558,7 @@ impl NeoLogApp {
             find_history: self.find_history.clone(),
             presets: self.presets.clone(),
             topic_presets: self.mcap_topic_presets.clone(),
-            mcap_favorites: self.browser.favorites.clone(),
+            mcap_favorites: self.mcap_favorites.clone(),
         };
         if let Err(error) = config::save_user(&state) {
             self.status = error;
@@ -1930,7 +1928,7 @@ impl NeoLogApp {
                                 ("Ctrl+Shift+O", "打开目录，并用通配符跟上新文件"),
                                 ("F5", "从磁盘重新加载全部文件"),
                                 ("F6","显示 / 收起当前视图时间导航"),
-                                ("F7","显示 / 收起查找结果与分析工作台"),
+                                ("F7","显示 / 收起查找、统计与分析工作台"),
                                 ("F8","显示 / 收起字段详情与对比"),
                                 ("F11","专注阅读 / 恢复工作区"),
                                 ("Ctrl+L","编辑过滤条件"),
@@ -1987,7 +1985,7 @@ impl NeoLogApp {
                                 ("Ctrl++ / Ctrl+-", "增大 / 减小字号"),
                                 ("Ctrl+0", "恢复默认字号"),
                                 ("☰ 菜单", "打开、查找在标签条上；其余命令在 ☰ 里"),
-                                ("显示菜单", "过滤栏、跟随、阅读方式（原文/换行/折叠/分列）、统计窗口"),
+                                ("显示菜单", "过滤栏、跟随、阅读方式（原文/换行/折叠/分列）、统计工作台"),
                                 ("主题菜单", "深色 / 浅色 / 高对比，立即生效并随界面配置保存"),
                             ],
                         );
@@ -2291,7 +2289,6 @@ impl NeoLogApp {
         self.wrap_cache = Default::default();
         self.fold_cache = Default::default();
         self.row_cache = Default::default();
-        self.stats_cache = Default::default();
         self.workbench = Default::default();
         self.facets = Default::default();
         if let Some(next) = self.tab_mru.first().copied() {
@@ -2404,19 +2401,27 @@ impl NeoLogApp {
     }
 
     fn switch_to(&mut self, path: Vec<ViewId>) {
+        if self.active.first() != path.first() {
+            let next_bag = path
+                .first()
+                .and_then(|&id| self.session.view(id))
+                .and_then(|v| match v.base {
+                    Base::Doc(doc) => self.session.doc(doc)?.bag().map(|_| doc),
+                    _ => None,
+                });
+            if next_bag != self.active_bag() {
+                self.mcap_analysis.collapse();
+                self.workbench.close();
+            }
+        }
         if self.active.last() != path.last() {
             self.monitor.stopped = None;
             self.tail = Default::default();
         }
         self.tabs.reveal = true;
-        let changed = self.active.first() != path.first();
         self.active = path;
         if let Some(&root) = self.active.first() {
             self.touch_mru(root);
-        }
-        if changed {
-            self.browser_doc = self.active_bag();
-            self.workspace_page = self.browser_doc.is_none();
         }
         self.record_leaf();
         self.filter_error = None;
@@ -2499,7 +2504,7 @@ impl NeoLogApp {
         self.fold_cache = log_view::FoldCache::default();
         self.columns_cache = log_view::ColumnsCache::default();
         self.row_cache = log_view::RowCache::default();
-        self.stats_cache = stats::StatsCache::default();
+        self.workbench.stats = stats::StatsCache::default();
         self.find_cache = FindCache::default();
 
         self.global_error = None;
@@ -3138,16 +3143,6 @@ impl NeoLogApp {
         }
     }
 
-    fn set_stats(&mut self, on: bool) {
-        self.stats_open = on;
-        self.status = if on {
-            "已打开统计窗口 · 可拖动/缩放，不占用日志宽度".to_string()
-        } else {
-            "已关闭统计窗口".to_string()
-        };
-        self.save_ui_prefs();
-    }
-
     fn set_filter_bar(&mut self, on: bool) {
         self.filter_bar_open = on;
         self.status = if on {
@@ -3417,7 +3412,8 @@ impl NeoLogApp {
             snapshot_layout: serde_json::to_string(&self.snapshots.layout).ok(),
             analysis_layout: serde_json::to_string(&self.mcap_analysis.layout).ok(),
             sidebar_pinned: Some(self.sidebar_pinned),
-            stats_open: Some(self.stats_open),
+            stats_open: Some(self.workbench.statistics_open()),
+            workbench_float: Some(self.workbench.floating()),
             filter_bar_open: Some(self.filter_bar_open),
             warn_bg: stored_rgb(colors.warn_bg, theme::LevelColors::DEFAULT.warn_bg),
             error_bg: stored_rgb(colors.error_bg, theme::LevelColors::DEFAULT.error_bg),
@@ -3626,7 +3622,7 @@ impl NeoLogApp {
 
     fn toggle_analysis(&mut self) {
         if self.workbench.open {
-            self.workbench.open = false;
+            self.workbench.close();
             return;
         }
         if !self.mcap_analysis.is_open() && self.active_bag().is_none() && !self.active.is_empty() {
@@ -3711,7 +3707,7 @@ impl NeoLogApp {
         if ui
             .checkbox(
                 &mut analysis,
-                theme::marked(theme::ICON_STATS, "查找结果与分析工作台    F7"),
+                theme::marked(theme::ICON_STATS, "查找、统计与分析工作台    F7"),
             )
             .changed()
         {
@@ -3785,14 +3781,6 @@ impl NeoLogApp {
                 self.set_reading(choice);
                 ui.close_menu();
             }
-        }
-        let mut stats = self.stats_open;
-        if ui
-            .checkbox(&mut stats, theme::marked(theme::ICON_STATS, "统计窗口"))
-            .on_hover_text("浮动窗口，可拖动/缩放，不占用日志宽度")
-            .changed()
-        {
-            self.set_stats(stats);
         }
         ui.separator();
         if menu_item(
@@ -3934,7 +3922,6 @@ impl NeoLogApp {
             self.highlight_selection();
         }
         if menu_item(ui, theme::ICON_HIGHLIGHT, "规则与项目方案", None, true) {
-            self.workspace_page = true;
             self.tool_page = 2;
             self.set_sidebar(true);
         }
@@ -4066,27 +4053,24 @@ impl NeoLogApp {
                     .doc(doc)
                     .and_then(|d| d.mcap())
                     .is_some_and(|c| c.error.is_some());
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(if warning { "⚠ Topic" } else { "Topic" }).color(
-                                if warning {
-                                    theme::ink(Severity::Warn.color())
-                                } else {
-                                    p.accent_strong
-                                },
-                            ),
+                if !active
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(if warning { "⚠ Topic" } else { "Topic" }).color(
+                                    if warning {
+                                        theme::ink(Severity::Warn.color())
+                                    } else {
+                                        p.accent_strong
+                                    },
+                                ),
+                            )
+                            .frame(false),
                         )
-                        .frame(false),
-                    )
-                    .on_hover_text("浏览 Topic、节点和属性 · 双击数值绘图")
-                    .clicked()
+                        .on_hover_text("浏览 Topic、节点和属性 · 双击数值绘图")
+                        .clicked()
                 {
-                    if self.sidebar_open && !self.workspace_page {
-                        self.set_sidebar(false);
-                    } else {
-                        self.show_topics(doc);
-                    }
+                    self.show_topics(doc);
                 }
             }
             action = self.file_tabs(ui);
@@ -4111,7 +4095,8 @@ impl NeoLogApp {
                 0.
             };
             let width = (space - info - 200.).max(60.);
-            let levels = stats::cached_levels(&mut self.stats_cache, &self.session, v, ui.ctx());
+            let levels =
+                stats::cached_levels(&mut self.workbench.stats, &self.session, v, ui.ctx());
             let before = self.filter_input.clone();
             let r = self.query_bar.editor(
                 ui,
@@ -4143,15 +4128,6 @@ impl NeoLogApp {
             ui.menu_button("▾", |ui| {
                 if menu_item(
                     ui,
-                    theme::ICON_DERIVE,
-                    "新建过滤子视图",
-                    Some("Enter"),
-                    true,
-                ) {
-                    self.fork_active();
-                }
-                if menu_item(
-                    ui,
                     theme::ICON_REPLACE,
                     "更新当前视图",
                     None,
@@ -4166,10 +4142,6 @@ impl NeoLogApp {
                     self.fork_from(v, self.filter_input.clone(), true);
                 }
                 ui.separator();
-                if menu_item(ui, theme::ICON_PRESET, "保存或使用预设", None, true) {
-                    self.preset_name = truncate_chars(self.filter_input.trim(), 24);
-                    self.preset_open = true;
-                }
                 ui.menu_button("最近的查询", |ui| {
                     egui::ScrollArea::vertical()
                         .max_height(280.)
@@ -4209,7 +4181,7 @@ impl NeoLogApp {
         self.related = Some(crate::related::Related::new(
             &self.session,
             line,
-            self.mcap_topic_selected.get(&line.doc),
+            self.snapshots.checked(line.doc),
         ));
     }
 
@@ -4226,7 +4198,46 @@ impl NeoLogApp {
         }
     }
 
+    fn open_snapshot_history(
+        &mut self,
+        curves: mcap_tree::Curves,
+        target: HistoryTarget,
+        source: Option<usize>,
+    ) {
+        let doc = curves.doc;
+        let Some(root) = doc_root(&self.session, doc).or_else(|| self.session.create_doc_view(doc))
+        else {
+            return;
+        };
+        self.checkpoint();
+        self.side_view = None;
+        if self.active.as_slice() != [root] {
+            self.set_active_path(vec![root]);
+        }
+        self.mcap_analysis.collapse();
+        self.snapshots.request_history(curves, target, source);
+    }
     fn open_mcap_history(&mut self, doc: DocId, kind: HistoryKind, side: bool) {
+        if !side {
+            if let HistoryKind::Changes { topic, field } | HistoryKind::Samples { topic, field } =
+                &kind
+            {
+                let samples = matches!(kind, HistoryKind::Samples { .. });
+                self.open_snapshot_history(
+                    mcap_tree::Curves {
+                        doc,
+                        fields: vec![(topic.clone(), field.clone())],
+                    },
+                    if samples {
+                        HistoryTarget::Samples
+                    } else {
+                        HistoryTarget::Changes
+                    },
+                    None,
+                );
+                return;
+            }
+        }
         let root = if let Some(root) = doc_root(&self.session, doc) {
             root
         } else if let Some(root) = self.session.create_doc_view(doc) {
@@ -4305,21 +4316,21 @@ impl NeoLogApp {
             }
             Action::Raw(line) => self.inspect_payload(line),
             Action::Related(line) => self.open_time_window(line),
-            Action::History(line, field) => self.open_mcap_history(
-                line.doc,
-                HistoryKind::Changes {
-                    topic: topic(line),
-                    field,
-                },
-                false,
-            ),
-            Action::Plot(line, field) => self.open_curves(
+            Action::History(line, field) => self.open_snapshot_history(
                 mcap_tree::Curves {
                     doc: line.doc,
                     fields: vec![(topic(line), field)],
                 },
-                false,
-                false,
+                HistoryTarget::Changes,
+                Some(line.line as usize),
+            ),
+            Action::Plot(line, field) => self.open_snapshot_history(
+                mcap_tree::Curves {
+                    doc: line.doc,
+                    fields: vec![(topic(line), field)],
+                },
+                HistoryTarget::Curve,
+                Some(line.line as usize),
             ),
         }
     }
@@ -4343,7 +4354,7 @@ impl NeoLogApp {
         for action in actions {
             match action {
                 mcap_analysis::AnalysisAction::Drop(curves) => {
-                    self.open_curves(curves, true, false)
+                    self.open_snapshot_history(curves, HistoryTarget::Overlay, None)
                 }
                 mcap_analysis::AnalysisAction::Jump(line) => {
                     self.activate_doc_line(line.doc, line.line);
@@ -4415,8 +4426,8 @@ impl NeoLogApp {
             return;
         };
         let mut topics: Vec<String> = self
-            .mcap_topic_selected
-            .get(&doc)
+            .snapshots
+            .checked(doc)
             .map(|selected| selected.iter().cloned().collect())
             .unwrap_or_default();
         topics.sort();
@@ -4460,127 +4471,33 @@ impl NeoLogApp {
     }
 
     fn show_topics(&mut self, doc: DocId) {
-        self.browser_doc = Some(doc);
-        self.workspace_page = false;
-        self.sidebar_open = true;
-        self.sidebar_guard = true;
+        if let Some(root) = doc_root(&self.session, doc) {
+            self.side_view = None;
+            if self.active.as_slice() != [root] {
+                self.set_active_path(vec![root]);
+            }
+            self.snapshots.show_topics(doc);
+        }
     }
 
-    fn mcap_panel(&mut self, ui: &mut Ui, doc: DocId) {
-        let Some(file) = self.session.doc(doc) else {
-            return;
-        };
-        let Some(bag) = file.bag() else {
-            return;
-        };
-        let catalog = bag.catalog();
-        let mut next_doc = None;
-        egui::ComboBox::from_id_salt("tree-doc")
-            .selected_text(RichText::new(truncate_chars(&file.short_name(), 32)).strong())
-            .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                for other in self
-                    .session
-                    .docs()
-                    .iter()
-                    .filter(|item| item.bag().is_some())
-                {
-                    if ui
-                        .selectable_label(doc == other.id, other.short_name())
-                        .on_hover_text(other.path.display().to_string())
-                        .clicked()
-                    {
-                        next_doc = Some(other.id);
-                    }
-                }
-            });
-        ui.weak(format!(
-            "{} 行 · {} 个 Topic · {} 个节点",
-            catalog.message_lines,
-            catalog.topics.len(),
-            catalog.nodes.len()
-        ));
-        if let Some(error) = &catalog.error {
-            ui.add(
-                egui::Label::new(RichText::new(error).color(theme::ink(Severity::Warn.color())))
-                    .truncate(),
-            )
-            .on_hover_text(error);
-        }
-        let mut preset = false;
-        let mut analysis = false;
-        ui.horizontal_wrapped(|ui| {
-            if ui.small_button("健康摘要").clicked() {
-                self.mcap_health_doc = Some(doc);
-            }
-            if bag.ros_channels().next().is_some() && ui.small_button("消息定义…").clicked() {
-                self.ros.open(
-                    &self.session,
-                    doc,
-                    self.selected
-                        .filter(|l| l.doc == doc)
-                        .map(|l| l.line as usize),
-                );
-            }
-            if bag.ros_channels().next().is_some() && ui.small_button("解析诊断").clicked() {
-                self.ros_diagnostics = Some(diagnostics::Window::new(file));
-            }
-            analysis = ui.small_button("分析工作台").clicked();
-            preset = ui.small_button("Topic 预设…").clicked();
-        });
-        let checked = self.mcap_topic_selected.entry(doc).or_default();
-        let mut open = None;
-        if !checked.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("已选 {} 项", checked.len()));
-                if ui.small_button("打开").clicked() {
-                    open = Some(checked.iter().cloned().collect::<Vec<_>>());
-                }
-                preset |= ui.small_button("保存").clicked();
-                if ui.small_button("清空").clicked() {
-                    checked.clear();
-                }
-            });
-        }
-        let action = self
-            .browser
-            .show(ui, doc, bag.generation(), catalog, checked);
-        if let Some(id) = next_doc {
-            self.browser_doc = Some(id);
-            self.activate_doc(id);
-        }
-        if analysis {
-            self.checkpoint();
-            self.mcap_analysis.open_for(doc);
-        }
-        if preset {
-            self.mcap_topic_preset_doc = Some(doc);
-            self.mcap_topic_preset_name.clear();
-            self.mcap_topic_preset_open = true;
-        }
-        let open_requested = open.is_some();
-        if let Some(topics) = open {
-            self.open_mcap_topics(doc, &topics);
-        }
-        if !self.sidebar_pinned
-            && (open_requested
-                || matches!(
-                    action,
-                    Some(
-                        mcap_tree::Action::History(_)
-                            | mcap_tree::Action::Compare(_)
-                            | mcap_tree::Action::Filter(..)
-                    )
-                ))
-        {
-            self.sidebar_open = false;
-        }
+    fn catalog_action(&mut self, doc: DocId, action: mcap_tree::Action) {
         match action {
-            Some(mcap_tree::Action::History(kind)) => self.open_mcap_history(doc, kind, false),
-            Some(mcap_tree::Action::Compare(kind)) => self.open_mcap_history(doc, kind, true),
-            Some(mcap_tree::Action::Plot(curves, add)) => self.open_curves(curves, add, false),
-            Some(mcap_tree::Action::Anomalies(curves)) => self.open_curves(curves, false, true),
-            Some(mcap_tree::Action::Filter(topic, field, value)) => {
+            mcap_tree::Action::History(kind) => self.open_mcap_history(doc, kind, false),
+            mcap_tree::Action::Compare(kind) => self.open_mcap_history(doc, kind, true),
+            mcap_tree::Action::Plot(curves, add) => self.open_snapshot_history(
+                curves,
+                if add {
+                    HistoryTarget::Overlay
+                } else {
+                    HistoryTarget::Curve
+                },
+                None,
+            ),
+            mcap_tree::Action::Anomalies(curves) => {
+                self.checkpoint();
+                self.status = self.mcap_analysis.open_rule_fields(curves, false);
+            }
+            mcap_tree::Action::Filter(topic, field, value) => {
                 if let Some(root) =
                     doc_root(&self.session, doc).or_else(|| self.session.create_doc_view(doc))
                 {
@@ -4588,35 +4505,14 @@ impl NeoLogApp {
                     self.fork_from(root, query, false);
                 }
             }
-            Some(mcap_tree::Action::FavoritesChanged) => self.save_user_state(),
-            None => {}
+            mcap_tree::Action::FavoritesChanged => self.save_user_state(),
+            mcap_tree::Action::Focus(_) => {}
         }
     }
 
-    fn open_curves(&mut self, curves: mcap_tree::Curves, add: bool, anomalies: bool) {
-        self.checkpoint();
-        self.status = self.mcap_analysis.open_fields(curves, add, anomalies);
-    }
-
     fn sidebar(&mut self, ui: &mut Ui) {
-        let doc = self
-            .browser_doc
-            .filter(|&id| self.session.doc(id).and_then(|d| d.bag()).is_some())
-            .or_else(|| self.active_bag())
-            .or_else(|| {
-                self.session
-                    .docs()
-                    .iter()
-                    .find(|file| file.bag().is_some())
-                    .map(|file| file.id)
-            });
         ui.horizontal(|ui| {
-            if doc.is_some() {
-                ui.selectable_value(&mut self.workspace_page, false, "MCAP");
-                ui.selectable_value(&mut self.workspace_page, true, "工作区");
-            } else {
-                ui.strong("工作区");
-            }
+            ui.strong("工作区");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .small_button("×")
@@ -4637,40 +4533,36 @@ impl NeoLogApp {
             });
         });
         ui.separator();
-        if let Some(doc) = doc.filter(|_| !self.workspace_page) {
-            self.mcap_panel(ui, doc);
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                for (i, label) in ["文件", "字段", "高亮", "书签"].iter().enumerate() {
-                    ui.selectable_value(&mut self.tool_page, i, *label);
-                }
-            });
-            ui.separator();
-            match self.tool_page {
-                1 => {
-                    if let Some(&v) = self.active.last() {
-                        if let Some(a) = self.facets.show(ui, &self.session, v) {
-                            if !self.sidebar_pinned {
-                                self.set_sidebar(false);
-                            }
-                            self.text_action(v, a);
+        ui.horizontal_wrapped(|ui| {
+            for (i, label) in ["文件", "字段", "高亮", "书签"].iter().enumerate() {
+                ui.selectable_value(&mut self.tool_page, i, *label);
+            }
+        });
+        ui.separator();
+        match self.tool_page {
+            1 => {
+                if let Some(&v) = self.active.last() {
+                    if let Some(a) = self.facets.show(ui, &self.session, v) {
+                        if !self.sidebar_pinned {
+                            self.set_sidebar(false);
                         }
+                        self.text_action(v, a);
                     }
                 }
-                3 => self.bookmarks_panel(ui),
-                page => {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("workspace-files", page))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if page == 2 {
-                                self.schemes_panel(ui);
-                                self.rules_panel(ui);
-                            } else {
-                                self.files_panel(ui);
-                            }
-                        });
-                }
+            }
+            3 => self.bookmarks_panel(ui),
+            page => {
+                egui::ScrollArea::vertical()
+                    .id_salt(("workspace-files", page))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if page == 2 {
+                            self.schemes_panel(ui);
+                            self.rules_panel(ui);
+                        } else {
+                            self.files_panel(ui);
+                        }
+                    });
             }
         }
     }
@@ -4894,62 +4786,6 @@ impl NeoLogApp {
         }
     }
 
-    fn stats_window(&mut self, ctx: &egui::Context) {
-        if !self.stats_open {
-            return;
-        }
-        let mut open = true;
-        let mut action = None;
-        egui::Window::new("统计")
-            .id(egui::Id::new("stats-window"))
-            .open(&mut open)
-            .resizable(true)
-            .default_width(320.0)
-            .default_height(420.0)
-            .default_pos(egui::pos2(
-                ctx.screen_rect().right() - 360.0,
-                ctx.screen_rect().top() + 96.0,
-            ))
-            .frame(egui::Frame::window(&ctx.style()).fill(theme::p().chrome))
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("stats-scroll")
-                    .auto_shrink([false, false])
-                    .max_height(540.0)
-                    .show(ui, |ui| match self.active.last().copied() {
-                        Some(view) => {
-                            action = stats::show(ui, &self.session, view, &mut self.stats_cache);
-                        }
-                        None => {
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("打开日志后可查看统计").color(theme::p().dim));
-                        }
-                    });
-            });
-        if !open {
-            self.set_stats(false);
-            return;
-        }
-        match action {
-            Some(stats::Action::Jump { row, note }) => {
-                if let Some(view) = self.active.last().copied() {
-                    if let Some(line) = self.session.line_ref(view, row) {
-                        self.checkpoint();
-                        self.selected = Some(line);
-                        self.selection = None;
-                        self.pending_scroll = Some(log_view::Scroll::Row(row));
-                        self.status = note;
-                    }
-                }
-            }
-            Some(stats::Action::Filter(query)) => {
-                self.filter_input = query;
-                self.fork_active();
-            }
-            None => {}
-        }
-    }
-
     fn rules_panel(&mut self, ui: &mut Ui) {
         let rules: Vec<_> = self
             .session
@@ -5038,6 +4874,101 @@ impl NeoLogApp {
         }
     }
 
+    fn apply_snapshot_outcome(
+        &mut self,
+        ctx: &egui::Context,
+        doc: DocId,
+        out: crate::mcap_snapshot::Outcome,
+    ) {
+        // Commit the outgoing cursor before any action restores a different view.
+        if let Some(line) = out.line {
+            self.selected = Some(LineRef::new(doc, line));
+            self.top_row = line;
+            self.bottom_row = line;
+            self.selection = None;
+            self.details.side = false;
+            self.pending_scroll = None;
+        }
+        if self.focus_reading
+            && (out.analysis
+                || matches!(
+                    &out.catalog,
+                    Some(mcap_tree::Action::Anomalies(_) | mcap_tree::Action::Compare(_))
+                ))
+        {
+            self.toggle_focus_reading();
+        }
+        if out.analysis {
+            self.checkpoint();
+            self.mcap_analysis.open_for(doc);
+        }
+        if out.preset {
+            self.mcap_topic_preset_doc = Some(doc);
+            self.mcap_topic_preset_name.clear();
+            self.mcap_topic_preset_open = true;
+        }
+        if let Some(topics) = out.topics {
+            self.open_mcap_topics(doc, &topics);
+        }
+        if let Some(action) = out.catalog {
+            self.catalog_action(doc, action);
+        }
+        if let Some(q) = out.draft {
+            self.history.record(undo::Change::Draft(
+                self.active[0],
+                std::mem::replace(&mut self.filter_input, q),
+            ));
+            self.filter_error = None;
+            self.focus_filter();
+            ctx.request_repaint();
+        }
+        if out.filter {
+            self.focus_filter();
+        }
+        if out.directories {
+            self.ros.open_directories();
+        }
+        if out.health {
+            self.mcap_health_doc = Some(doc);
+        }
+        if out.diagnose {
+            self.start_diagnostics(doc);
+        }
+        if let Some(line) = out.definition {
+            self.ros.open(&self.session, doc, Some(line));
+        }
+        if let Some(line) = out.bookmark {
+            self.session.toggle_bookmark(LineRef::new(doc, line));
+        }
+        if let Some(query) = out.query {
+            self.fork_from(self.active[0], query, false);
+        }
+        if let Some(request) = out.export {
+            self.export_history(doc, request);
+        }
+        if out.favorites_changed {
+            self.save_user_state();
+        }
+        if out.save {
+            self.save_ui_prefs();
+        }
+        if out.checkpoint {
+            self.save_session(true);
+        }
+        if let Some((start, end, clock)) = out.range {
+            self.handle_analysis_actions(vec![mcap_analysis::AnalysisAction::OpenRange {
+                doc,
+                start,
+                end,
+                topics: vec![],
+                clock,
+            }]);
+        }
+        if out.messages {
+            self.snapshots.enable(doc, false);
+        }
+    }
+
     fn main_view(&mut self, ui: &mut Ui) {
         if self.session.roots().is_empty() {
             self.empty_state(ui);
@@ -5063,48 +4994,10 @@ impl NeoLogApp {
                 .selected
                 .filter(|l| l.doc == doc)
                 .map(|l| l.line as usize);
-            let out = self.snapshots.show(
-                ui,
-                &self.session,
-                doc,
-                selected,
-                &mut self.browser.favorites,
-            );
-            if out.diagnose {
-                self.start_diagnostics(doc);
-            }
-            if let Some(line) = out.definition {
-                self.ros.open(&self.session, doc, Some(line));
-            }
-            if let Some(line) = out.line {
-                self.selected = Some(LineRef::new(doc, line));
-                self.top_row = line;
-                self.bottom_row = line;
-                self.selection = None;
-                self.details.side = false;
-                self.pending_scroll = None;
-            }
-            if let Some(line) = out.bookmark {
-                self.session.toggle_bookmark(LineRef::new(doc, line));
-            }
-            if let Some(query) = out.query {
-                self.fork_from(self.active[0], query, false);
-            }
-            if let Some(request) = out.export {
-                self.export_history(doc, request);
-            }
-            if out.favorites_changed {
-                self.save_user_state();
-            }
-            if out.save {
-                self.save_ui_prefs();
-            }
-            if out.checkpoint {
-                self.save_session(true);
-            }
-            if out.messages {
-                self.snapshots.enable(doc, false);
-            }
+            let out =
+                self.snapshots
+                    .show(ui, &self.session, doc, selected, &mut self.mcap_favorites);
+            self.apply_snapshot_outcome(ui.ctx(), doc, out);
             return;
         }
         self.split_frame(ui.ctx());
@@ -6128,7 +6021,7 @@ impl NeoLogApp {
         let mut save = false;
         let mut apply = None;
         let mut remove = None;
-        let selected_count = self.mcap_topic_selected.get(&doc).map_or(0, HashSet::len);
+        let selected_count = self.snapshots.checked(doc).map_or(0, HashSet::len);
         egui::Window::new("MCAP Topic 显示预设")
             .anchor(Align2::CENTER_TOP, [0.0, 96.0])
             .collapsible(false)
@@ -6472,10 +6365,9 @@ impl NeoLogApp {
 
     fn status_bar(&mut self, ui: &mut Ui) {
         theme::hairline(ui);
-        let levels =
-            self.active.last().copied().map(|view| {
-                stats::cached_levels(&mut self.stats_cache, &self.session, view, ui.ctx())
-            });
+        let levels = self.active.last().copied().map(|view| {
+            stats::cached_levels(&mut self.workbench.stats, &self.session, view, ui.ctx())
+        });
         let mut filter_level = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -6600,6 +6492,9 @@ impl eframe::App for NeoLogApp {
             self.global_window(ctx);
             self.help_window(ctx);
             self.payload_window(ctx);
+            self.mcap_health_window(ctx);
+            self.mcap_topic_preset_window(ctx);
+            self.export_window(ctx);
             self.related_window(ctx);
             self.highlight_window(ctx);
             return;
@@ -6642,6 +6537,11 @@ impl eframe::App for NeoLogApp {
         self.message_panel(ctx);
         self.read_prefs.dock_details = ctx.data(|d| d.get_temp(dock)).unwrap_or_default();
         self.text_panel(ctx);
+        let stats = (self.workbench.statistics_open(), self.workbench.floating());
+        if stats != self.saved_stats {
+            self.saved_stats = stats;
+            self.save_ui_prefs();
+        }
         let layout = self.mcap_analysis.layout;
         let analysis_actions = self.mcap_analysis.show(ctx, &self.session, self.selected);
         self.handle_analysis_actions(analysis_actions);
@@ -6761,11 +6661,8 @@ impl eframe::App for NeoLogApp {
                     },
                     true,
                 );
-                if !self.sidebar_pinned {
-                    self.sidebar_open = false;
-                }
             } else {
-                self.open_curves((*drag).clone(), false, false);
+                self.open_snapshot_history((*drag).clone(), HistoryTarget::Curve, None);
             }
         }
         self.quick_ui(ctx, body);
@@ -6773,7 +6670,6 @@ impl eframe::App for NeoLogApp {
         self.find_overlay(ctx, body);
         self.show_peek(ctx);
         self.palette_ui(ctx);
-        self.stats_window(ctx);
         self.filter_help_window(ctx);
         self.level_color_window(ctx);
         self.preset_window(ctx);
@@ -7166,6 +7062,117 @@ fn floor_char(text: &str, mut idx: usize) -> usize {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn snapshot_commands_preserve_the_destination_and_focus() {
+        use crate::mcap_snapshot::Outcome;
+        let s = crate::test_bag::session("snapshot-actions");
+        let root = s.roots()[0];
+        let ctx = egui::Context::default();
+        let mut app =
+            NeoLogApp::with_session(s, vec![root], Default::default(), Default::default());
+        app.apply_snapshot_outcome(
+            &ctx,
+            0,
+            Outcome {
+                line: Some(2),
+                topics: Some(vec!["/b".into()]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(app.active.len(), 2);
+        let child = app.active[1];
+        assert_eq!(app.session.visible_len(child), 1);
+        assert_eq!(app.selected, None);
+        assert_eq!(app.top_row, 0);
+        assert!(app.pending_scroll.is_some());
+        app.set_active_path(vec![root]);
+        assert_eq!(app.selected, Some(LineRef::new(0, 2)));
+        app.selected = Some(LineRef::new(0, 1));
+        app.open_mcap_history(0, HistoryKind::Topic("/a".into()), false);
+        let messages = app.active[1];
+        app.selected = Some(LineRef::new(0, 0));
+        app.set_active_path(vec![root]);
+        app.apply_snapshot_outcome(
+            &ctx,
+            0,
+            Outcome {
+                line: Some(1),
+                catalog: Some(mcap_tree::Action::History(HistoryKind::Topic("/a".into()))),
+                ..Default::default()
+            },
+        );
+        assert_eq!(app.active[1], messages);
+        assert_eq!(app.selected, Some(LineRef::new(0, 0)));
+        app.set_active_path(vec![root]);
+        app.focus_reading = true;
+        app.apply_snapshot_outcome(
+            &ctx,
+            0,
+            Outcome {
+                analysis: true,
+                ..Default::default()
+            },
+        );
+        assert!(!app.focus_reading && app.mcap_analysis.is_open());
+        app.toggle_analysis();
+        app.focus_reading = true;
+        app.apply_snapshot_outcome(
+            &ctx,
+            0,
+            Outcome {
+                catalog: Some(mcap_tree::Action::Compare(HistoryKind::Topic("/a".into()))),
+                ..Default::default()
+            },
+        );
+        assert!(!app.focus_reading);
+        assert_eq!(app.side_view, Some(messages));
+        app.side_view = None;
+        app.focus_reading = true;
+        app.filter_bar_open = true;
+        let q = "field:topic=/a AND \"attr:pos.x>1\"";
+        app.apply_snapshot_outcome(
+            &ctx,
+            0,
+            Outcome {
+                draft: Some(q.into()),
+                ..Default::default()
+            },
+        );
+        assert!(app.filter_focus && !app.focus_reading);
+        assert_eq!(app.filter_input, q);
+        assert_eq!(app.active, vec![root]);
+        let filtered = app.session.fork_view(root, &app.filter_input).unwrap();
+        assert_eq!(app.session.visible_len(filtered), 1);
+        assert_eq!(app.session.line_ref(filtered, 0), Some(LineRef::new(0, 2)));
+    }
+
+    #[test]
+    fn f7_uses_the_current_file_without_leaking_old_panels() {
+        let mut s = crate::test_bag::session("f7-mixed");
+        let bag = s.roots()[0];
+        let d = s.open_text("mixed.log", "hello\n");
+        let log = s.create_doc_view(d).unwrap();
+        let mut app = NeoLogApp::with_session(
+            s,
+            vec![log],
+            config::UiPrefs {
+                stats_open: Some(true),
+                workbench_float: Some(false),
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        assert!(app.workbench.statistics_open() && !app.workbench.floating());
+        app.set_active_path(vec![bag]);
+        assert!(!app.workbench.open);
+        app.toggle_analysis();
+        assert!(app.mcap_analysis.is_open());
+        app.set_active_path(vec![log]);
+        assert!(!app.mcap_analysis.is_open());
+        app.toggle_analysis();
+        assert!(app.workbench.statistics_open());
+    }
 
     #[test]
     fn initial_mcap_view_uses_root_for_sensors_and_rosout() {

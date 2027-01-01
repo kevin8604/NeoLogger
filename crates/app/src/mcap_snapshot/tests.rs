@@ -212,7 +212,18 @@ fn click_history(s: Session, key: &str, topic: &str) {
     }
     let labels = render(&mut ws, None);
     if key == "drive.speed" {
-        assert!(labels.iter().any(|(s, _)| s == "消息定义"));
+        assert!(!labels.iter().any(|(s, _)| s == "消息定义"));
+        let more = labels.iter().find(|(s, _)| s == "⋯").unwrap().1;
+        for pressed in [true, false] {
+            render(&mut ws, Some((more, pressed)));
+        }
+        render(&mut ws, None);
+        let menu = render(&mut ws, None);
+        assert!(menu.iter().any(|(s, _)| s == "消息定义"), "{menu:?}");
+        for pressed in [true, false] {
+            render(&mut ws, Some((more, pressed)));
+        }
+        render(&mut ws, None);
         let node = labels.iter().find(|(s, _)| s == "motor").unwrap().1;
         for pressed in [true, false] {
             render(&mut ws, Some((node, pressed)));
@@ -466,10 +477,15 @@ fn session_roundtrip_keeps_inspector_without_saving_payloads() {
         line: Some(2),
         row: 2,
         fields: vec![field.clone(), metric("test", "/b", "pos.x")],
-        pinned: HashSet::from([field.clone()]),
+        desk: Desk {
+            watches: vec![Watch {
+                field: field.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
         align: Align::Nearest,
         list: true,
-        hold: true,
         anchors: [Some(Anchor::new(&ix, b, 0)), Some(Anchor::new(&ix, b, 2))],
         ..Default::default()
     };
@@ -495,7 +511,7 @@ fn session_roundtrip_keeps_inspector_without_saving_payloads() {
     let saved = &restored.panels[&0];
     assert_eq!(saved.fields.len(), 2);
     assert_eq!(saved.pair(&ix, b), Some((0, 2)));
-    assert!(saved.pinned.contains(&field) && saved.hold && saved.list);
+    assert!(saved.desk.watches[0].field == field && saved.list);
     assert_eq!(saved.limits[&field].low, Some(-10.));
     assert_eq!(saved.zoom, Some((970_000_000, 1_040_000_000)));
     assert!(saved.data.index.data.is_none());
@@ -561,15 +577,34 @@ fn real_buttons_switch_between_comparison_table_and_overview() {
             );
         }
     };
+    click(&mut ws, "Topic");
+    assert!(matches!(ws.panels[&0].page, Some(mcap_tree::Page::Topics)));
+    click(&mut ws, "收藏");
+    assert!(matches!(
+        ws.panels[&0].page,
+        Some(mcap_tree::Page::Favorites)
+    ));
+    click(&mut ws, "最近");
+    click(&mut ws, "节点");
+    assert!(ws.panels[&0].page.is_none());
+    click(&mut ws, "⋯");
     click(&mut ws, "设 A");
     click(&mut ws, "00:00:01.050");
     click(&mut ws, "设 B");
     click(&mut ws, "仅差异");
     click(&mut ws, "pos.x · /a");
+    click(&mut ws, "统计");
+    assert!(ws.panels[&0].history_stats);
+    click(&mut ws, "浮动");
+    assert!(ws.panels[&0].history_float);
+    click(&mut ws, "停靠");
+    assert!(!ws.panels[&0].history_float);
     click(&mut ws, "表格");
     click(&mut ws, "1970-01-01 00:00:00.950000000");
     assert_eq!(ws.panels[&0].line, Some(0));
-    click(&mut ws, "导航");
+    click(&mut ws, "⋯");
+    click(&mut ws, "时间导航条");
+    click(&mut ws, "⋯");
     assert!(ws.layout.overview);
     click(&mut ws, "⇄");
     let (b, ix) = inspect(&s);
@@ -1001,4 +1036,101 @@ fn floating_attribute_tools_render_and_seek_across_topics() {
     d.navigation = true;
     click(&mut ws, "最大 3");
     assert_eq!(ws.panels[&0].line, Some(2));
+}
+
+#[test]
+fn old_pins_merge_into_watches_once_preserving_aliases_and_visibility() {
+    let a = metric("test", "/a", "pos.x");
+    let b = metric("test", "/b", "pos.x");
+    let mut p: Panel = serde_json::from_value(serde_json::json!({
+        "pinned":[a,b],"desk":{"watches":[{"field":a,"alias":"速度"}]}
+    }))
+    .unwrap();
+    p.migrate_watches();
+    p.migrate_watches();
+    p.sync_watch_rows();
+    assert_eq!(p.desk.watches.len(), 2);
+    assert_eq!(p.desk.watches[0].alias, "速度");
+    assert_eq!(p.data.watch_rank[&b], 1);
+    p.desk.hide_rows = true;
+    p.sync_watch_rows();
+    assert!(p.data.watch_rank.is_empty());
+    assert_eq!(p.desk.watches.len(), 2);
+    assert!(!p.toggle_watch(&b));
+    assert_eq!(p.desk.watches.len(), 1);
+    assert!(serde_json::to_value(&p).unwrap().get("pinned").is_none());
+}
+#[test]
+fn history_requests_share_fields_and_full_track_statistics() {
+    let s = crate::test_bag::session("unified-history");
+    let (b, ix) = inspect(&s);
+    let mut p = Panel::default();
+    let req = |topic: &str, target| HistoryRequest {
+        fields: vec![(topic.into(), "pos.x".into())],
+        target,
+        source: None,
+    };
+    p.resolve_history(&ix, b, req("/a", HistoryTarget::Samples));
+    assert!(p.list && p.fields.len() == 1);
+    p.resolve_history(&ix, b, req("/b", HistoryTarget::Overlay));
+    p.resolve_history(&ix, b, req("/b", HistoryTarget::Overlay));
+    assert_eq!(p.fields.len(), 2);
+    let fields = p
+        .fields
+        .iter()
+        .map(|f| (f.clone(), egui::Color32::WHITE))
+        .collect::<Vec<_>>();
+    let history = History::build(&ix, b, &fields, &Default::default());
+    assert_eq!(history.summaries.len(), 2);
+    assert!(history.summaries.iter().all(|s| s.contains("均值")));
+    p.resolve_history(&ix, b, req("/b", HistoryTarget::Changes));
+    assert!(p.mode == Mode::Changes && !p.list && p.fields.len() == 1);
+}
+
+#[test]
+fn details_open_on_the_selected_publisher_when_topics_are_shared() {
+    let s = crate::test_bag::custom(
+        "shared-topic",
+        &[
+            (1, 100, r#"{"node":"one","v":1}"#),
+            (1, 200, r#"{"node":"two","v":2}"#),
+        ],
+    );
+    let (b, ix) = inspect(&s);
+    let mut p = Panel {
+        node: "one".into(),
+        ..Default::default()
+    };
+    p.resolve_history(
+        &ix,
+        b,
+        HistoryRequest {
+            fields: vec![("/a".into(), "v".into())],
+            target: HistoryTarget::Curve,
+            source: Some(1),
+        },
+    );
+    assert_eq!(p.fields, vec![metric("two", "/a", "v")]);
+    assert_eq!(p.row, 1);
+    assert_eq!(p.node, "two");
+    p.select_node("one");
+    assert_eq!(p.fields, vec![metric("two", "/a", "v")]);
+}
+
+#[test]
+fn overlay_reveals_curves_from_a_collapsed_table_or_statistics() {
+    let a = metric("test", "/a", "pos.x");
+    let b = metric("test", "/b", "pos.x");
+    for list in [false, true] {
+        let mut p = Panel {
+            fields: vec![a.clone()],
+            mini: true,
+            list,
+            history_stats: !list,
+            ..Default::default()
+        };
+        p.toggle_curve(&b);
+        assert_eq!(p.fields, vec![a.clone(), b.clone()]);
+        assert!(!p.mini && !p.list && !p.history_stats);
+    }
 }

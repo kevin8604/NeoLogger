@@ -113,7 +113,7 @@ pub(super) fn layout(p: &Panel, s: &Snapshot, ids: Vec<usize>) -> Vec<AttrRow> {
     let mut pages = HashSet::new();
     for i in ids {
         let c = &s.cells[i];
-        if p.tree_mode && !p.pinned.contains(&c.field) {
+        if p.tree_mode && !p.data.watch_rank.contains_key(&c.field) {
             groups
                 .entry((&c.field.node, &c.field.topic))
                 .or_insert_with(Branch::default)

@@ -501,7 +501,6 @@ impl NeoLogApp {
             |a| a.step_mark(true, false),
         );
         cmd("查看全部书签", "bookmarks", "", log, false, |a| {
-            a.workspace_page = true;
             a.tool_page = 3;
             a.set_sidebar(true);
         });

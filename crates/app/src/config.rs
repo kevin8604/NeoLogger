@@ -98,6 +98,7 @@ pub struct UiPrefs {
     pub analysis_layout: Option<String>,
     pub sidebar_pinned: Option<bool>,
     pub stats_open: Option<bool>,
+    pub workbench_float: Option<bool>,
     pub filter_bar_open: Option<bool>,
     pub warn_bg: Option<Rgb>,
     pub error_bg: Option<Rgb>,
@@ -129,6 +130,7 @@ fn parse_ui(text: &str) -> UiPrefs {
             "sidebar_pinned" => prefs.sidebar_pinned = parse_bool(value),
             "sidebar" => prefs.sidebar_open = parse_bool(value),
             "stats" => prefs.stats_open = parse_bool(value),
+            "workbench_float" => prefs.workbench_float = parse_bool(value),
             "filter_bar" => prefs.filter_bar_open = parse_bool(value),
             "warn_bg" => prefs.warn_bg = parse_rgb(value),
             "error_bg" => prefs.error_bg = parse_rgb(value),
@@ -196,6 +198,9 @@ pub fn save_ui(prefs: &UiPrefs) -> Result<(), String> {
     }
     if let Some(open) = prefs.stats_open {
         text.push_str(&format!("stats={}\n", open as u8));
+    }
+    if let Some(floating) = prefs.workbench_float {
+        text.push_str(&format!("workbench_float={}\n", floating as u8));
     }
     if let Some(open) = prefs.filter_bar_open {
         text.push_str(&format!("filter_bar={}\n", open as u8));

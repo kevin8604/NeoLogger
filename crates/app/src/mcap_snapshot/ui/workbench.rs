@@ -10,20 +10,24 @@ impl Panel {
             &mut self.desk.watching,
             format!("监视 {}", self.desk.watches.len()),
         );
-        ui.toggle_value(&mut self.desk.conditions, "条件");
-        ui.toggle_value(&mut self.desk.navigation, "异常定位");
+        ui.menu_button("异常", |ui| {
+            if ui.button("变化和异常定位").clicked() {
+                self.desk.navigation = true;
+                ui.close_menu();
+            }
+            ui.menu_button("阈值与间隔", |ui| self.settings(ui));
+        });
         self.visual_menu(ui);
     }
     fn open_field(&mut self, ix: &Index, field: &Field, layout: &mut Layout) {
         if ix.stream(field).is_none() {
             return;
         }
+        self.page = None;
         self.select_node(&field.node);
         self.anchors = [None, None];
-        self.carry = None;
-        self.hold = false;
         self.mode = Mode::All;
-        self.mini = false;
+        self.show_curves();
         self.max = false;
         self.tree_mode = true;
         self.tree_search.clear();
@@ -62,30 +66,16 @@ impl Panel {
             })
             .clicked()
         {
-            if let Some(i) = pos {
-                self.desk.watches.remove(i);
-            } else {
-                self.desk.watches.push(Watch {
-                    field: field.clone(),
-                    group: self.desk.group.clone().unwrap_or_default(),
-                    ..Default::default()
-                });
+            if self.toggle_watch(field) {
                 self.desk.watching = true;
             }
-            out.save = true;
+            out.checkpoint = true;
             return true;
         }
         false
     }
     pub(super) fn field_actions(&mut self, ui: &mut Ui, c: &Cell, out: &mut Outcome) {
         if self.watch_button(ui, &c.field, false, out) {
-            ui.close_menu();
-        }
-        self.condition_menu(ui, c);
-        if ui.button("变化和异常导航").clicked() {
-            self.fields = vec![c.field.clone()];
-            self.mini = false;
-            self.desk.navigation = true;
             ui.close_menu();
         }
     }
@@ -120,11 +110,13 @@ impl Panel {
                 .default_pos(pos2(30., 180.))
                 .open(&mut open)
                 .show(ui.ctx(), |ui| self.watch_ui(ui, f, &ix, layout, out));
+            if !open {
+                out.checkpoint = true;
+            }
             self.desk.watching = open;
         } else {
             self.data.desk.watch = Default::default();
         }
-        self.query_window(ui, out);
         self.navigation_window(ui, f, ix, out);
     }
     fn search_ui(
@@ -213,6 +205,16 @@ impl Panel {
     ) {
         let d = &mut self.desk;
         ui.horizontal_wrapped(|ui| {
+            let mut inline = !d.hide_rows;
+            if ui
+                .checkbox(&mut inline, "属性表置顶")
+                .on_hover_text("关闭监视浮窗后仍在属性表显示监视项")
+                .changed()
+            {
+                d.hide_rows = !inline;
+                out.checkpoint = true;
+            }
+
             ui.add(
                 egui::TextEdit::singleline(&mut d.plan)
                     .desired_width(100.)
@@ -232,7 +234,6 @@ impl Panel {
             {
                 d.plans.insert(name, d.watches.clone());
                 out.checkpoint = true;
-                out.save = true;
             }
             ui.menu_button("载入", |ui| {
                 if d.plans.is_empty() {
@@ -242,9 +243,9 @@ impl Panel {
                     if ui.button(name).clicked() {
                         d.plan = name.clone();
                         d.watches = items.clone();
+                        out.checkpoint = true;
                         d.group = None;
                         d.edit = None;
-                        out.save = true;
                         ui.close_menu();
                     }
                 }
@@ -258,7 +259,6 @@ impl Panel {
             {
                 d.plans.remove(d.plan.trim());
                 out.checkpoint = true;
-                out.save = true;
             }
             let groups = d
                 .watches
@@ -296,19 +296,22 @@ impl Panel {
                     ("单位", &mut w.unit),
                 ] {
                     ui.label(k);
-                    out.save |= ui
-                        .add(egui::TextEdit::singleline(v).desired_width(80.))
-                        .changed();
+                    let edit = ui.add(egui::TextEdit::singleline(v).desired_width(80.));
+                    out.checkpoint |= edit.lost_focus();
                 }
                 let mut fixed = w.precision.is_some();
                 if ui.checkbox(&mut fixed, "小数位").changed() {
                     w.precision = fixed.then_some(2);
-                    out.save = true;
+                    out.checkpoint = true;
                 }
                 if let Some(v) = &mut w.precision {
-                    out.save |= ui.add(egui::DragValue::new(v).range(0..=12)).changed();
+                    let edit = ui.add(egui::DragValue::new(v).range(0..=12));
+                    out.checkpoint |= edit.drag_stopped()
+                        || edit.lost_focus()
+                        || (edit.changed() && !edit.dragged());
                 }
                 if ui.button("完成").clicked() {
+                    out.checkpoint = true;
                     d.edit = None;
                     d.group = None;
                 }
@@ -342,10 +345,7 @@ impl Panel {
                     .filter(|v| ix.stream(v).is_some())
                     .cloned()
                     .collect();
-                self.hold = true;
-                self.carry = None;
-                self.list = false;
-                self.mini = false;
+                self.show_curves();
                 self.normalize = true;
             }
         });
@@ -442,11 +442,11 @@ impl Panel {
         }
         if let Some(i) = remove {
             self.desk.watches.remove(i);
-            out.save = true;
+            out.checkpoint = true;
         } else if let Some((a, b)) = reorder {
             let item = self.desk.watches.remove(a);
             self.desk.watches.insert(b, item);
-            out.save = true;
+            out.checkpoint = true;
         }
         if let Some(field) = select {
             self.open_field(ix, &field, layout);
@@ -464,7 +464,7 @@ fn neighbours(rows: &[u32], row: u32) -> [Option<u32>; 3] {
     ]
 }
 impl Panel {
-    fn condition_menu(&mut self, ui: &mut Ui, c: &Cell) {
+    pub(super) fn condition_menu(&mut self, ui: &mut Ui, c: &Cell, out: &mut Outcome) {
         ui.menu_button("生成属性条件", |ui| {
             let key = neolog_core::filter::attribute_path(&c.field.name);
             let suffix = match self.clock {
@@ -500,76 +500,11 @@ impl Panel {
             for (title, term) in options {
                 if ui.button(title).on_hover_text(&term).clicked() {
                     let topic = neolog_core::topics_query(std::slice::from_ref(&c.field.topic));
-                    self.desk.query = format!("{topic} AND \"{term}\"");
-                    self.desk.conditions = true;
+                    out.draft = Some(format!("{topic} AND \"{term}\""));
                     ui.close_menu();
                 }
             }
         });
-    }
-    fn query_window(&mut self, ui: &Ui, out: &mut Outcome) {
-        if !self.desk.conditions {
-            return;
-        }
-        let mut open = true;
-        egui::Window::new("属性条件查询")
-            .id(ui.id().with("condition"))
-            .default_width(535.)
-            .open(&mut open)
-            .show(ui.ctx(), |ui| {
-                let q = &mut self.desk.query;
-                let response = ui.add(
-                    egui::TextEdit::singleline(q)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("attr:enabled=true AND attr:speed>50"),
-                );
-                ui.weak("比较同节点同 Topic 的相邻消息。默认录制时间，可用 @publish 或 @header。");
-                ui.horizontal_wrapped(|ui| {
-                    for term in [
-                        "attr:speed=50..80",
-                        "changed:mode",
-                        "exists:code",
-                        "delta:speed>10",
-                        "rate@header:speed>2",
-                        "transition:mode=idle->run",
-                    ] {
-                        if ui
-                            .small_button(term)
-                            .on_hover_text("追加示例条件")
-                            .clicked()
-                        {
-                            if !q.is_empty() {
-                                q.push_str(" AND ");
-                            }
-                            q.push_str(term);
-                        }
-                    }
-                });
-                let result = neolog_core::filter::parse_query(q);
-                if let Err(e) = &result {
-                    ui.colored_label(alarm(), e);
-                }
-                ui.horizontal(|ui| {
-                    let ok = !q.trim().is_empty() && result.is_ok();
-                    let enter =
-                        response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui
-                        .add_enabled(ok, egui::Button::new("筛选到子视图"))
-                        .clicked()
-                        || (ok && enter)
-                    {
-                        out.query = Some(q.clone());
-                        self.desk.conditions = false;
-                    }
-                    if ui.button("复制").clicked() {
-                        ui.ctx().copy_text(q.clone());
-                    }
-                    if ui.button("清空").clicked() {
-                        q.clear();
-                    }
-                });
-            });
-        self.desk.conditions &= open;
     }
     fn navigation_window(&mut self, ui: &Ui, f: &Frame, ix: Arc<Index>, out: &mut Outcome) {
         if !self.desk.navigation {
@@ -593,7 +528,7 @@ impl Panel {
                 if let Some(step) = &mut self.desk.step {
                     *step = step.max(0.);
                 }
-                out.save |= old != self.revision || old_step != self.desk.step;
+                out.checkpoint |= old != self.revision || old_step != self.desk.step;
                 if self.data.history.key.as_ref() != Some(&self.fields) {
                     return;
                 }

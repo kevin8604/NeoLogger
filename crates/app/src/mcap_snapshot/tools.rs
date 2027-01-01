@@ -14,7 +14,7 @@ pub(super) struct SnapshotKey {
 }
 
 /// Ties on the recording clock are common. Keep the exact physical ID as well.
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Anchor {
     line: u32,
     time: i64,
@@ -46,16 +46,19 @@ impl Panel {
         }
         self.revision += 1;
     }
+    pub(super) fn show_curves(&mut self) {
+        self.mini = false;
+        self.list = false;
+        self.history_stats = false;
+    }
     pub(super) fn toggle_curve(&mut self, field: &Field) {
         if self.fields.contains(field) {
             self.fields.retain(|k| k != field);
         } else {
             self.fields.push(field.clone());
-            self.hold = true;
-            self.mini = false;
+            self.show_curves();
         }
         if self.fields.is_empty() {
-            self.hold = false;
             self.max = false;
             if self.mode == Mode::Changes {
                 self.mode = Mode::All

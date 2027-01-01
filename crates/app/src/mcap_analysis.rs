@@ -23,7 +23,6 @@ const COLORS: [Color32; 8] = [
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tab {
     #[default]
-    Curves,
     Frequency,
     Correlation,
     Clock,
@@ -85,9 +84,7 @@ struct Dataset {
     key: DatasetKey,
     topics: Vec<McapTopic>,
     curves_key: Option<CurvesKey>,
-    plot_key: Option<CurvesKey>,
     series: Vec<McapSeries>,
-    plot: Arc<Vec<chart::PlotSeries>>,
     timing_key: Option<TimingKey>,
     timing: Option<McapTiming>,
     frequency_plot: Arc<Vec<chart::PlotSeries>>,
@@ -175,10 +172,6 @@ pub struct AnalysisState {
     topic: String,
     field: String,
     selected: Vec<SeriesKey>,
-    threshold: String,
-    normalize: bool,
-    show_legend: bool,
-    curve: chart::ChartState,
     timing_topic: String,
     late_factor: String,
     frequency: chart::ChartState,
@@ -206,15 +199,11 @@ impl Default for AnalysisState {
             expanded: false,
             plot_height: 330.,
             doc: None,
-            tab: Tab::Curves,
+            tab: Tab::Frequency,
             clock: McapClock::HeaderStamp,
             topic: String::new(),
             field: String::new(),
             selected: Vec::new(),
-            threshold: String::new(),
-            normalize: false,
-            show_legend: true,
-            curve: chart::ChartState::default(),
             timing_topic: String::new(),
             late_factor: "2.0".to_string(),
             frequency: chart::ChartState::default(),
@@ -264,7 +253,6 @@ impl AnalysisState {
             self.topic.clear();
             self.field.clear();
             self.timing_topic.clear();
-            self.curve = chart::ChartState::default();
             self.frequency = chart::ChartState::default();
             self.bias = chart::ChartState::default();
             self.correlation = CorrelationState::default();
@@ -275,25 +263,15 @@ impl AnalysisState {
         self.open = true;
     }
 
-    pub fn open_fields(
-        &mut self,
-        request: crate::mcap_tree::Curves,
-        add: bool,
-        anomalies: bool,
-    ) -> String {
+    pub fn open_rule_fields(&mut self, request: crate::mcap_tree::Curves, add: bool) -> String {
         if request.fields.is_empty() {
             return "请选择数值属性".into();
         }
         self.open_for(request.doc);
         self.needs_seed = false;
-        self.tab = if anomalies {
-            Tab::Anomalies
-        } else {
-            Tab::Curves
-        };
+        self.tab = Tab::Anomalies;
         if !add {
             self.selected.clear();
-            self.curve = chart::ChartState::default();
             self.last_log_line = None;
         }
         for (topic, field) in request.fields {
@@ -319,9 +297,8 @@ impl AnalysisState {
             return None;
         }
         let plot = match self.tab {
-            Tab::Frequency => &self.frequency,
             Tab::Clock => &self.bias,
-            _ => &self.curve,
+            _ => &self.frequency,
         };
         Some(Bookmark {
             doc: self.doc?,
@@ -362,9 +339,8 @@ impl AnalysisState {
             return;
         }
         let plot = match b.tab {
-            Tab::Frequency => &mut self.frequency,
             Tab::Clock => &mut self.bias,
-            _ => &mut self.curve,
+            _ => &mut self.frequency,
         };
         plot.view = b.view;
         plot.selection = b.range;
@@ -380,7 +356,6 @@ impl AnalysisState {
             return;
         }
         self.clock = clock;
-        self.curve = chart::ChartState::default();
         self.frequency = chart::ChartState::default();
         self.bias = chart::ChartState::default();
         self.correlation.center = None;
@@ -392,7 +367,6 @@ impl AnalysisState {
         if self.doc != Some(doc) {
             return;
         }
-        self.curve = chart::ChartState::default();
         self.frequency = chart::ChartState::default();
         self.bias = chart::ChartState::default();
         self.correlation = CorrelationState::default();
@@ -465,7 +439,6 @@ impl AnalysisState {
                     ui.horizontal_wrapped(|ui| {
                         self.doc_selector(ui, session);
                         for (tab, label) in [
-                            (Tab::Curves, "时序曲线"),
                             (Tab::Frequency, "频率诊断"),
                             (Tab::Correlation, "跨 Topic 关联"),
                             (Tab::Clock, "时间偏差"),
@@ -479,7 +452,6 @@ impl AnalysisState {
                     self.ensure_data(session);
                     self.sync_log_cursor(session, selected_line);
                     match self.tab {
-                        Tab::Curves => self.curves(ui, session, &mut actions),
                         Tab::Frequency => self.frequency_view(ui, session, &mut actions),
                         Tab::Correlation => self.correlation_view(ui, session, &mut actions),
                         Tab::Clock => self.clock_view(ui, session, &mut actions),
@@ -654,7 +626,6 @@ impl AnalysisState {
             return;
         }
         let time = bag.clock_time(line.line as usize, self.clock);
-        self.curve.set_cursor(time, line.line as usize);
         self.frequency.set_cursor(time, line.line as usize);
         self.bias.set_cursor(time, line.line as usize);
         if let Some(data) = &self.data {
@@ -667,105 +638,6 @@ impl AnalysisState {
                 self.correlation.center_line = Some(line.line as usize);
             }
         }
-    }
-
-    fn curves(&mut self, ui: &mut Ui, session: &Session, actions: &mut Vec<AnalysisAction>) {
-        self.ensure_data(session);
-        if self.expanded || self.layout.mode == Dock::Float || self.selected.is_empty() {
-            self.series_controls(ui);
-        } else {
-            ui.collapsing(format!("曲线设置 ({})", self.selected.len()), |ui| {
-                self.series_controls(ui)
-            });
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.label("时间轴");
-            egui::ComboBox::from_id_salt("mcap-analysis-clock")
-                .selected_text(clock_label(self.clock))
-                .show_ui(ui, |ui| {
-                    for clock in [
-                        McapClock::HeaderStamp,
-                        McapClock::LogTime,
-                        McapClock::PublishTime,
-                    ] {
-                        if ui
-                            .selectable_label(self.clock == clock, clock_label(clock))
-                            .clicked()
-                        {
-                            self.set_clock(clock);
-                        }
-                    }
-                });
-            ui.checkbox(&mut self.normalize, "各曲线独立归一化");
-            ui.checkbox(&mut self.show_legend, "图例");
-            ui.label("阈值");
-            ui.add(egui::TextEdit::singleline(&mut self.threshold).desired_width(80.0));
-            if ui.small_button("重置缩放").clicked() {
-                self.curve.reset_view();
-            }
-            if ui.small_button("缩小").clicked() {
-                self.curve.zoom_out();
-            }
-        });
-        if self.show_legend {
-            ui.horizontal_wrapped(|ui| {
-                let selected = self.selected.clone();
-                for (index, key) in selected.iter().enumerate() {
-                    ui.label(
-                        RichText::new(format!("{} · {}", key.topic, key.field))
-                            .color(COLORS[index % COLORS.len()])
-                            .size(11.0),
-                    );
-                }
-            });
-        }
-        let options = chart::PlotOptions {
-            threshold: parse_optional_f64(&self.threshold),
-            normalize: self.normalize,
-            height: self.plot_height,
-        };
-        let action = self
-            .data
-            .as_ref()
-            .and_then(|data| chart::show_shared(ui, &data.plot, &mut self.curve, options));
-        if let Some(chart::PlotAction::Jump(line)) = action {
-            if let Some(doc) = self.doc {
-                actions.push(AnalysisAction::Jump(LineRef {
-                    doc,
-                    line: line as u32,
-                }));
-            }
-        }
-        if let Some((start, end)) = self.curve.selection {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!(
-                    "已框选 {} → {}（{:.3}s）",
-                    format_ts(start),
-                    format_ts(end),
-                    (end - start) as f64 / 1e9
-                ));
-                if ui.button("生成该时段全部消息视图").clicked() {
-                    if let Some(doc) = self.doc {
-                        actions.push(AnalysisAction::OpenRange {
-                            doc,
-                            start,
-                            end,
-                            topics: Vec::new(),
-                            clock: self.clock,
-                        });
-                    }
-                }
-                if ui.small_button("清除").clicked() {
-                    self.curve.selection = None;
-                }
-            });
-        }
-        ui.label(
-            RichText::new("滚轮缩放 · 拖拽平移 · Shift+拖拽框选 · 单击曲线跳回日志")
-                .size(10.5)
-                .color(theme::p().faint),
-        );
-        let _ = session;
     }
 
     fn series_controls(&mut self, ui: &mut Ui) {
@@ -948,8 +820,8 @@ impl AnalysisState {
             );
         });
         let options = chart::PlotOptions {
-            threshold: None,
             normalize: false,
+            threshold: None,
             height: self.plot_height,
         };
         if let Some(chart::PlotAction::Jump(line)) = self.data.as_ref().and_then(|data| {
@@ -1225,8 +1097,8 @@ impl AnalysisState {
             metric(ui, "负发布偏差", Some(summary.negative_publish.to_string()));
         });
         let options = chart::PlotOptions {
-            threshold: parse_optional_f64(&self.bias_threshold_ms),
             normalize: false,
+            threshold: parse_optional_f64(&self.bias_threshold_ms),
             height: self.plot_height,
         };
         if let Some(chart::PlotAction::Jump(line)) = self
@@ -1431,9 +1303,7 @@ impl AnalysisState {
             key,
             topics: bag.catalog().topics.clone(),
             curves_key: None,
-            plot_key: None,
             series: Vec::new(),
-            plot: Arc::new(Vec::new()),
             timing_key: None,
             timing: None,
             frequency_plot: Arc::new(Vec::new()),
@@ -1467,40 +1337,8 @@ impl AnalysisState {
                 .iter()
                 .map(|selected| series(bag, &selected.topic, &selected.field, key.clock))
                 .collect();
-            data.curves_key = Some(key.clone());
+            data.curves_key = Some(key);
         }
-        if self.tab == Tab::Curves {
-            self.refresh_plot(key);
-        }
-    }
-
-    fn refresh_plot(&mut self, key: CurvesKey) {
-        let Some(data) = self.data.as_mut() else {
-            return;
-        };
-        if data.plot_key.as_ref() == Some(&key) {
-            return;
-        }
-        data.plot = Arc::new(
-            data.series
-                .iter()
-                .enumerate()
-                .map(|(index, series)| chart::PlotSeries {
-                    name: format!("{} · {}", series.topic, series.field),
-                    color: COLORS[index % COLORS.len()],
-                    points: series
-                        .points
-                        .iter()
-                        .map(|point| chart::PlotPoint {
-                            time_ns: point.time_ns,
-                            value: point.value,
-                            line: point.line,
-                        })
-                        .collect(),
-                })
-                .collect(),
-        );
-        data.plot_key = Some(key);
     }
 
     fn ensure_data(&mut self, session: &Session) {
@@ -1510,7 +1348,6 @@ impl AnalysisState {
         };
         let dataset = data.key;
         match self.tab {
-            Tab::Curves => self.ensure_series(session),
             Tab::Frequency => {
                 let key = TimingKey {
                     dataset,
@@ -2033,55 +1870,34 @@ mod tests {
     use neolog_core::{McapEvent, Severity};
 
     #[test]
-    fn tree_charts_replace_append_and_restore_without_default_seeding() {
+    fn tree_rule_fields_replace_append_and_restore_without_default_seeding() {
         let mut state = AnalysisState::default();
         let request = |doc, field: &str| crate::mcap_tree::Curves {
             doc,
             fields: vec![("/imu".into(), field.into())],
         };
-        state.open_fields(request(1, "x"), false, false);
-        state.open_fields(request(1, "y"), true, false);
-        state.open_fields(request(1, "y"), true, false);
+        state.open_rule_fields(request(1, "x"), false);
+        state.open_rule_fields(request(1, "y"), true);
+        state.open_rule_fields(request(1, "y"), true);
         assert!(!state.needs_seed);
         assert_eq!(state.selected.len(), 2);
-        state.curve.view = Some((20, 40));
-        state.curve.selection = Some((21, 30));
-        state.curve.set_cursor(24, 7);
+        state.tab = Tab::Frequency;
+        state.frequency.view = Some((20, 40));
+        state.frequency.selection = Some((21, 30));
+        state.frequency.set_cursor(24, 7);
         let saved = state.bookmark();
-        state.open_fields(request(2, "z"), true, true);
+        state.open_rule_fields(request(2, "z"), true);
         assert_eq!(state.selected.len(), 1);
         assert_eq!(state.tab, Tab::Anomalies);
         state.restore(saved, None);
         assert_eq!(state.doc, Some(1));
-        assert_eq!(state.tab, Tab::Curves);
+        assert_eq!(state.tab, Tab::Frequency);
         assert_eq!(state.selected.len(), 2);
-        assert_eq!(state.curve.view, Some((20, 40)));
-        assert_eq!(state.curve.selection, Some((21, 30)));
-        assert_eq!(state.curve.cursor_line, Some(7));
+        assert_eq!(state.frequency.view, Some((20, 40)));
+        assert_eq!(state.frequency.selection, Some((21, 30)));
+        assert_eq!(state.frequency.cursor_line, Some(7));
         state.restore(None, None);
         assert!(!state.open);
-    }
-
-    fn empty_dataset(key: DatasetKey) -> Dataset {
-        Dataset {
-            key,
-            topics: Vec::new(),
-            curves_key: None,
-            plot_key: None,
-            series: Vec::new(),
-            plot: Arc::new(Vec::new()),
-            timing_key: None,
-            timing: None,
-            frequency_plot: Arc::new(Vec::new()),
-            correlation_key: None,
-            correlation_events: Vec::new(),
-            clock_key: None,
-            clock_points: Vec::new(),
-            clock_summary: Default::default(),
-            clock_plot: Arc::new(Vec::new()),
-            anomalies_key: None,
-            anomalies: Vec::new(),
-        }
     }
 
     fn events() -> Vec<McapEvent> {
@@ -2143,8 +1959,7 @@ mod tests {
     #[test]
     fn analysis_clock_change_discards_the_previous_clock_selection() {
         let mut state = AnalysisState::default();
-        state.curve.selection = Some((10, 20));
-        state.curve.set_cursor(15, 3);
+        state.frequency.selection = Some((10, 20));
         state.frequency.set_cursor(15, 3);
         state.bias.set_cursor(15, 3);
         state.last_log_line = Some(LineRef::new(0, 3));
@@ -2154,9 +1969,8 @@ mod tests {
         state.set_clock(McapClock::PublishTime);
 
         assert_eq!(state.clock, McapClock::PublishTime);
-        assert_eq!(state.curve.selection, None);
-        assert!(state.curve.view.is_none());
-        assert!(state.curve.cursor_ns.is_none());
+        assert_eq!(state.frequency.selection, None);
+        assert!(state.frequency.view.is_none());
         assert!(state.frequency.cursor_ns.is_none());
         assert!(state.bias.cursor_ns.is_none());
         assert_eq!(state.last_log_line, None);
@@ -2171,10 +1985,9 @@ mod tests {
             doc: Some(7),
             ..AnalysisState::default()
         };
-        state.curve.set_cursor(15, 3);
         state.frequency.set_cursor(15, 3);
         state.bias.set_cursor(15, 3);
-        state.curve.selection = Some((10, 20));
+        state.frequency.selection = Some((10, 20));
         state.last_log_line = Some(LineRef::new(7, 3));
         state.correlation.center = Some(1);
         state.correlation.center_line = Some(3);
@@ -2184,10 +1997,9 @@ mod tests {
         state.invalidate_doc_anchors(7);
 
         assert_eq!(state.last_log_line, None);
-        assert!(state.curve.cursor_ns.is_none());
         assert!(state.frequency.cursor_ns.is_none());
         assert!(state.bias.cursor_ns.is_none());
-        assert_eq!(state.curve.selection, None);
+        assert_eq!(state.frequency.selection, None);
         assert_eq!(state.correlation.center, None);
         assert_eq!(state.correlation.center_line, None);
     }
@@ -2248,41 +2060,6 @@ mod tests {
         state.rule_factor = "3".into();
         state.rule_gap_ms = "-1".into();
         assert!(state.anomaly_rules().is_none());
-    }
-
-    #[test]
-    fn analysis_plot_refreshes_after_anomaly_selection_changes() {
-        let dataset = DatasetKey {
-            doc: 0,
-            generation: 1,
-        };
-        let mut state = AnalysisState::default();
-        state.data = Some(empty_dataset(dataset));
-        state.tab = Tab::Anomalies;
-        state.data.as_mut().unwrap().series = vec![McapSeries {
-            topic: "/new".into(),
-            field: "value".into(),
-            clock: McapClock::LogTime,
-            points: vec![neolog_core::McapPoint {
-                time_ns: 2,
-                value: 4.0,
-                line: 7,
-            }],
-        }];
-        let key = CurvesKey {
-            dataset,
-            clock: McapClock::LogTime,
-            selected: vec![SeriesKey {
-                topic: "/new".into(),
-                field: "value".into(),
-            }],
-        };
-        state.refresh_plot(key.clone());
-        let data = state.data.as_ref().unwrap();
-        assert_eq!(data.plot.len(), 1);
-        assert_eq!(data.plot[0].name, "/new · value");
-        assert_eq!(data.plot[0].points[0].line, 7);
-        assert_eq!(data.plot_key, Some(key));
     }
 
     #[test]
@@ -2407,13 +2184,7 @@ mod layout_tests {
         state.open_for(0);
         for mode in [Dock::Bottom, Dock::Right, Dock::Float] {
             state.layout.mode = mode;
-            for tab in [
-                Tab::Curves,
-                Tab::Clock,
-                Tab::Frequency,
-                Tab::Anomalies,
-                Tab::Correlation,
-            ] {
+            for tab in [Tab::Clock, Tab::Frequency, Tab::Anomalies, Tab::Correlation] {
                 state.tab = tab;
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(

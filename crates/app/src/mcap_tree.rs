@@ -55,6 +55,7 @@ pub struct Curves {
 }
 
 pub enum Action {
+    Focus(Item),
     History(HistoryKind),
     Compare(HistoryKind),
     Plot(Curves, bool),
@@ -63,11 +64,10 @@ pub enum Action {
     FavoritesChanged,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-enum Page {
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Page {
     #[default]
     Topics,
-    Nodes,
     Favorites,
     Recent,
 }
@@ -79,12 +79,19 @@ struct Entry {
     summary: String,
     hint: String,
     numeric: bool,
+    implicit_node: bool,
     children: Vec<usize>,
     // Indices refer to the catalog of this generation only.
     prop: Option<(usize, usize)>,
 }
 
 impl Entry {
+    fn history(&self, raw: bool) -> Option<HistoryKind> {
+        if self.implicit_node {
+            return Some(HistoryKind::Topic(self.key.name().into()));
+        }
+        self.key.history(raw)
+    }
     fn new(key: Item, label: &str, summary: String, hint: String) -> Self {
         let search = key.path().to_lowercase();
         Self {
@@ -94,6 +101,7 @@ impl Entry {
             summary,
             hint,
             numeric: false,
+            implicit_node: false,
             children: Vec::new(),
             prop: None,
         }
@@ -276,7 +284,7 @@ struct Row {
 }
 
 #[derive(Default)]
-struct Tree {
+pub struct Tree {
     generation: Option<u64>,
     index: Index,
     page: Page,
@@ -285,6 +293,8 @@ struct Tree {
     expanded: HashSet<Item>,
     search_folded: HashSet<usize>,
     recent: Vec<Item>,
+    dynamic: Vec<Item>,
+    last_favorites: Vec<Item>,
     selected: Vec<Item>,
     visible: Vec<Row>,
     dirty: bool,
@@ -298,6 +308,7 @@ impl Tree {
         }
         let first = self.index.rows.is_empty();
         self.index = Index::build(catalog, self.sort);
+        self.dynamic.clear();
         self.generation = Some(generation);
         self.search_folded.clear();
         self.selected.retain(|key| self.index.ids.contains_key(key));
@@ -320,27 +331,29 @@ impl Tree {
         self.dirty = false;
         self.visible.clear();
         let query = self.query.trim().to_lowercase();
-        if query.is_empty() && matches!(self.page, Page::Favorites | Page::Recent) {
+        if matches!(self.page, Page::Favorites | Page::Recent) {
             let list = if self.page == Page::Favorites {
                 favorites
             } else {
                 &self.recent
             };
             self.visible.extend(list.iter().filter_map(|key| {
-                self.index.ids.get(key).map(|&id| Row {
-                    id,
-                    depth: 0,
-                    flat: true,
-                })
+                self.index
+                    .ids
+                    .get(key)
+                    .filter(|&&id| self.index.rows[id].search.contains(&query))
+                    .map(|&id| Row {
+                        id,
+                        depth: 0,
+                        flat: true,
+                    })
             }));
             return;
         }
-        if self.page == Page::Topics || !query.is_empty() {
-            for i in 0..self.index.topics.len() {
-                self.visit(self.index.topics[i], 0, &query);
-            }
+        for i in 0..self.index.topics.len() {
+            self.visit(self.index.topics[i], 0, &query);
         }
-        if self.page == Page::Nodes || !query.is_empty() {
+        if !query.is_empty() {
             for &id in &self.index.nodes {
                 let node = &self.index.rows[id];
                 if !query.is_empty() && !node.search.contains(&query) {
@@ -441,12 +454,6 @@ impl Tree {
     }
 }
 
-#[derive(Default)]
-pub struct Browser {
-    pub favorites: Vec<Item>,
-    trees: HashMap<DocId, Tree>,
-}
-
 enum Gesture {
     Toggle,
     Select(bool),
@@ -459,29 +466,80 @@ enum Gesture {
     Check,
 }
 
-impl Browser {
-    pub fn new(favorites: Vec<Item>) -> Self {
-        Self {
-            favorites,
-            ..Self::default()
+impl Tree {
+    pub fn switch(&mut self, page: Page) {
+        if self.page != page {
+            self.page = page;
+            self.search_folded.clear();
+            self.query.clear();
+            self.reset_scroll = true;
+            self.dirty = true;
         }
+    }
+    pub fn remember(&mut self, key: Item) {
+        self.recent.retain(|item| item != &key);
+        self.recent.insert(0, key);
+        self.recent.truncate(RECENT);
+        if self.page == Page::Recent {
+            self.dirty = true;
+        }
+    }
+    // ROS fields decoded on demand need not exist in the opening catalog.
+    fn include_dynamic(&mut self, favorites: &[Item], has_node: impl Fn(&str) -> bool) {
+        // Only keep dynamic entries while referenced. They are appended after catalog rows.
+        for key in self.dynamic.drain(..) {
+            self.index.ids.remove(&key);
+            self.index.rows.pop();
+        }
+        for key in favorites.iter().chain(&self.recent) {
+            if self.index.ids.contains_key(key) {
+                continue;
+            }
+            let entry = match key {
+                Item::Field(topic, name)
+                    if self.index.ids.contains_key(&Item::Topic(topic.clone())) =>
+                {
+                    Entry::new(key.clone(), name, String::new(), key.path())
+                }
+                // The snapshot tree uses the topic as the node for messages with no publisher.
+                Item::Node(name)
+                    if has_node(name)
+                        && self.index.ids.contains_key(&Item::Topic(name.clone())) =>
+                {
+                    let mut entry = Entry::new(
+                        key.clone(),
+                        name,
+                        String::new(),
+                        format!("无发布者 · {name}"),
+                    );
+                    entry.implicit_node = true;
+                    entry
+                }
+                _ => continue,
+            };
+            self.dynamic.push(key.clone());
+            self.index.add(entry);
+        }
+        self.selected
+            .retain(|item| self.index.ids.contains_key(item));
     }
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        doc: DocId,
-        generation: u64,
+        (doc, generation): (DocId, u64),
         catalog: &McapCatalog,
+        has_node: impl Fn(&str) -> bool,
         checked: &mut HashSet<String>,
+        favorites: &mut Vec<Item>,
     ) -> Option<Action> {
-        let tree = self.trees.entry(doc).or_default();
+        let tree = self;
         ui.horizontal(|ui| {
             let search = ui.add(
                 egui::TextEdit::singleline(&mut tree.query)
                     .hint_text("搜索 Topic、节点或属性")
-                    .desired_width((ui.available_width() - 47.0).max(90.0)),
+                    .desired_width((ui.available_width() - 54.0).max(32.0)),
             );
-            let clear = ui.small_button("清空").clicked()
+            let clear = ui.small_button("×").clicked()
                 || (search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)));
             if clear {
                 tree.query.clear();
@@ -490,25 +548,6 @@ impl Browser {
                 tree.search_folded.clear();
                 tree.dirty = true;
                 tree.reset_scroll = true;
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            for (page, title) in [
-                (Page::Topics, "Topic"),
-                (Page::Nodes, "节点"),
-                (Page::Favorites, "收藏"),
-                (Page::Recent, "最近"),
-            ] {
-                if ui
-                    .selectable_label(tree.page == page && tree.query.trim().is_empty(), title)
-                    .clicked()
-                {
-                    tree.page = page;
-                    tree.query.clear();
-                    tree.dirty = true;
-                    tree.reset_scroll = true;
-                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("···", |ui| {
@@ -557,10 +596,19 @@ impl Browser {
             tree.refresh(generation, catalog);
             checked.retain(|name| tree.index.ids.contains_key(&Item::Topic(name.clone())));
         }
-        tree.project(&self.favorites);
+        if matches!(tree.page, Page::Favorites | Page::Recent) {
+            if tree.last_favorites != *favorites {
+                tree.last_favorites.clone_from(favorites);
+                tree.dirty = true;
+            }
+            if tree.dirty {
+                tree.include_dynamic(favorites, has_node);
+            }
+        }
+        tree.project(favorites);
         let mut event = None;
         if !tree.query.trim().is_empty() {
-            ui.weak(format!("全部分类 · {} 行（含上级）", tree.visible.len()));
+            ui.weak(format!("匹配 {} 行（含上级）", tree.visible.len()));
         }
         // Keep row coordinates stable between the two presses of a double click.
         ui.allocate_ui(egui::vec2(ui.available_width(), 22.0), |ui| {
@@ -596,7 +644,6 @@ impl Browser {
                 match tree.page {
                     Page::Favorites => "悬停行并点星标，收藏 Topic、节点或属性",
                     Page::Recent => "打开历史或曲线后会出现在这里",
-                    Page::Nodes => "录包中没有发布者名称",
                     _ => "没有可用的 Topic",
                 }
             });
@@ -613,14 +660,9 @@ impl Browser {
             for i in range {
                 let row = tree.visible[i];
                 let e = &tree.index.rows[row.id];
-                if let Some(g) = tree.paint_row(
-                    ui,
-                    doc,
-                    i,
-                    checked,
-                    self.favorites.contains(&e.key),
-                    catalog,
-                ) {
+                if let Some(g) =
+                    tree.paint_row(ui, doc, i, checked, favorites.contains(&e.key), catalog)
+                {
                     event = Some((row.id, g));
                 }
             }
@@ -635,6 +677,9 @@ impl Browser {
             }
             Gesture::Select(ctrl) => {
                 tree.select(id, ctrl);
+                if !ctrl && matches!(key, Item::Node(_) | Item::Topic(_)) {
+                    return Some(Action::Focus(key));
+                }
                 return None;
             }
             Gesture::Check => {
@@ -646,18 +691,16 @@ impl Browser {
                 return None;
             }
             Gesture::Star => {
-                if let Some(i) = self.favorites.iter().position(|k| k == &key) {
-                    self.favorites.remove(i);
+                if let Some(i) = favorites.iter().position(|k| k == &key) {
+                    favorites.remove(i);
                 } else {
-                    self.favorites.insert(0, key);
+                    favorites.insert(0, key);
                 }
-                for other in self.trees.values_mut() {
-                    other.dirty = true;
-                }
+                tree.dirty = true;
                 return Some(Action::FavoritesChanged);
             }
-            Gesture::History(raw) => Action::History(key.history(raw)?),
-            Gesture::Compare => Action::Compare(key.history(false)?),
+            Gesture::History(raw) => Action::History(entry.history(raw)?),
+            Gesture::Compare => Action::Compare(entry.history(false)?),
             Gesture::Plot(add) => Action::Plot(tree.curves(doc, id), add),
             Gesture::Anomalies => Action::Anomalies(tree.curves(doc, id)),
             Gesture::Filter => {
@@ -667,12 +710,7 @@ impl Browser {
                 Action::Filter(topic.name.clone(), prop.path.clone(), prop.last.clone())
             }
         };
-        tree.recent.retain(|item| item != &key);
-        tree.recent.insert(0, key);
-        tree.recent.truncate(RECENT);
-        if tree.page == Page::Recent {
-            tree.dirty = true;
-        }
+        tree.remember(key);
         Some(action)
     }
 }
@@ -874,7 +912,9 @@ impl Tree {
                 );
                 if field {
                     item("原始采样", Gesture::History(true));
-                    item("按最近值过滤", Gesture::Filter);
+                    if entry.prop.is_some() {
+                        item("按最近值过滤", Gesture::Filter);
+                    }
                 }
                 item("在右侧对照历史", Gesture::Compare);
                 if topic {
@@ -1021,9 +1061,48 @@ mod tests {
         assert_eq!(tree.index.rows[tree.index.ids[&b]].summary, "47");
     }
 
+    #[test]
+    fn on_demand_fields_are_available_in_favorites_and_recent_only() {
+        let mut tree = Tree::default();
+        tree.refresh(1, &catalog());
+        let base = tree.index.rows.len();
+        let field = Item::Field("/vehicle/speed".into(), "drive.limits.max".into());
+        tree.switch(Page::Favorites);
+        tree.include_dynamic(std::slice::from_ref(&field), |_| false);
+        tree.project(std::slice::from_ref(&field));
+        assert_eq!(tree.visible.len(), 1);
+        tree.switch(Page::Recent);
+        tree.remember(field);
+        tree.include_dynamic(&[], |_| false);
+        tree.project(&[]);
+        assert_eq!(tree.visible.len(), 1);
+        tree.recent.clear();
+        tree.include_dynamic(&[], |_| false);
+        assert_eq!(tree.index.rows.len(), base);
+    }
+
+    #[test]
+    fn unnamed_publishers_keep_their_favorites_and_open_topic_history() {
+        let mut tree = Tree::default();
+        tree.refresh(1, &catalog());
+        let topic = "/vehicle/speed";
+        let favorites = [Item::Node(topic.into())];
+        tree.switch(Page::Favorites);
+        tree.include_dynamic(&favorites, |n| n == topic);
+        tree.project(&favorites);
+        assert_eq!(tree.visible.len(), 1);
+        assert!(
+            matches!(tree.index.rows[tree.visible[0].id].history(false),Some(HistoryKind::Topic(t)) if t==topic)
+        );
+        tree.refresh(2, &catalog());
+        tree.include_dynamic(&favorites, |_| false);
+        tree.project(&favorites);
+        assert!(tree.visible.is_empty());
+    }
+
     fn frame(
         ctx: &egui::Context,
-        browser: &mut Browser,
+        browser: &mut Tree,
         c: &McapCatalog,
         events: Vec<egui::Event>,
         time: f64,
@@ -1040,7 +1119,9 @@ mod tests {
         let mut action = None;
         let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                if let Some(a) = browser.show(ui, 0, 1, c, &mut HashSet::new()) {
+                if let Some(a) =
+                    browser.show(ui, (0, 1), c, |_| false, &mut HashSet::new(), &mut vec![])
+                {
                     action = Some(a);
                 }
             });
@@ -1071,12 +1152,12 @@ mod tests {
             c.topics[0].props.push(prop);
         }
         let ctx = egui::Context::default();
-        let mut browser = Browser::default();
-        let tree = browser.trees.entry(0).or_default();
+        let mut browser = Tree::default();
+        let tree = &mut browser;
         tree.refresh(1, &c);
         tree.expanded.insert(Item::Topic("/vehicle/speed".into()));
         let (_, texts) = frame(&ctx, &mut browser, &c, vec![], 0.0);
-        assert_eq!(browser.trees[&0].visible.len(), 2004);
+        assert_eq!(browser.visible.len(), 2004);
         assert!(texts.len() < 80, "should only lay out visible rows");
         let pos = texts.iter().find(|(s, _)| s == "velocity").unwrap().1;
         let mut result = None;
@@ -1104,7 +1185,7 @@ mod tests {
             request.fields,
             [("/vehicle/speed".into(), "velocity".into())]
         );
-        assert_eq!(browser.trees[&0].recent.len(), 1);
+        assert_eq!(browser.recent.len(), 1);
         let scroll = egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -800.0),

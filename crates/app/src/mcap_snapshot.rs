@@ -10,7 +10,12 @@ mod tools;
 use self::tools::*;
 pub(crate) use tools::HistoryExport;
 mod ui;
-use crate::{chart, jobs::Job, mcap_tree::Item, theme};
+use crate::{
+    chart,
+    jobs::Job,
+    mcap_tree::{self, Item},
+    theme,
+};
 use eframe::egui;
 use model::*;
 use neolog_core::{mcap::McapBag, DocId, LineRef, McapClock, Session};
@@ -41,8 +46,17 @@ pub struct Workspace {
 }
 #[derive(Default)]
 pub struct Outcome {
+    pub catalog: Option<mcap_tree::Action>,
+    pub topics: Option<Vec<String>>,
+    pub preset: bool,
+    pub analysis: bool,
+    pub range: Option<(i64, i64, McapClock)>,
     pub definition: Option<usize>,
     pub diagnose: bool,
+    pub draft: Option<String>,
+    pub filter: bool,
+    pub directories: bool,
+    pub health: bool,
     pub line: Option<usize>,
     pub bookmark: Option<usize>,
     pub query: Option<String>,
@@ -104,6 +118,7 @@ impl<K: PartialEq, T: Send + 'static> Cache<K, T> {
 type DetailSeries = ((i64, i64), Arc<Vec<chart::PlotSeries>>);
 #[derive(Default)]
 struct Data {
+    watch_rank: HashMap<Field, usize>,
     visuals: ui::visual::Runtime,
     desk: DeskCache,
     copy: Option<Job<Result<String, String>>>,
@@ -136,14 +151,22 @@ struct TableOrder {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Panel {
+    #[serde(skip)]
+    catalog: mcap_tree::Tree,
+    #[serde(skip)]
+    checked: HashSet<String>,
+    page: Option<mcap_tree::Page>,
     visuals: ui::visual::Options,
     desk: Desk,
     clock: McapClock,
     #[serde(skip)]
     data: Data,
     anchors: [Option<Anchor>; 2],
-    hold: bool,
     list: bool,
+    history_stats: bool,
+    history_float: bool,
+    #[serde(skip)]
+    pending: Option<HistoryRequest>,
     #[serde(skip)]
     picker: String,
     #[serde(skip)]
@@ -165,14 +188,13 @@ struct Panel {
     favorites_only: bool,
     search: String,
     changed_only: bool,
-    pinned: HashSet<Field>,
+    #[serde(rename = "pinned", skip_serializing)]
+    legacy_pins: HashSet<Field>,
     sort: Sort,
     reverse: bool,
     fields: Vec<Field>,
     #[serde(skip)]
     last_click: Option<Field>,
-    #[serde(skip)]
-    carry: Option<String>,
     #[serde(with = "state::rules")]
     limits: Limits,
     #[serde(skip)]
@@ -182,6 +204,18 @@ struct Panel {
     mini: bool,
     max: bool,
     normalize: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HistoryTarget {
+    Curve,
+    Overlay,
+    Samples,
+    Changes,
+}
+struct HistoryRequest {
+    fields: Vec<(String, String)>,
+    target: HistoryTarget,
+    source: Option<usize>,
 }
 struct Frame<'a> {
     ix: &'a Index,
@@ -193,9 +227,45 @@ struct Frame<'a> {
     filtered: Option<&'a [u32]>,
 }
 impl Workspace {
+    fn ensure_panel(&mut self, id: DocId) {
+        self.panels.entry(id).or_insert_with(|| Panel {
+            gap_ms: 1000,
+            stale_ms: 1000,
+            normalize: true,
+            ..Default::default()
+        });
+    }
+    pub fn checked(&self, doc: DocId) -> Option<&HashSet<String>> {
+        self.panels.get(&doc).map(|p| &p.checked)
+    }
+    pub fn show_topics(&mut self, doc: DocId) {
+        self.enable(doc, true);
+        self.ensure_panel(doc);
+        let p = self.panels.get_mut(&doc).unwrap();
+        p.page = Some(mcap_tree::Page::Topics);
+        p.max = false;
+        self.layout.hide_tree = false;
+    }
+    pub fn request_history(
+        &mut self,
+        curves: mcap_tree::Curves,
+        target: HistoryTarget,
+        source: Option<usize>,
+    ) {
+        self.enable(curves.doc, true);
+        self.ensure_panel(curves.doc);
+        self.panels.get_mut(&curves.doc).unwrap().pending = Some(HistoryRequest {
+            fields: curves.fields,
+            target,
+            source,
+        });
+    }
     pub fn reveal_node(&mut self, doc: DocId, node: &str) {
         self.enable(doc, true);
+        self.ensure_panel(doc);
+        self.layout.hide_tree = false;
         if let Some(p) = self.panels.get_mut(&doc) {
+            p.page = None;
             p.node = node.into();
             p.mode = Mode::All;
             p.anchors = [None, None];
@@ -251,12 +321,8 @@ impl Workspace {
         favorites: &mut Vec<Item>,
     ) -> Outcome {
         let mut out = Outcome::default();
-        let panel = self.panels.entry(id).or_insert_with(|| Panel {
-            gap_ms: 1000,
-            stale_ms: 1000,
-            normalize: true,
-            ..Default::default()
-        });
+        self.ensure_panel(id);
+        let panel = self.panels.get_mut(&id).unwrap();
         let old = self.layout;
         ui.push_id(("snapshot", id), |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(4., 2.);
@@ -270,6 +336,65 @@ impl Workspace {
     }
 }
 impl Panel {
+    fn resolve_history(&mut self, ix: &Index, b: &McapBag, request: HistoryRequest) {
+        if let Some(line) = request.source {
+            if let Some(row) = ix.row(b, line) {
+                self.row = row;
+                self.node = ix.streams[ix.owner[row as usize] as usize].node.clone();
+                self.anchors = [None, None];
+            }
+        }
+        let mut fields = Vec::new();
+        for (topic, name) in request.fields {
+            let Some(stream) = ix
+                .streams
+                .iter()
+                .filter(|s| s.topic == topic)
+                .max_by_key(|s| {
+                    (
+                        s.node == self.node,
+                        s.node == ix.streams[ix.owner[self.row as usize] as usize].node,
+                    )
+                })
+            else {
+                continue;
+            };
+            let field = Field {
+                node: stream.node.clone(),
+                topic,
+                name,
+            };
+            if !fields.contains(&field) {
+                fields.push(field);
+            }
+        }
+        let Some(first) = fields.first() else { return };
+        if request.target != HistoryTarget::Overlay || self.fields.is_empty() {
+            self.node = first.node.clone();
+            self.search.clear();
+            self.fields.clear();
+            self.data.chart.reset_view();
+            self.zoom = None;
+        }
+        for field in fields {
+            if !self.fields.contains(&field) {
+                self.fields.push(field);
+            }
+        }
+        self.mini = false;
+        self.list = request.target == HistoryTarget::Samples;
+        self.history_stats = false;
+        self.mode = if request.target == HistoryTarget::Changes {
+            Mode::Changes
+        } else {
+            Mode::All
+        };
+        self.reveal = true;
+        if let Some(field) = self.fields.first() {
+            self.catalog
+                .remember(Item::Field(field.topic.clone(), field.name.clone()));
+        }
+    }
     fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -328,6 +453,10 @@ impl Panel {
             return;
         };
         if ix.all.is_empty() {
+            if let Some(error) = &b.catalog().error {
+                ui.label(error);
+            }
+            out.health = ui.button("健康摘要").clicked();
             ui.label("没有可查看的消息");
             out.messages = ui.button("查看原始记录").clicked();
             return;
@@ -345,12 +474,15 @@ impl Panel {
                 .node
                 .clone();
         }
-        self.fields.retain(|f| ix.stream(f).is_some());
-        if self.fields.is_empty() && self.carry.is_none() && self.mode == Mode::Changes && self.hold
-        {
-            self.mode = Mode::All;
-            self.hold = false;
+        if let Some(request) = self.pending.take() {
+            self.resolve_history(&ix, b, request);
+            out.checkpoint = true;
         }
+        self.fields.retain(|f| ix.stream(f).is_some());
+        if self.fields.is_empty() && self.mode == Mode::Changes {
+            self.mode = Mode::All;
+        }
+        self.sync_watch_rows();
         self.anchors.iter_mut().for_each(|a| {
             if a.is_some_and(|v| v.row(&ix, b).is_none()) {
                 *a = None;
@@ -383,14 +515,14 @@ impl Panel {
             let (doc, ix, pins, limits) = (
                 doc.clone(),
                 ix.clone(),
-                self.pinned.clone(),
+                self.data.watch_rank.keys().cloned().collect::<HashSet<_>>(),
                 self.limits.clone(),
             );
             let mut pages = self.pages.clone();
             if self.tree_mode
                 && self.search.is_empty()
                 && !self.changed_only
-                && self.pinned.is_empty()
+                && self.data.watch_rank.is_empty()
                 && self.limits.is_empty()
             {
                 for path in &self.folded {
@@ -415,17 +547,6 @@ impl Panel {
                 )
             })
         });
-        if let Some(snap) = &snap {
-            if let Some(name) = self.carry.take() {
-                if let Some(cell) = snap
-                    .cells
-                    .iter()
-                    .find(|c| c.field.node == self.node && c.field.name == name)
-                {
-                    self.fields = vec![cell.field.clone()];
-                }
-            }
-        }
         let hist = if self.fields.is_empty() {
             self.data.history = Cache::default();
             self.data.preview = Default::default();
@@ -522,11 +643,36 @@ impl Panel {
             filtered: filtered.as_deref().map(Vec::as_slice),
         };
         let selected = self.row;
+        let old_node = self.node.clone();
+        let display = |p: &Panel| {
+            (
+                p.list,
+                p.history_stats,
+                p.history_float,
+                p.max,
+                p.mini,
+                p.anchors,
+                p.clock,
+                p.align,
+            )
+        };
+        let before = display(self);
         self.paint(ui, &f, favorites, layout, out);
         self.workbench(ui, &f, ix.clone(), layout, out);
         self.visual_windows(ui, &f, ix.clone());
-        if selected != self.row
-            || self.data.history.key.as_deref().unwrap_or_default() != self.fields
+        if self.node != old_node && self.page != Some(mcap_tree::Page::Recent) {
+            self.catalog.remember(Item::Node(self.node.clone()));
+        }
+        let previous = self.data.history.key.as_deref().unwrap_or_default();
+        if self.fields.first() != previous.first() {
+            if let Some(field) = self.fields.first() {
+                self.catalog
+                    .remember(Item::Field(field.topic.clone(), field.name.clone()));
+            }
+        }
+        out.checkpoint |= before != display(self) || previous != self.fields;
+        if out.checkpoint
+            || selected != self.row
             || self.data.snapshot.key.as_ref().is_some_and(|k| {
                 k.node != self.node
                     || k.mode != self.align

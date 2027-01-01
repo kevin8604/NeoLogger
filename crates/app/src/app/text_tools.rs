@@ -231,7 +231,7 @@ impl NeoLogApp {
     }
     pub(super) fn text_panel(&mut self, ctx: &egui::Context) {
         if self.mcap_analysis.is_open() {
-            self.workbench.open = false;
+            self.workbench.close();
         }
         if !self.workbench.open {
             return;
@@ -249,6 +249,9 @@ impl NeoLogApp {
             &self.find_input,
         ) {
             self.text_action(v, action);
+            if let Some(note) = self.workbench.note.take() {
+                self.status = note;
+            }
         }
     }
     pub(super) fn text_action(&mut self, v: ViewId, a: Action) {

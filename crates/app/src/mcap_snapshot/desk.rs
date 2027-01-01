@@ -14,6 +14,7 @@ pub(super) struct Watch {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Desk {
+    pub hide_rows: bool,
     pub watches: Vec<Watch>,
     pub plans: BTreeMap<String, Vec<Watch>>,
     #[serde(skip)]
@@ -30,10 +31,6 @@ pub(super) struct Desk {
     pub group: Option<String>,
     #[serde(skip)]
     pub edit: Option<Field>,
-    #[serde(skip)]
-    pub conditions: bool,
-    #[serde(skip)]
-    pub query: String,
     #[serde(skip)]
     pub navigation: bool,
     pub step: Option<f64>,
@@ -215,4 +212,55 @@ pub(super) fn monitor(
         }
     }
     cells
+}
+
+impl Panel {
+    pub(super) fn migrate_watches(&mut self) {
+        let mut seen = HashSet::new();
+        self.desk.watches.retain(|w| seen.insert(w.field.clone()));
+        for field in std::mem::take(&mut self.legacy_pins)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            if seen.insert(field.clone()) {
+                self.desk.watches.push(Watch {
+                    field,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    pub(super) fn sync_watch_rows(&mut self) {
+        let rank = &mut self.data.watch_rank;
+        let rows = if self.desk.hide_rows {
+            &[][..]
+        } else {
+            self.desk.watches.as_slice()
+        };
+        if rows.len() == rank.len()
+            && rows
+                .iter()
+                .enumerate()
+                .all(|(i, w)| rank.get(&w.field) == Some(&i))
+        {
+            return;
+        }
+        rank.clear();
+        rank.extend(rows.iter().enumerate().map(|(i, w)| (w.field.clone(), i)));
+        self.data.table = None;
+        self.revision += 1;
+    }
+    pub(super) fn toggle_watch(&mut self, field: &Field) -> bool {
+        if let Some(i) = self.desk.watches.iter().position(|w| &w.field == field) {
+            self.desk.watches.remove(i);
+            false
+        } else {
+            self.desk.watches.push(Watch {
+                field: field.clone(),
+                group: self.desk.group.clone().unwrap_or_default(),
+                ..Default::default()
+            });
+            true
+        }
+    }
 }

@@ -297,7 +297,11 @@ impl Panel {
                     add(c.field.clone());
                 }
             }
-            for k in self.fields.iter().chain(&self.pinned) {
+            for k in self
+                .fields
+                .iter()
+                .chain(self.desk.watches.iter().map(|w| &w.field))
+            {
                 add(k.clone());
             }
         }
